@@ -760,6 +760,50 @@ priv fn resolve_pkg_dir(dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Std
     }
 }
 
+priv fn find_package_by_entry(packages: Vec<PackageInfo>, symbol: str) -> Option<PackageInfo> needs { std.sys.Fs, std.sys.Stdio } {
+    let i: u64 = 0u64
+    while i < packages.len() {
+        let pkg = packages[i]
+        match discover_entries(pkg) {
+            .Some(entries) => {
+                let j: u64 = 0u64
+                while j < entries.len() {
+                    if entries[j].symbol == symbol {
+                        return .Some(pkg.clone())
+                    }
+                    j += 1u64
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn run_program(program: str, args: Vec<str>, cwd: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: std.Option.None,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: 0u64,
+        raw_win_args: std.Option.None,
+    }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.Nonzero { .. } => false,
+        std.sys.IoError { .. } => {
+            eprint("flesh: failed to run ${program}\n")
+            false
+        },
+    }
+}
+
 priv fn check_or_test(
     packages: Vec<PackageInfo>,
     order: Vec<u64>,
@@ -980,7 +1024,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             eprint("${red("error:")} usage: flesh run [blood run flags...] <package> <node> [-- args...]\n")
             return 2u8
         }
-        let roots = workspace_roots(find_workspace_root())
+        let current_root = find_workspace_root()
+        let listed_roots = workspace_roots(current_root.clone())
+        let roots = Vec.new<str>()
+        if path_exists(join_path(current_root.clone(), "workspace.blood")) {
+            roots.push(current_root.clone())
+        }
+        let lri: u64 = 0u64
+        while lri < listed_roots.len() {
+            let listed = listed_roots[lri]
+            if !name_in_list(roots, listed) {
+                roots.push(listed.clone())
+            }
+            lri += 1u64
+        }
         let entry_symbol = legacy_entry.clone()
         let selected_root = "".clone()
         let searching_package = std.text.len(entry_symbol) == 0u64
@@ -1079,26 +1136,76 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         if !generate_all(packages) {
             return 1u8
         }
-        let run_args = Vec.new<str>()
-        run_args.push("run".clone())
-        let oi: u64 = 0u64
-        while oi < blood_opts.len() {
-            run_args.push(blood_opts[oi].clone())
-            oi += 1u64
+        let selected_pkg = match find_package_by_entry(packages, entry_symbol) {
+            .Some(p) => p,
+            .None => {
+                eprint("flesh: entry not found: ${entry_symbol}\n")
+                return 1u8
+            },
         }
-        run_args.push(entry_symbol)
-        if prog_args.len() > 0u64 {
-            run_args.push("--".clone())
-            let ai: u64 = 0u64
-            while ai < prog_args.len() {
-                run_args.push(prog_args[ai].clone())
-                ai += 1u64
+        let target_root = resolve_workspace_root(selected_root)
+        let target_packages = match target_root {
+            .Some(root) => match load_packages(root) {
+                .Some(p) => p,
+                .None => return 1u8,
+            },
+            .None => packages.clone(),
+        }
+        let selected_vec = Vec.new<PackageInfo>()
+        selected_vec.push(selected_pkg.clone())
+        let pregen = package_names(packages)
+        let ctx = match prepare_underlay(target_root, target_packages, selected_vec, false, pregen) {
+            .Some(c) => c,
+            .None => return 1u8,
+        }
+        if ctx.staged {
+            let temp_bin = join_path(ctx.stage_root, "flesh-run.bin")
+            let build_args = Vec.new<str>()
+            build_args.push("build".clone())
+            build_args.push(entry_symbol.clone())
+            build_args.push("-o".clone())
+            build_args.push(temp_bin.clone())
+            let oi: u64 = 0u64
+            while oi < blood_opts.len() {
+                build_args.push(blood_opts[oi].clone())
+                oi += 1u64
             }
-        }
-        if run_blood(run_args, selected_root) {
-            0u8
+            let built = run_blood(build_args, work_dir(ctx, selected_pkg))
+            let ran = if built {
+                run_program(temp_bin, prog_args, selected_root)
+            } else {
+                false
+            }
+            cleanup_underlay(ctx)
+            if built && ran {
+                0u8
+            } else {
+                1u8
+            }
         } else {
-            1u8
+            let run_args = Vec.new<str>()
+            run_args.push("run".clone())
+            let oi: u64 = 0u64
+            while oi < blood_opts.len() {
+                run_args.push(blood_opts[oi].clone())
+                oi += 1u64
+            }
+            run_args.push(entry_symbol)
+            if prog_args.len() > 0u64 {
+                run_args.push("--".clone())
+                let ai: u64 = 0u64
+                while ai < prog_args.len() {
+                    run_args.push(prog_args[ai].clone())
+                    ai += 1u64
+                }
+            }
+            let ok = run_blood(run_args, selected_root)
+            cleanup_underlay(ctx)
+            if ok {
+                0u8
+            } else {
+                1u8
+            }
         }
     } else {
         let i: u64 = 1u64
