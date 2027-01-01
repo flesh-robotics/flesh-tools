@@ -588,7 +588,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                         add_topic_candidates(workspace_roots(find_workspace_root()), mut candidates)
                     } else if posargs.len() == 1u64 {
                         add_pulse_candidates(workspace_roots(find_workspace_root()), mut candidates)
-                    } else {
+                    } else if posargs.len() == 2u64 {
                         let msg_name = posargs[1].clone()
                         match collect_pulses_roots(workspace_roots(find_workspace_root())) {
                             .Some(ps) => {
@@ -613,6 +613,11 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                             .None => {},
                         }
                         return 0u8
+                    } else {
+                        add_flags(mut candidates, [
+                            "--rate".clone(), "--count".clone(), "--lane".clone(), "--peer".clone(),
+                            "--discovery-ms".clone(), "--help".clone(),
+                        ])
                     }
                 }
             } else if sub == "echo" || sub == "hz" || sub == "info" {
@@ -771,7 +776,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                         add_active_service_candidates(mut candidates)
                     } else if posargs.len() == 1u64 {
                         add_service_candidates(workspace_roots(find_workspace_root()), mut candidates)
-                    } else {
+                    } else if posargs.len() == 2u64 {
                         let type_name = posargs[1].clone()
                         let roots = workspace_roots(find_workspace_root())
                         match collect_services_roots(roots) {
@@ -801,6 +806,8 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                             .None => {},
                         }
                         return 0u8
+                    } else {
+                        add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
                     }
                 }
             } else {

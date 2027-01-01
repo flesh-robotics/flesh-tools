@@ -2495,6 +2495,24 @@ class CliTests(unittest.TestCase):
             ["'{\"a\": 2, \"b\":"],
         )
 
+        # Re-tabbing after a completed JSON argument must not insert another
+        # template; it moves on to flags instead.
+        self.assertEqual(
+            complete(["service", "call", "add_two_ints", "demo.AddTwoInts", '{"a": 3, "b": 2}']),
+            [],
+        )
+        after_service = complete(
+            ["service", "call", "add_two_ints", "demo.AddTwoInts", '{"a": 3, "b": 2}', ""]
+        )
+        self.assertIn("--timeout-ms", after_service)
+        self.assertNotIn('{"a": 0, "b": 0}', after_service)
+        after_topic = complete(
+            ["topic", "pub", "chatter", "Rich", '{"seq": 1, "enabled": true}', ""]
+        )
+        self.assertIn("--timeout-ms", after_service)
+        self.assertIn("--lane", after_topic)
+        self.assertFalse(any(line.startswith('{"seq": 0') for line in after_topic))
+
         # Existing positional completion still works.
         self.assertIn("demo.AddTwoInts", complete(["service", "call", "add_two_ints", ""]))
         self.assertIn("Rich", complete(["topic", "pub", "chatter", ""]))
