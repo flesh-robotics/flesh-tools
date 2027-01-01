@@ -227,12 +227,32 @@ pub fn active_workspaces() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
 }
 
 pub fn workspace_roots(default_base: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
-    let active = active_workspaces()
-    if active.len() > 0u64 {
-        return active
-    }
     let out = Vec.new<str>()
-    out.push(default_base.clone())
+    if path_exists(join_path(default_base.clone(), "workspace.blood"))
+        || path_exists(join_path(default_base.clone(), "package.blood"))
+    {
+        out.push(default_base.clone())
+    }
+    let active = active_workspaces()
+    let i: u64 = 0u64
+    while i < active.len() {
+        let path = active[i]
+        let seen = false
+        let j: u64 = 0u64
+        while j < out.len() {
+            if out[j] == path {
+                seen = true
+            }
+            j += 1u64
+        }
+        if !seen {
+            out.push(path.clone())
+        }
+        i += 1u64
+    }
+    if out.len() == 0u64 {
+        out.push(default_base.clone())
+    }
     out
 }
 

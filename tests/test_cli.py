@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zlib
 from pathlib import Path
 
 
@@ -261,10 +262,15 @@ def beacon_packet(robot_id: int, control_port: int = 17000, bulk_port: int = 170
     return b"FLBE" + bytes([1, 1]) + struct.pack("<QHH", robot_id, control_port, bulk_port)
 
 
-def metadata_packet(robot_id: int, name: str, params=(), version: int = 2) -> bytes:
+def metadata_packet(robot_id: int, name: str, params=(), version: int = 2, topics=()) -> bytes:
     out = b"FLMD" + bytes([version, 0]) + struct.pack("<Q", robot_id)
     out += _discovery_str(name)
-    out += struct.pack("<H", 0)
+    out += struct.pack("<H", len(topics))
+    for topic_name, topic_id, lane_tag, schema_id, published, subscribed in topics:
+        flags = (1 if published else 0) | (2 if subscribed else 0)
+        out += bytes([flags, lane_tag])
+        out += struct.pack("<IQ", topic_id, schema_id)
+        out += _discovery_str(topic_name)
     if version == 2:
         out += struct.pack("<H", len(params))
         for param_name, type_tag, value in params:
@@ -273,6 +279,38 @@ def metadata_packet(robot_id: int, name: str, params=(), version: int = 2) -> by
             out += struct.pack("<H", len(nb)) + bytes([type_tag]) + struct.pack("<H", len(vb))
             out += nb + vb
     return out
+
+
+def fnv1a64(text: str) -> int:
+    h = 0xCBF29CE484222325
+    for byte in text.encode("utf-8"):
+        h ^= byte
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def control_frame_packet(
+    sender_id: int,
+    topic_id: int,
+    schema_id: int,
+    seq: int = 1,
+    lane_tag: int = 2,
+    payload: bytes = b"",
+) -> bytes:
+    body = bytearray(52)
+    body[0:4] = b"FLSH"
+    body[4] = 1
+    body[5] = 1
+    body[6] = lane_tag
+    struct.pack_into("<Q", body, 8, sender_id)
+    struct.pack_into("<I", body, 16, topic_id)
+    struct.pack_into("<Q", body, 20, schema_id)
+    struct.pack_into("<Q", body, 28, seq)
+    struct.pack_into("<Q", body, 36, time.monotonic_ns())
+    struct.pack_into("<I", body, 44, len(payload))
+    crc = zlib.crc32(bytes(body[5:48]) + payload) & 0xFFFFFFFF
+    struct.pack_into("<I", body, 48, crc)
+    return bytes(body) + payload
 
 
 class FakeDiscovery:
@@ -294,6 +332,86 @@ class FakeDiscovery:
                 except OSError:
                     pass
             self.stop.wait(self.interval)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop.set()
+        self.thread.join(timeout=2)
+        self.sock.close()
+
+
+class FakeTopicNode:
+    def __init__(self, robot_id: int, name: str, topic_name: str, schema_id: int = 0x1234):
+        self.robot_id = robot_id
+        self.topic_name = topic_name
+        self.topic_id = fnv1a64(topic_name) & 0xFFFFFFFF
+        self.schema_id = schema_id
+        self.seq = 1
+        self.stop = threading.Event()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        self.sock.bind(("", 7401))
+        mreq = struct.pack(
+            "4s4s",
+            socket.inet_aton("239.255.77.77"),
+            socket.inet_aton("0.0.0.0"),
+        )
+        self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+        self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+        self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+        self.sock.setblocking(False)
+        self.packets = [
+            beacon_packet(robot_id, 17901, 17902),
+            metadata_packet(
+                robot_id,
+                name,
+                topics=[(topic_name, self.topic_id, 2, schema_id, True, False)],
+            ),
+        ]
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        target = ("239.255.77.77", 7401)
+        while not self.stop.is_set():
+            for packet in self.packets:
+                try:
+                    self.sock.sendto(packet, target)
+                except OSError:
+                    pass
+            while True:
+                try:
+                    data, addr = self.sock.recvfrom(8192)
+                except OSError:
+                    break
+                if (
+                    len(data) >= 18
+                    and data[:4] == b"FLBE"
+                    and data[4] == 1
+                    and data[5] == 1
+                ):
+                    rid = struct.unpack_from("<Q", data, 6)[0]
+                    if rid == self.robot_id:
+                        continue
+                    control_port = struct.unpack_from("<H", data, 14)[0]
+                    if control_port == 0:
+                        continue
+                    frame = control_frame_packet(
+                        self.robot_id,
+                        self.topic_id,
+                        self.schema_id,
+                        seq=self.seq,
+                    )
+                    self.seq += 1
+                    try:
+                        self.sock.sendto(frame, (addr[0], control_port))
+                    except OSError:
+                        pass
+            self.stop.wait(0.03)
 
     def __enter__(self):
         self.thread.start()
@@ -1394,6 +1512,65 @@ class CliTests(unittest.TestCase):
         list_pkg = run_cli(["__complete", "launch", "list", ""], cwd=self.ws)
         self.assertEqual(list_pkg.returncode, 0, list_pkg.stderr)
         self.assertIn("demo", list_pkg.stdout.splitlines())
+
+    def test_topic_info_completion_avoids_metadata_fallback_duplicates(self):
+        runtime = self.ws / "runtime"
+        runtime.mkdir()
+        topic_name = "remote_topic"
+        schema_id = 0x1234
+        with FakeTopicNode(7777, "remote_node", topic_name, schema_id):
+            listed = run_cli(
+                ["topic", "list", "--timeout-ms", "800"],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+            self.assertIn(topic_name, listed.stdout)
+            comp = run_cli(
+                ["__complete", "topic", "info", ""],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+            names = comp.stdout.splitlines()
+            self.assertIn(topic_name, names)
+            fallback = f"topic_{fnv1a64(topic_name) & 0xFFFFFFFF:08x}"
+            self.assertNotIn(fallback, names)
+            self.assertEqual(len(names), len(set(names)))
+
+    def test_topic_completion_includes_current_workspace_topics_with_active_underlay(self):
+        self.runtime = self.ws / "runtime"
+        demo_src = self.ws / "demo" / "src" / "talker.blood"
+        demo_src.write_text(
+            demo_src.read_text()
+            + '\nfn bindings() {\n'
+            + '    let node = flesh.Node.open("talker")\n'
+            + '    let pub = node.advertise<demo.Ping>("cmd", flesh.Lane.Critical)\n'
+            + '}\n'
+        )
+        under = self.ws / "under"
+        under.mkdir()
+        (under / "workspace.blood").write_text('Workspace { members: ["other"] }\n')
+        other = make_package(under, "other", node="listener")
+        other_src = other / "src" / "listener.blood"
+        other_src.write_text(
+            other_src.read_text()
+            + '\nfn bindings() {\n'
+            + '    let node = flesh.Node.open("listener")\n'
+            + '    let sub = node.subscribe<other.Ping>("extra", flesh.Lane.BestEffort)\n'
+            + '}\n'
+        )
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            {q(FLESH)} __complete topic echo ""
+        """
+        out = self.run_shell(script, cwd=self.ws)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        names = out.stdout.splitlines()
+        self.assertIn("cmd", names)
+        self.assertIn("extra", names)
 
     def test_launch_completion_keeps_current_workspace_with_active_underlay(self):
         self.runtime = self.ws / "runtime"
