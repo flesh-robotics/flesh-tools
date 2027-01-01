@@ -92,3 +92,10 @@ Set `FLESH_BIN` to test a specific binary, or put `flesh` on `PATH`.
 
 The core middleware lives in `flesh-robotics/flesh`; examples live in
 `flesh-robotics/flesh-examples`.
+
+## Documentation
+
+- Full CLI reference: `docs/CLI_REFERENCE.md`
+- Core architecture: `flesh-robotics/flesh/docs/ARCHITECTURE.md`
+- Core user guide: `flesh-robotics/flesh/docs/USER_GUIDE.md`
+
