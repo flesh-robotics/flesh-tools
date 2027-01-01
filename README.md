@@ -67,6 +67,21 @@ package. `flesh list`, `flesh pulse`, `flesh topic`, and completion use the
 same active workspace list; with none loaded, behavior falls back to
 current-directory workspace discovery.
 
+Active workspaces also act as source underlays for `flesh build`,
+`flesh check`, `flesh test`, and `flesh run`: a target package dependency
+declared by name only resolves from the target workspace first, then from the
+loaded workspaces in priority order. When a cross-workspace dependency is
+needed, `flesh` stages the dependency closure in a temporary Blood workspace,
+runs Blood there, and writes generated messages and binaries back to the
+original target packages. Underlay workspaces are never modified, and
+underlay packages are not built as outputs. This lets dependent workspaces
+such as `flesh-examples` drop the `vendor/flesh` submodule:
+
+```sh
+flesh workspace add /path/to/flesh
+flesh build
+```
+
 ## Tests
 
 ```sh
