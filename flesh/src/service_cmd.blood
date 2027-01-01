@@ -1,0 +1,943 @@
+/// Live service inspection and typed service call commands.
+namespace flesh
+
+priv const SERVICE_HEADER_BYTES: u64 = 52u64;
+priv const SERVICE_MAX_PAYLOAD: u64 = 60_000u64;
+priv const SERVICE_RETRY_NS: u64 = 100_000_000u64;
+
+priv struct ServiceServerView {
+    robot_id: u64,
+    name: str,
+    host: str,
+    control_port: u16,
+}
+
+priv struct ServiceGroup {
+    name: str,
+    service_id: u32,
+    type_name: str,
+    schema_id: u64,
+    servers: Vec<ServiceServerView>,
+}
+
+@derive(Copy)
+priv struct ServiceWireHeader {
+    sender_id: u64,
+    topic_id: u32,
+    schema_id: u64,
+    seq: u64,
+}
+
+priv fn service_usage() needs { std.sys.Stdio } {
+    eprint("usage: flesh service list [--timeout-ms N]\n")
+    eprint("       flesh service type <service> [--timeout-ms N]\n")
+    eprint("       flesh service info <service> [--timeout-ms N]\n")
+    eprint("       flesh service call <service> <Package.Service> <json> [--timeout-ms N]\n")
+}
+
+priv fn service_has_help(argv: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn cmd_service(argv: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    if argv.len() == 0u64 {
+        service_usage()
+        return 2u8
+    }
+    let sub = argv[0]
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        service_usage()
+        return 0u8
+    }
+    let rest = Vec.new<str>()
+    let i: u64 = 1u64
+    while i < argv.len() {
+        rest.push(argv[i].clone())
+        i += 1u64
+    }
+    if sub == "list" {
+        return cmd_service_list(rest)
+    }
+    if sub == "type" {
+        return cmd_service_type(rest)
+    }
+    if sub == "info" {
+        return cmd_service_info(rest)
+    }
+    if sub == "call" {
+        return cmd_service_call(rest)
+    }
+    eprint("${red("error:")} unknown service command '${sub}'\n")
+    service_usage()
+    2u8
+}
+
+priv fn find_group(groups: Vec<ServiceGroup>, name: str, type_name: str, schema_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < groups.len() {
+        let g = groups[i]
+        if g.name == name && g.type_name == type_name && g.schema_id == schema_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn collect_service_groups(nodes: Vec<NodeInfo>) -> Vec<ServiceGroup> {
+    let groups = Vec.new<ServiceGroup>()
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        let n = nodes[ni]
+        let si: u64 = 0u64
+        while si < n.services.len() {
+            let svc = n.services[si]
+            let found = find_group(groups, svc.name, svc.type_name, svc.schema_id)
+            let gi: u64 = match found {
+                .Some(v) => v,
+                .None => {
+                    groups.push(ServiceGroup {
+                        name: svc.name.clone(),
+                        service_id: svc.service_id,
+                        type_name: svc.type_name.clone(),
+                        schema_id: svc.schema_id,
+                        servers: Vec.new<ServiceServerView>(),
+                    })
+                    groups.len() - 1u64
+                },
+            }
+            let exists: bool = false
+            let sj: u64 = 0u64
+            while sj < groups[gi].servers.len() {
+                if groups[gi].servers[sj].robot_id == n.robot_id {
+                    exists = true
+                }
+                sj += 1u64
+            }
+            if !exists {
+                groups[gi].servers.push(ServiceServerView {
+                    robot_id: n.robot_id,
+                    name: n.name.clone(),
+                    host: n.host.clone(),
+                    control_port: n.control_port,
+                })
+            }
+            si += 1u64
+        }
+        ni += 1u64
+    }
+    groups
+}
+
+pub fn cmd_service_list(argv: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    if service_has_help(argv) {
+        eprint("usage: flesh service list [--timeout-ms N]\n")
+        return 0u8
+    }
+    let timeout_ms: u64 = 1300u64
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--timeout-ms" {
+            if i + 1u64 >= argv.len() {
+                eprint("${red("error:")} --timeout-ms requires a value\n")
+                return 2u8
+            }
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(argv[i + 1u64])?)
+            } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(v) => {
+                    timeout_ms = v
+                    i += 2u64
+                },
+                .None => {
+                    eprint("${red("error:")} bad timeout '${argv[i + 1u64]}'\n")
+                    return 2u8
+                },
+            }
+        } else if std.text.starts_with(a, "-") {
+            eprint("${red("error:")} unknown option '${a}'\n")
+            return 2u8
+        } else {
+            eprint("${red("error:")} too many arguments for service list\n")
+            return 2u8
+        }
+    }
+    let roots = workspace_roots(find_workspace_root())
+    let obs = match observe_session_roots(roots, timeout_ms) {
+        .Some(o) => o,
+        .None => return 1u8,
+    }
+    let groups = collect_service_groups(obs.nodes)
+    if groups.len() == 0u64 {
+        say("${yellow("No active services found")} ${dim("(waited ${timeout_ms} ms)")}\n")
+        return 0u8
+    }
+    let rows = Vec.new<Vec<str>>()
+    let gi: u64 = 0u64
+    while gi < groups.len() {
+        let g = groups[gi]
+        let row = Vec.new<str>()
+        row.push(g.name.clone())
+        row.push(g.type_name.clone())
+        row.push("0x${std.text.fmt_hex_u64(g.schema_id, 16u64)}")
+        row.push("${g.servers.len()}")
+        rows.push(row)
+        gi += 1u64
+    }
+    let headers: Vec<str> = [
+        "SERVICE".clone(),
+        "TYPE".clone(),
+        "SCHEMA".clone(),
+        "SERVERS".clone(),
+    ]
+    say(table(headers, rows))
+    say("${dim("${rows.len()} active service group(s), observed over ${timeout_ms} ms")}\n")
+    0u8
+}
+
+priv fn parse_service_target(
+    argv: Vec<str>,
+    usage: str,
+) -> Option<(str, u64)> needs { std.sys.Stdio } {
+    if service_has_help(argv) {
+        eprint(usage)
+        return .None
+    }
+    let target = ""
+    let have_target = false
+    let timeout_ms: u64 = 1300u64
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--timeout-ms" {
+            if i + 1u64 >= argv.len() {
+                eprint("${red("error:")} --timeout-ms requires a value\n")
+                return .None
+            }
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(argv[i + 1u64])?)
+            } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(v) => {
+                    timeout_ms = v
+                    i += 2u64
+                },
+                .None => {
+                    eprint("${red("error:")} bad timeout '${argv[i + 1u64]}'\n")
+                    return .None
+                },
+            }
+        } else if std.text.starts_with(a, "-") {
+            eprint("${red("error:")} unknown option '${a}'\n")
+            return .None
+        } else if !have_target {
+            target = a.clone()
+            have_target = true
+            i += 1u64
+        } else {
+            eprint("${red("error:")} too many arguments for ${usage}\n")
+            return .None
+        }
+    }
+    if !have_target || std.text.len(target) == 0u64 {
+        eprint("${red("error:")} missing service name\n")
+        return .None
+    }
+    .Some((target, timeout_ms))
+}
+
+pub fn cmd_service_type(argv: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    if service_has_help(argv) {
+        eprint("usage: flesh service type <service> [--timeout-ms N]\n")
+        return 0u8
+    }
+    let parsed = match parse_service_target(argv, "service type") {
+        .Some(p) => p,
+        .None => return 2u8,
+    }
+    let target = parsed.0
+    let timeout_ms = parsed.1
+    let roots = workspace_roots(find_workspace_root())
+    let obs = match observe_session_roots(roots, timeout_ms) {
+        .Some(o) => o,
+        .None => return 1u8,
+    }
+    let types = Vec.new<str>()
+    let ni: u64 = 0u64
+    while ni < obs.nodes.len() {
+        let n = obs.nodes[ni]
+        let si: u64 = 0u64
+        while si < n.services.len() {
+            let svc = n.services[si]
+            if svc.name == target {
+                let seen: bool = false
+                let ti: u64 = 0u64
+                while ti < types.len() {
+                    if types[ti] == svc.type_name {
+                        seen = true
+                    }
+                    ti += 1u64
+                }
+                if !seen {
+                    types.push(svc.type_name.clone())
+                }
+            }
+            si += 1u64
+        }
+        ni += 1u64
+    }
+    if types.len() == 0u64 {
+        eprint("${red("error:")} no active server for service '${target}'\n")
+        return 1u8
+    }
+    if types.len() > 1u64 {
+        eprint("${red("error:")} service '${target}' has multiple types:\n")
+        let ti: u64 = 0u64
+        while ti < types.len() {
+            eprint("  ${types[ti]}\n")
+            ti += 1u64
+        }
+        return 1u8
+    }
+    say("${types[0]}\n")
+    0u8
+}
+
+pub fn cmd_service_info(argv: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    if service_has_help(argv) {
+        eprint("usage: flesh service info <service> [--timeout-ms N]\n")
+        return 0u8
+    }
+    let parsed = match parse_service_target(argv, "service info") {
+        .Some(p) => p,
+        .None => return 2u8,
+    }
+    let target = parsed.0
+    let timeout_ms = parsed.1
+    let roots = workspace_roots(find_workspace_root())
+    let obs = match observe_session_roots(roots, timeout_ms) {
+        .Some(o) => o,
+        .None => return 1u8,
+    }
+    let groups = collect_service_groups(obs.nodes)
+    let matching = Vec.new<ServiceGroup>()
+    let gi: u64 = 0u64
+    while gi < groups.len() {
+        if groups[gi].name == target {
+            matching.push(groups[gi].clone())
+        }
+        gi += 1u64
+    }
+    if matching.len() == 0u64 {
+        eprint("${red("error:")} service not found: ${target}\n")
+        return 1u8
+    }
+    let service_id = matching[0].service_id
+    say(section("Service ${target}"))
+    say(kv("Service ID", "0x${std.text.fmt_hex_u64(service_id.to_u64(), 8u64)} (${service_id})"))
+    say(kv("Groups", "${matching.len()}"))
+    let mi: u64 = 0u64
+    while mi < matching.len() {
+        let g = matching[mi]
+        say(section("Type ${g.type_name}"))
+        say(kv("Schema", "0x${std.text.fmt_hex_u64(g.schema_id, 16u64)}"))
+        say(kv("Servers", "${g.servers.len()}"))
+        let si: u64 = 0u64
+        while si < g.servers.len() {
+            let s = g.servers[si]
+            let label = if std.text.len(s.name) > 0u64 {
+                "${green(s.name)} ${dim("(id=${s.robot_id})")} ${s.host}:${s.control_port}"
+            } else {
+                "id=${s.robot_id} ${s.host}:${s.control_port}".clone()
+            }
+            say(bullet(label))
+            si += 1u64
+        }
+        mi += 1u64
+    }
+    0u8
+}
+
+priv fn encode_service_fields(
+    fields: Vec<pulsec.Field>,
+    json_text: str,
+    package: str,
+    pulses: Vec<PulseInfo>,
+) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    let json_bytes = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(json_bytes.view_of())
+    let out = Vec.with_capacity_u8(128u64)
+    let ok: bool = try {
+        let good: bool = true
+        let i: u64 = 0u64
+        while i < fields.len() && good {
+            let f = fields[i]
+            let fc = cur.field(f.name)?
+            good = encode_value_into(f.ty, fc, package, pulses, mut out)?
+            i += 1u64
+        }
+        good
+    } catch {
+        std.json.Bad { .. } => {
+            eprint("${red("error:")} invalid JSON service request\n")
+            false
+        },
+    }
+    if !ok {
+        eprint("${red("error:")} service request JSON does not match the service definition\n")
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn decode_service_fields(
+    fields: Vec<pulsec.Field>,
+    data: [u8],
+    package: str,
+    pulses: Vec<PulseInfo>,
+) -> Option<str> needs { std.sys.Stdio } {
+    let out = ""
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let f = fields[i]
+        let item = match decode_value(f.ty, data, cursor, package, pulses) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        out.push(bold(cyan(f.name)))
+        out.push(": ")
+        out.push(item.0)
+        out.push("\n")
+        cursor = item.1
+        i += 1u64
+    }
+    if cursor != data.len() {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn encode_service_wire(
+    sender_id: u64,
+    topic_id: u32,
+    schema_id: u64,
+    seq: u64,
+    send_ts_ns: u64,
+    payload: [u8],
+) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(SERVICE_HEADER_BYTES + payload.len())
+    out.push_byte(0x46u8)
+    out.push_byte(0x4Cu8)
+    out.push_byte(0x53u8)
+    out.push_byte(0x48u8)
+    out.push_byte(1u8)
+    out.push_byte(3u8)
+    out.push_byte(4u8)
+    out.push_byte(0u8)
+    out.push_u64_le(sender_id)
+    out.push_u32_le(topic_id)
+    out.push_u64_le(schema_id)
+    out.push_u64_le(seq)
+    out.push_u64_le(send_ts_ns)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_u32_le(0u32)
+    out.push_bytes(payload)
+    let view = out.view_of()
+    let crc = frame_checksum(view[5u64..48u64], view[52u64..])
+    out.put_u32_le(48u64, crc)
+    out
+}
+
+priv fn decode_service_wire(data: [u8]) -> Option<ServiceWireHeader> {
+    if data.len() < SERVICE_HEADER_BYTES {
+        return .None
+    }
+    if data[0] != 0x46u8 || data[1] != 0x4Cu8 || data[2] != 0x53u8 || data[3] != 0x48u8 {
+        return .None
+    }
+    if data[4] != 1u8 || data[5] != 3u8 || data[6] != 4u8 {
+        return .None
+    }
+    let payload_len = std.bytes.load_u32_le(data, 44u64).to_u64()
+    if data.len() != SERVICE_HEADER_BYTES + payload_len {
+        return .None
+    }
+    let want_crc = std.bytes.load_u32_le(data, 48u64)
+    let got_crc = frame_checksum(data[5u64..48u64], data[52u64..])
+    if want_crc != got_crc {
+        return .None
+    }
+    .Some(ServiceWireHeader {
+        sender_id: std.bytes.load_u64_le(data, 8u64),
+        topic_id: std.bytes.load_u32_le(data, 16u64),
+        schema_id: std.bytes.load_u64_le(data, 20u64),
+        seq: std.bytes.load_u64_le(data, 28u64),
+    })
+}
+
+priv fn find_server_for_service(
+    nodes: Vec<NodeInfo>,
+    service_name: str,
+    schema_id: u64,
+) -> (bool, u64, str, str, u16) {
+    let found: bool = false
+    let best_id: u64 = 0u64
+    let best_name = ""
+    let best_host = ""
+    let best_port: u16 = 0u16
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        let n = nodes[ni]
+        let si: u64 = 0u64
+        while si < n.services.len() {
+            let svc = n.services[si]
+            if svc.name == service_name && svc.schema_id == schema_id {
+                if !found || n.robot_id < best_id {
+                    found = true
+                    best_id = n.robot_id
+                    best_name = n.name.clone()
+                    best_host = n.host.clone()
+                    best_port = n.control_port
+                }
+            }
+            si += 1u64
+        }
+        ni += 1u64
+    }
+    (found, best_id, best_name, best_host, best_port)
+}
+
+priv fn find_mismatch_for_service(
+    nodes: Vec<NodeInfo>,
+    service_name: str,
+    schema_id: u64,
+) -> (bool, u64) {
+    let found: bool = false
+    let best_id: u64 = 0u64
+    let best_schema: u64 = 0u64
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        let n = nodes[ni]
+        let si: u64 = 0u64
+        while si < n.services.len() {
+            let svc = n.services[si]
+            if svc.name == service_name && svc.schema_id != schema_id {
+                if !found || n.robot_id < best_id {
+                    found = true
+                    best_id = n.robot_id
+                    best_schema = svc.schema_id
+                }
+            }
+            si += 1u64
+        }
+        ni += 1u64
+    }
+    (found, best_schema)
+}
+
+priv fn call_service_wire(
+    service_name: str,
+    schema_id: u64,
+    request_bytes: Vec<u8>,
+    deadline: u64,
+) -> Option<Vec<u8>> needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+    std.sys.Stdio,
+} {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?)
+    } catch {
+        _ => .None,
+    }
+    let ctl_fd = match fd_opt {
+        .Some(f) => f,
+        .None => {
+            eprint("${red("error:")} could not open UDP control socket\n")
+            return .None
+        },
+    }
+    defer std.sys.Net.close_quiet(move ctl_fd)
+    let nb1 = try {
+        std.sys.Net.set_nonblocking(ctl_fd, true)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !nb1 {
+        eprint("${red("error:")} could not configure UDP control socket\n")
+        return .None
+    }
+    let local_port: u16 = try {
+        std.sys.Net.local_port(ctl_fd)?
+    } catch {
+        _ => 0u16,
+    }
+    let dfd_opt = bind_reusable_udp(7401u16)
+    let dfd = match dfd_opt {
+        .Some(f) => f,
+        .None => {
+            eprint("${red("error:")} could not open discovery socket on UDP 7401\n")
+            return .None
+        },
+    }
+    defer std.sys.Net.close_quiet(move dfd)
+    let group = std.sys.Ipv4Addr.from_octets([239u8, 255u8, 77u8, 77u8])
+    let joined = try {
+        std.sys.Net.join_multicast_v4(dfd, group, std.sys.Ipv4Addr.UNSPECIFIED)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !joined {
+        eprint("${red("error:")} could not join discovery multicast group\n")
+        return .None
+    }
+    let nb2 = try {
+        std.sys.Net.set_nonblocking(dfd, true)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !nb2 {
+        eprint("${red("error:")} could not configure discovery socket\n")
+        return .None
+    }
+    let service_id = topic_id_of_name(service_name)
+    let my_id = client_id()
+    let nodes = Vec.new<NodeInfo>()
+    let dbuf = std.bytes.Bytes.with_capacity(8192u64)
+    let next_beacon: u64 = 0u64
+    let found: bool = false
+    let found_id: u64 = 0u64
+    let found_name = ""
+    let found_host = ""
+    let found_port: u16 = 0u16
+    while !found && std.perf.now_ns() < deadline {
+        let now = std.perf.now_ns()
+        if next_beacon == 0u64 || now >= next_beacon {
+            let _ = send_beacon(ctl_fd, 1u8, local_port)
+            next_beacon = std.u64.saturating_add(now, 300_000_000u64)
+        }
+        let draining: bool = true
+        while draining {
+            dbuf.clear()
+            let got: Option<std.sys.DatagramInfo> = try {
+                .Some(std.sys.Net.recv_from(dfd, mut dbuf, 8192u64)?)
+            } catch {
+                _ => .None,
+            }
+            match got {
+                .None => draining = false,
+                .Some(info) => {
+                    let data = dbuf.view_of()
+                    match beacon_fields(data, info.len) {
+                        .Some((kind, id, cp, bp)) => {
+                            if id != my_id {
+                                nodes = update_nodes(
+                                    nodes,
+                                    kind,
+                                    id,
+                                    socket_host(info.addr),
+                                    cp,
+                                    bp,
+                                    std.perf.now_ns(),
+                                )
+                            }
+                        },
+                        .None => {
+                            match parse_metadata(data, info.len) {
+                                .Some(meta) => {
+                                    if meta.robot_id != my_id {
+                                        nodes = update_node_meta(
+                                            nodes,
+                                            meta,
+                                            socket_host(info.addr),
+                                            std.perf.now_ns(),
+                                        )
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                    }
+                },
+            }
+        }
+        let hit = find_server_for_service(nodes, service_name, schema_id)
+        if hit.0 {
+            found = true
+            found_id = hit.1
+            found_name = hit.2
+            found_host = hit.3
+            found_port = hit.4
+        } else {
+            std.time.sleep(std.time.millis(4))
+        }
+    }
+    if !found {
+        let mism = find_mismatch_for_service(nodes, service_name, schema_id)
+        if mism.0 {
+            eprint("${red("error:")} schema mismatch for service '${service_name}': local 0x${std.text.fmt_hex_u64(schema_id, 16u64)}, server 0x${std.text.fmt_hex_u64(mism.1, 16u64)}\n")
+        } else {
+            eprint("${red("error:")} no server found for service '${service_name}'\n")
+        }
+        return .None
+    }
+    let dest_opt: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(found_host.clone(), found_port)?)
+    } catch {
+        _ => .None,
+    }
+    let dest = match dest_opt {
+        .Some(a) => a,
+        .None => {
+            eprint("${red("error:")} invalid service endpoint ${found_host}:${found_port}\n")
+            return .None
+        },
+    }
+    let payload = Vec.with_capacity_u8(request_bytes.len() + 1u64)
+    payload.push_byte(1u8)
+    payload.push_bytes(request_bytes.view_of())
+    if payload.len() > SERVICE_MAX_PAYLOAD {
+        eprint("${red("error:")} service request exceeds ${SERVICE_MAX_PAYLOAD} bytes\n")
+        return .None
+    }
+    let seed = my_id
+        ^ std.time.wall_ns().to_u64()
+        ^ (service_id.to_u64() << 17u64)
+        ^ schema_id
+    let request_id: u64 = if seed == 0u64 { 1u64 } else { seed }
+    let frame = encode_service_wire(
+        my_id,
+        service_id,
+        schema_id,
+        request_id,
+        std.time.wall_ns().to_u64(),
+        payload.view_of(),
+    )
+    let cbuf = std.bytes.Bytes.with_capacity(SERVICE_HEADER_BYTES + SERVICE_MAX_PAYLOAD)
+    let next_send: u64 = 0u64
+    let reply: Option<Vec<u8>> = .None
+    while reply is .None && std.perf.now_ns() < deadline {
+        let now = std.perf.now_ns()
+        if next_send == 0u64 || now >= next_send {
+            let sent: bool = try {
+                let _ = std.sys.Net.send_to(ctl_fd, dest, frame.view_of())?
+                true
+            } catch {
+                _ => false,
+            }
+            if !sent {
+                eprint("${red("error:")} failed to send service request\n")
+                return .None
+            }
+            next_send = std.u64.saturating_add(now, SERVICE_RETRY_NS)
+        }
+        let draining: bool = true
+        while draining {
+            cbuf.clear()
+            let got: Option<std.sys.DatagramInfo> = try {
+                .Some(std.sys.Net.recv_from(ctl_fd, mut cbuf, SERVICE_HEADER_BYTES + SERVICE_MAX_PAYLOAD)?)
+            } catch {
+                _ => .None,
+            }
+            match got {
+                .None => draining = false,
+                .Some(info) => {
+                    if info.len >= SERVICE_HEADER_BYTES && info.addr == dest {
+                        let data = cbuf.view_of()
+                        let bytes = data[0u64..info.len]
+                        match decode_service_wire(bytes) {
+                            .Some(h) => {
+                                if h.sender_id == found_id
+                                    && h.topic_id == service_id
+                                    && h.schema_id == schema_id
+                                    && h.seq == request_id
+                                {
+                                    let body = bytes[SERVICE_HEADER_BYTES..info.len]
+                                    if body.len() >= 1u64 && body[0] == 2u8 {
+                                        reply = .Some(body[1u64..].to_vec())
+                                        draining = false
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+            }
+        }
+        if reply is .None {
+            let now2 = std.perf.now_ns()
+            if now2 >= deadline {
+                // exit the wait loop below
+            } else {
+                let remain = deadline - now2
+                let wait_ns = if remain < 2_000_000u64 { remain } else { 2_000_000u64 }
+                if wait_ns > 0u64 {
+                    std.time.sleep(std.time.nanos(wait_ns))
+                }
+            }
+        }
+    }
+    match reply {
+        .Some(v) => {
+            let _ = found_name
+            .Some(v)
+        },
+        .None => {
+            eprint("${red("error:")} service call timed out\n")
+            .None
+        },
+    }
+}
+
+pub fn cmd_service_call(argv: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    if service_has_help(argv) {
+        eprint("usage: flesh service call <service> <Package.Service> <json> [--timeout-ms N]\n")
+        return 0u8
+    }
+    let positionals = Vec.new<str>()
+    let timeout_ms: u64 = 1300u64
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--timeout-ms" {
+            if i + 1u64 >= argv.len() {
+                eprint("${red("error:")} --timeout-ms requires a value\n")
+                return 2u8
+            }
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(argv[i + 1u64])?)
+            } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(v) => {
+                    timeout_ms = v
+                    i += 2u64
+                },
+                .None => {
+                    eprint("${red("error:")} bad timeout '${argv[i + 1u64]}'\n")
+                    return 2u8
+                },
+            }
+        } else if std.text.starts_with(a, "-") {
+            eprint("${red("error:")} unknown option '${a}'\n")
+            return 2u8
+        } else {
+            positionals.push(a.clone())
+            i += 1u64
+        }
+    }
+    if positionals.len() != 3u64 {
+        eprint("${red("error:")} usage: flesh service call <service> <Package.Service> <json> [--timeout-ms N]\n")
+        return 2u8
+    }
+    let service_name = positionals[0]
+    let type_name = positionals[1]
+    let json_text = positionals[2]
+    let start_ns = std.perf.now_ns()
+    let deadline = std.u64.saturating_add(
+        start_ns,
+        std.u64.saturating_mul(timeout_ms, 1_000_000u64),
+    )
+    let roots = workspace_roots(find_workspace_root())
+    let services = match collect_services_roots(roots) {
+        .Some(s) => s,
+        .None => return 1u8,
+    }
+    let idx = match find_service_by_type(services, type_name) {
+        .Some(v) => v,
+        .None => {
+            eprint("${red("error:")} service definition not found: ${type_name}\n")
+            return 1u8
+        },
+    }
+    let svc = services[idx]
+    let pulses = match collect_pulses_roots(roots) {
+        .Some(p) => p,
+        .None => return 1u8,
+    }
+    let packed = match encode_service_fields(svc.request_fields, json_text, svc.package, pulses) {
+        .Some(v) => v,
+        .None => return 1u8,
+    }
+    if packed.len() + 1u64 > SERVICE_MAX_PAYLOAD {
+        eprint("${red("error:")} service request exceeds ${SERVICE_MAX_PAYLOAD} bytes\n")
+        return 1u8
+    }
+    let response = match call_service_wire(service_name, svc.schema_id, packed, deadline) {
+        .Some(v) => v,
+        .None => return 1u8,
+    }
+    let text = match decode_service_fields(svc.response_fields, response.view_of(), svc.package, pulses) {
+        .Some(t) => t,
+        .None => {
+            eprint("${red("error:")} malformed service response\n")
+            return 1u8
+        },
+    }
+    if std.text.len(text) > 0u64 {
+        say(text)
+    }
+    0u8
+}

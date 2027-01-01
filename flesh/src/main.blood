@@ -9,6 +9,7 @@
 ///   flesh pulse list [DIR]
 ///   flesh pulse show <Message> [DIR]
 ///   flesh topic list|pub|echo|hz ...
+///   flesh service list|type|info|call ...
 ///   flesh workspace add|list|remove|clear ...
 ///   flesh --version
 ///
@@ -940,6 +941,10 @@ priv fn usage() needs { std.sys.Stdio } {
     eprint("  ${cyan("flesh param get")} <node-name|id> <param-name> [--timeout-ms N]\n")
     eprint("  ${cyan("flesh param list")} <node-name|id> [--timeout-ms N]\n")
     eprint("  ${cyan("flesh param dump")} <node-name|id> [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh service list")} [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh service type")} <service> [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh service info")} <service> [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh service call")} <service> <Package.Service> <json> [--timeout-ms N]\n")
     eprint("\n${bold("Other")}\n")
     eprint("  ${cyan("flesh --version")}\n")
     eprint("  ${cyan("flesh help")}\n")
@@ -964,7 +969,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     }
     if command != "build" && command != "check" && command != "test" && command != "run"
         && command != "list" && command != "pulse" && command != "topic" && command != "node"
-        && command != "param" && command != "launch" && command != "workspace"
+        && command != "param" && command != "service" && command != "launch" && command != "workspace"
         && command != "completion" && command != "__complete"
     {
         eprint("flesh: unknown command '${command}'\n")
@@ -972,7 +977,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         return 2u8
     }
     if command == "list" || command == "pulse" || command == "topic" || command == "node"
-        || command == "param" || command == "launch" || command == "workspace"
+        || command == "param" || command == "service" || command == "launch" || command == "workspace"
         || command == "completion" || command == "__complete"
     {
         let sub_argv = Vec.new<str>()
@@ -995,6 +1000,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         }
         if command == "param" {
             return cmd_param(sub_argv)
+        }
+        if command == "service" {
+            return cmd_service(sub_argv)
         }
         if command == "launch" {
             return cmd_launch(sub_argv)

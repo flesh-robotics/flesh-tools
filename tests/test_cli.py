@@ -357,6 +357,137 @@ class FakeDiscovery:
         self.sock.close()
 
 
+def service_frame_packet(
+    sender_id: int,
+    topic_id: int,
+    schema_id: int,
+    seq: int,
+    payload: bytes,
+) -> bytes:
+    header = bytearray(52)
+    header[0:4] = b"FLSH"
+    header[4] = 1
+    header[5] = 3
+    header[6] = 4
+    struct.pack_into("<Q", header, 8, sender_id)
+    struct.pack_into("<I", header, 16, topic_id)
+    struct.pack_into("<Q", header, 20, schema_id)
+    struct.pack_into("<Q", header, 28, seq)
+    struct.pack_into("<Q", header, 36, time.time_ns())
+    struct.pack_into("<I", header, 44, len(payload))
+    crc = zlib.crc32(bytes(header[5:48]) + payload) & 0xFFFFFFFF
+    struct.pack_into("<I", header, 48, crc)
+    return bytes(header) + payload
+
+
+def decode_service_frame_packet(data: bytes):
+    if len(data) < 52 or data[:4] != b"FLSH" or data[4] != 1 or data[5] != 3 or data[6] != 4:
+        return None
+    payload_len = struct.unpack_from("<I", data, 44)[0]
+    payload = data[52:]
+    if len(payload) != payload_len:
+        return None
+    crc = zlib.crc32(data[5:48] + payload) & 0xFFFFFFFF
+    if crc != struct.unpack_from("<I", data, 48)[0]:
+        return None
+    sender_id = struct.unpack_from("<Q", data, 8)[0]
+    topic_id = struct.unpack_from("<I", data, 16)[0]
+    schema_id = struct.unpack_from("<Q", data, 20)[0]
+    seq = struct.unpack_from("<Q", data, 28)[0]
+    return sender_id, topic_id, schema_id, seq, payload
+
+
+def read_varint(data: bytes, pos: int):
+    shift = 0
+    value = 0
+    while pos < len(data):
+        b = data[pos]
+        pos += 1
+        value |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return value, pos
+        shift += 7
+        if shift >= 64:
+            return None
+    return None
+
+
+def zigzag_decode(z: int) -> int:
+    return z // 2 if z % 2 == 0 else -((z // 2) + 1)
+
+
+def zigzag_encode(v: int) -> int:
+    return (v << 1) if v >= 0 else (((-v) << 1) - 1)
+
+
+def push_varint(value: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+class FakeServiceResponder:
+    def __init__(self, robot_id: int, handler):
+        self.robot_id = robot_id
+        self.handler = handler
+        self.calls = []
+        self.stop = threading.Event()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        self.sock.bind(("0.0.0.0", 0))
+        self.port = self.sock.getsockname()[1]
+        self.sock.settimeout(0.05)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        while not self.stop.is_set():
+            try:
+                data, addr = self.sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            parsed = decode_service_frame_packet(data)
+            if parsed is None:
+                continue
+            _sender, topic_id, schema_id, seq, payload = parsed
+            if not payload or payload[0] != 1:
+                continue
+            req = payload[1:]
+            self.calls.append((topic_id, schema_id, seq, req))
+            response = self.handler(req)
+            if response is None:
+                continue
+            packet = service_frame_packet(
+                self.robot_id,
+                topic_id,
+                schema_id,
+                seq,
+                b"\x02" + response,
+            )
+            try:
+                self.sock.sendto(packet, addr)
+            except OSError:
+                pass
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self.thread.join(timeout=2)
+
+
 class FakeTopicNode:
     def __init__(self, robot_id: int, name: str, topic_name: str, schema_id: int = 0x1234):
         self.robot_id = robot_id
@@ -1615,6 +1746,280 @@ class CliTests(unittest.TestCase):
         )
         self.assertEqual(flags.returncode, 0, flags.stderr)
         self.assertIn("--timeout-ms", flags.stdout.splitlines())
+
+    def test_service_list_type_and_info_grouping(self):
+        runtime = self.ws / "runtime"
+        runtime.mkdir()
+        add_id = fnv1a64("add_two_ints") & 0xFFFFFFFF
+        conflict_id = fnv1a64("schema_conflict") & 0xFFFFFFFF
+        packets = [
+            beacon_packet(101, 18101, 18102),
+            metadata_packet(
+                101,
+                "server_a",
+                version=3,
+                services=[
+                    ("add_two_ints", add_id, 0x1111, "demo.AddTwoInts"),
+                    ("schema_conflict", conflict_id, 0x4444, "demo.SameType"),
+                ],
+            ),
+            beacon_packet(102, 18103, 18104),
+            metadata_packet(
+                102,
+                "server_b",
+                version=3,
+                services=[("schema_conflict", conflict_id, 0x5555, "demo.SameType")],
+            ),
+            beacon_packet(103, 18105, 18106),
+            metadata_packet(
+                103,
+                "server_c",
+                version=3,
+                services=[("add_two_ints", add_id, 0x3333, "other.AddTwoInts")],
+            ),
+        ]
+        with FakeDiscovery(packets):
+            listed = run_cli(
+                ["service", "list", "--timeout-ms", "500"],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+            self.assertIn("SERVICE", listed.stdout)
+            self.assertIn("TYPE", listed.stdout)
+            self.assertIn("SCHEMA", listed.stdout)
+            self.assertIn("SERVERS", listed.stdout)
+            self.assertIn("add_two_ints", listed.stdout)
+            self.assertIn("demo.AddTwoInts", listed.stdout)
+            self.assertIn("other.AddTwoInts", listed.stdout)
+            self.assertIn("0x0000000000001111", listed.stdout)
+            self.assertIn("0x0000000000003333", listed.stdout)
+            lines = [l for l in listed.stdout.splitlines() if "add_two_ints" in l]
+            self.assertEqual(len(lines), 2, listed.stdout)
+
+            multi = run_cli(
+                ["service", "type", "add_two_ints", "--timeout-ms", "500"],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(multi.returncode, 1)
+            self.assertIn("multiple types", multi.stderr)
+            self.assertIn("demo.AddTwoInts", multi.stderr)
+            self.assertIn("other.AddTwoInts", multi.stderr)
+
+            one = run_cli(
+                ["service", "type", "schema_conflict", "--timeout-ms", "500"],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(one.returncode, 0, one.stderr)
+            self.assertEqual(one.stdout.strip(), "demo.SameType")
+
+            info = run_cli(
+                ["service", "info", "schema_conflict", "--timeout-ms", "500"],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(info.returncode, 0, info.stderr)
+            self.assertIn("demo.SameType", info.stdout)
+            self.assertIn("0x0000000000004444", info.stdout)
+            self.assertIn("0x0000000000005555", info.stdout)
+            self.assertIn("server_a", info.stdout)
+            self.assertIn("server_b", info.stdout)
+            self.assertIn("18101", info.stdout)
+            self.assertIn("18103", info.stdout)
+
+            missing_type = run_cli(
+                ["service", "type", "absent", "--timeout-ms", "100"],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(missing_type.returncode, 1)
+            missing_info = run_cli(
+                ["service", "info", "absent", "--timeout-ms", "100"],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(missing_info.returncode, 1)
+        empty = run_cli(
+            ["service", "list", "--timeout-ms", "100"],
+            cwd=self.ws,
+            env={"XDG_RUNTIME_DIR": str(runtime)},
+        )
+        self.assertEqual(empty.returncode, 0, empty.stderr)
+        self.assertIn("No active services found", empty.stdout)
+
+    def test_service_call_encodes_json_and_decodes_response(self):
+        runtime = self.ws / "runtime"
+        runtime.mkdir()
+        services = self.ws / "demo" / "services"
+        services.mkdir()
+        (services / "AddTwoInts.srv").write_text("int64 a\nint64 b\n---\nint64 sum\n")
+        schema_id = fnv1a64("demo.AddTwoInts{request:a:i64;b:i64;response:sum:i64;}")
+
+        def add_handler(req: bytes):
+            a, pos = read_varint(req, 0)
+            b, pos = read_varint(req, pos)
+            a = zigzag_decode(a)
+            b = zigzag_decode(b)
+            return push_varint(zigzag_encode(a + b))
+
+        service_id = fnv1a64("add_two_ints") & 0xFFFFFFFF
+        with FakeServiceResponder(601, add_handler) as responder:
+            packets = [
+                beacon_packet(601, responder.port, 18112),
+                metadata_packet(
+                    601,
+                    "math",
+                    version=3,
+                    services=[("add_two_ints", service_id, schema_id, "demo.AddTwoInts")],
+                ),
+            ]
+            with FakeDiscovery(packets):
+                ok = run_cli(
+                    ["service", "call", "add_two_ints", "demo.AddTwoInts", '{"a": 2, "b": 3}', "--timeout-ms", "1000"],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(ok.returncode, 0, ok.stderr)
+                self.assertEqual(ok.stdout.strip(), "sum: 5")
+                self.assertGreaterEqual(len(responder.calls), 1)
+                self.assertEqual(responder.calls[0][1], schema_id)
+
+                bad_json = run_cli(
+                    ["service", "call", "add_two_ints", "demo.AddTwoInts", "{bad", "--timeout-ms", "1000"],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(bad_json.returncode, 1)
+                self.assertIn("JSON", bad_json.stderr.upper())
+
+                unknown_type = run_cli(
+                    ["service", "call", "add_two_ints", "demo.Missing", '{"a": 1, "b": 2}'],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(unknown_type.returncode, 1)
+                self.assertIn("not found", unknown_type.stderr)
+
+                usage = run_cli(["service", "call", "add_two_ints"], cwd=self.ws)
+                self.assertEqual(usage.returncode, 2)
+                unknown_opt = run_cli(
+                    ["service", "call", "add_two_ints", "demo.AddTwoInts", "{}", "--nope"],
+                    cwd=self.ws,
+                )
+                self.assertEqual(unknown_opt.returncode, 2)
+
+        with FakeServiceResponder(602, add_handler) as responder:
+            packets = [
+                beacon_packet(602, responder.port, 18114),
+                metadata_packet(
+                    602,
+                    "math",
+                    version=3,
+                    services=[("add_two_ints", service_id, 0xDEADBEEF, "demo.AddTwoInts")],
+                ),
+            ]
+            with FakeDiscovery(packets):
+                mismatch = run_cli(
+                    ["service", "call", "add_two_ints", "demo.AddTwoInts", '{"a": 1, "b": 1}', "--timeout-ms", "600"],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(mismatch.returncode, 1)
+                self.assertIn("schema mismatch", mismatch.stderr.lower())
+
+        with FakeServiceResponder(603, lambda req: None) as responder:
+            packets = [
+                beacon_packet(603, responder.port, 18116),
+                metadata_packet(
+                    603,
+                    "slow",
+                    version=3,
+                    services=[("add_two_ints", service_id, schema_id, "demo.AddTwoInts")],
+                ),
+            ]
+            with FakeDiscovery(packets):
+                timed_out = run_cli(
+                    ["service", "call", "add_two_ints", "demo.AddTwoInts", '{"a": 1, "b": 1}', "--timeout-ms", "250"],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(timed_out.returncode, 1)
+                self.assertIn("timed out", timed_out.stderr.lower())
+
+        no_server = run_cli(
+            ["service", "call", "add_two_ints", "demo.AddTwoInts", '{"a": 1, "b": 1}', "--timeout-ms", "150"],
+            cwd=self.ws,
+            env={"XDG_RUNTIME_DIR": str(runtime)},
+        )
+        self.assertEqual(no_server.returncode, 1)
+        self.assertIn("no server", no_server.stderr.lower())
+
+    def test_service_call_handles_strings_and_empty_responses(self):
+        runtime = self.ws / "runtime"
+        runtime.mkdir()
+        services = self.ws / "demo" / "services"
+        services.mkdir()
+        (services / "Echo.srv").write_text("string name\n---\nstring greeting\n")
+        (services / "SetFlag.srv").write_text("int64 flag\n---\n")
+        echo_schema = fnv1a64("demo.Echo{request:name:str;response:greeting:str;}")
+        flag_schema = fnv1a64("demo.SetFlag{request:flag:i64;response:}")
+
+        def echo_handler(req: bytes):
+            n, pos = read_varint(req, 0)
+            name = req[pos:pos + n].decode("utf-8")
+            out = ("hi " + name).encode("utf-8")
+            return push_varint(len(out)) + out
+
+        def flag_handler(req: bytes):
+            v, pos = read_varint(req, 0)
+            self.assertEqual(zigzag_decode(v), 7)
+            self.assertEqual(pos, len(req))
+            return b""
+
+        # One responder socket handles both services if their metadata names map
+        # to different schema ids; use two sequential fixtures for simplicity.
+        echo_id = fnv1a64("echo") & 0xFFFFFFFF
+        with FakeServiceResponder(604, echo_handler) as responder:
+            packets = [
+                beacon_packet(604, responder.port, 18118),
+                metadata_packet(
+                    604,
+                    "echo_node",
+                    version=3,
+                    services=[("echo", echo_id, echo_schema, "demo.Echo")],
+                ),
+            ]
+            with FakeDiscovery(packets):
+                out = run_cli(
+                    ["service", "call", "echo", "demo.Echo", '{"name": "bob"}', "--timeout-ms", "1000"],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout.strip(), 'greeting: "hi bob"')
+
+        flag_id = fnv1a64("set_flag") & 0xFFFFFFFF
+        with FakeServiceResponder(605, flag_handler) as responder:
+            packets = [
+                beacon_packet(605, responder.port, 18120),
+                metadata_packet(
+                    605,
+                    "flag_node",
+                    version=3,
+                    services=[("set_flag", flag_id, flag_schema, "demo.SetFlag")],
+                ),
+            ]
+            with FakeDiscovery(packets):
+                out = run_cli(
+                    ["service", "call", "set_flag", "demo.SetFlag", '{"flag": 7}', "--timeout-ms", "1000"],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertEqual(out.stdout, "")
+                self.assertGreaterEqual(len(responder.calls), 1)
 
     def test_topic_info_completion_avoids_metadata_fallback_duplicates(self):
         runtime = self.ws / "runtime"
