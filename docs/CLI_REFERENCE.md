@@ -1,8 +1,9 @@
 # `flesh` CLI reference
 
 The `flesh` binary is the workspace CLI shipped by `flesh-tools`. It wraps
-Blood builds/runs, compiles `.pulse` messages through `pulsec`, manages
-per-terminal workspace underlays, and provides live node/topic inspection.
+Blood builds/runs, compiles `.pulse` messages and `.srv` services through
+`pulsec`, manages per-terminal workspace underlays, and provides live
+node/topic/parameter/service inspection and calls.
 
 Global exit status: `0` success, `1` build/runtime/lookup failure, `2` invalid
 usage/options.
@@ -36,8 +37,12 @@ flesh list  [DIR]
 ```
 
 - `build`/`check`/`test` discover packages recursively under `DIR` (default
-  `.`), regenerate `.pulse` files into each package's `build/generated/`, order
-  packages by dependencies, and invoke Blood from the package directory.
+  `.`), regenerate `.pulse` messages and `.srv` services into each package's
+  `build/generated/`, order packages by dependencies, and invoke Blood from
+  the package directory. `.srv` files generate CamelCase
+  `<Name>Request`/`<Name>Response` types with `flesh.Message` and
+  `flesh.Service` impls; invalid or colliding definitions fail with
+  `path:line:column: message` diagnostics.
 - `run` resolves `<package> <node>` from active workspaces (or the current
   workspace when none are loaded), runs run-flag parsing, stages underlays when
   needed, and launches the entry with the remaining arguments.
@@ -141,6 +146,38 @@ flesh param dump <node-name|id> [--timeout-ms N]
 - `--timeout-ms 0` is accepted for immediate/nonblocking-style observations
   where applicable; use a few hundred milliseconds when nodes are active.
 
+## Service commands
+
+```sh
+flesh service list [--timeout-ms N]
+flesh service type <service> [--timeout-ms N]
+flesh service info <service> [--timeout-ms N]
+flesh service call <service> <Package.Service> <json> [--timeout-ms N]
+```
+
+All four read live discovery metadata v3 (default timeout 1300 ms). Version
+1/2 nodes are still observed for nodes/topics/params and contribute no
+services.
+
+- `list` groups active servers by `(service name, type name, schema id)` and
+  prints SERVICE, TYPE, SCHEMA (16-digit hex) and SERVERS (server count)
+  columns; conflicting type/schema variants appear on separate rows. With no
+  active services it prints `No active services found` and exits 0.
+- `type` prints only the active `Package.Service` type name when all active
+  servers for `<service>` agree. Multiple type names exit 1 with each variant
+  listed. The same type name with differing schema ids still prints that type;
+  use `info` to see schema disagreements.
+- `info` prints the service id and one section per distinct `(type, schema)`
+  group with its active servers (node name/id, host and control port).
+- `call` looks up the local `<Package.Service>` definition in `.srv` files from
+  the current/active workspace roots, encodes `<json>` using the same field
+  naming and JSON encoding rules as `topic pub`, waits for a matching-schema
+  server within the total `--timeout-ms` budget, then sends the service frame
+  with 100 ms retries and verifies the response. It prints one `field: value`
+  line per response field and nothing for an empty response. Missing local
+  definition, invalid JSON, no server, schema mismatch, timeout, send failure
+  or malformed response exit 1; usage errors exit 2.
+
 ## Topic tools
 
 ```sh
@@ -172,14 +209,16 @@ flesh help
 `completion` is intentionally hidden from help and normal tab completion. The
 generated scripts call the hidden `__complete` command, which returns:
 
-- commands/subcommands and flags, including `launch` (`--arg`, build flags)
-  and `param` (`--timeout-ms`);
+- commands/subcommands and flags, including `launch` (`--arg`, build flags),
+  `param` (`--timeout-ms`) and `service` (`list`, `type`, `info`, `call`);
 - `run` packages/nodes and `--param`, plus `launch` packages and launch file
   names (from visible workspaces);
 - Pulse/message and topic names;
-- active node names/ids, active topic names for `node info`/`topic info`, and
-  active parameter names for `param get` (from live discovery metadata with a
-  short local cache);
+- active node names/ids, active topic names for `node info`/`topic info`,
+  active parameter names for `param get`, and active service names for
+  `service type/info/call` (from live discovery metadata with a short local
+  cache); local `Package.Service` type names for the second `service call`
+  positional;
 - directory candidates for directory arguments (`build/check/test/list`,
   `workspace add`, `pulse list/show`, `topic list`).
 
@@ -206,7 +245,8 @@ flesh completion fish > ~/.config/fish/completions/flesh.fish
   and validated with process start time.
 - Active discovery cache for completion lives at
   `$XDG_RUNTIME_DIR/flesh-active-cache` (fallback `$HOME/.cache/flesh/active-cache`)
-  and expires after 2000 ms.
+  and expires after 2000 ms; it stores nodes, topics, parameters and live
+  services (`service <node-id> <name> <type>` lines).
 - Node runtime configuration is read by the core package from `FLESH_*`
   environment variables (`FLESH_ROBOT_ID`, `FLESH_CONTROL_PORT`,
   `FLESH_BULK_PORT`, `FLESH_DISCOVERY_PORT`, `FLESH_PEERS`, `FLESH_PARAMS`).
