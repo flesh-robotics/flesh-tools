@@ -53,6 +53,87 @@ priv fn add_run_node_candidates(roots: Vec<str>, package: str, mut out: Vec<str>
     }
 }
 
+priv fn add_launch_package_candidates(roots: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    let seen = Vec.new<str>()
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let packages = match load_packages(roots[ri]) {
+            .Some(p) => p,
+            .None => return,
+        }
+        let i: u64 = 0u64
+        while i < packages.len() {
+            let name = packages[i].name.clone()
+            let known = false
+            let j: u64 = 0u64
+            while j < seen.len() {
+                if seen[j] == name {
+                    known = true
+                }
+                j += 1u64
+            }
+            if !known {
+                seen.push(name.clone())
+                add_candidate(mut out, name)
+            }
+            i += 1u64
+        }
+        ri += 1u64
+    }
+}
+
+priv fn add_launch_candidates(roots: Vec<str>, package: str, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    let packages = match collect_launch_packages(roots) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let pkg = match find_launch_package(packages, package) {
+        .Some(p) => p,
+        .None => return,
+    }
+    let dir = join_path(pkg.dir, "launch")
+    if !path_exists(dir) {
+        return
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        _ => return,
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry = entries[i]
+        let is_dir = match entry.kind {
+            .Dir => true,
+            _ => false,
+        }
+        if !is_dir && !entry.hidden && std.text.ends_with(entry.name, ".yaml") {
+            let stem = try {
+                std.text.strip_suffix(entry.name, ".yaml")?
+            } catch {
+                _ => entry.name.clone(),
+            }
+            add_candidate(mut out, stem)
+        }
+        i += 1u64
+    }
+}
+
+priv fn first_launch_package(words: Vec<str>) -> str {
+    let i: u64 = 1u64
+    while i < words.len() {
+        let w = words[i]
+        if w == "--target" || w == "--arg" {
+            i += 2u64
+        } else if std.text.starts_with(w, "-") {
+            i += 1u64
+        } else {
+            return w.clone()
+        }
+    }
+    "".clone()
+}
+
 priv fn first_run_package(words: Vec<str>) -> str {
     let i: u64 = 1u64
     while i < words.len() {
@@ -518,13 +599,24 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                 add_flags(mut candidates, ["--help".clone()])
             } else if count_positionals(words, 2u64) == 0u64 {
                 let roots = workspace_roots(find_workspace_root())
-                add_run_package_candidates(roots, mut candidates)
+                add_launch_package_candidates(roots, mut candidates)
             }
-        } else {
+        } else if std.text.starts_with(prefix, "-") {
             add_flags(mut candidates, [
                 "--dev".clone(), "--release".clone(), "--symbols".clone(), "--target".clone(),
                 "--offline".clone(), "--arg".clone(), "--help".clone(),
             ])
+        } else {
+            let pos = count_positionals(words, 1u64)
+            let roots = launch_search_roots()
+            if pos == 0u64 {
+                add_launch_package_candidates(roots, mut candidates)
+            } else if pos == 1u64 {
+                let pkg = first_launch_package(words)
+                if std.text.len(pkg) > 0u64 {
+                    add_launch_candidates(roots, pkg, mut candidates)
+                }
+            }
         }
     } else if words[0] == "param" {
         if words.len() == 1u64 {

@@ -353,9 +353,10 @@ pub fn prepare_underlay(
     selected: Vec<PackageInfo>,
     include_test_deps: bool,
     pre_generated: Vec<str>,
+    force_stage: bool,
 ) -> Option<UnderlayContext> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     let active = active_workspaces()
-    if active.len() == 0u64 {
+    if !force_stage && active.len() == 0u64 {
         return .Some(UnderlayContext { staged: false, stage_root: "", packages: Vec.new() })
     }
     let selected_has_deps: bool = false
@@ -368,7 +369,7 @@ pub fn prepare_underlay(
         }
         sdi += 1u64
     }
-    if !selected_has_deps {
+    if !force_stage && !selected_has_deps {
         return .Some(UnderlayContext { staged: false, stage_root: "", packages: Vec.new() })
     }
     let target_abs = match target_root {
@@ -405,6 +406,14 @@ pub fn prepare_underlay(
         })
         ti += 1u64
     }
+    if force_stage {
+        let extra = build_active_candidates(active.clone(), target_abs.clone())
+        let ei: u64 = 0u64
+        while ei < extra.len() {
+            candidates.push(extra[ei].clone())
+            ei += 1u64
+        }
+    }
     let selected_names = Vec.new<str>()
     let si: u64 = 0u64
     while si < selected.len() {
@@ -426,7 +435,7 @@ pub fn prepare_underlay(
         }
         sel_i += 1u64
     }
-    let active_loaded: bool = false
+    let active_loaded: bool = force_stage
     let head: u64 = 0u64
     while head < queue.len() {
         let c = queue[head].clone()
@@ -462,7 +471,7 @@ pub fn prepare_underlay(
         }
         head += 1u64
     }
-    let needs_staging: bool = false
+    let needs_staging: bool = force_stage
     let qi: u64 = 0u64
     while qi < queue.len() {
         if queue[qi].from_underlay {

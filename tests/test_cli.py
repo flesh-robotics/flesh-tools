@@ -3,6 +3,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -161,6 +162,94 @@ def install_fake_blood(root: Path):
 
 def read_blood_log(path: Path):
     return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def install_launch_blood(root: Path):
+    bin_dir = root / "launchbin"
+    bin_dir.mkdir()
+    log = root / "launch-blood.log"
+    script = bin_dir / "blood"
+    script.write_text(
+        r'''#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+cwd = os.path.realpath(os.getcwd())
+ws = None
+cur = pathlib.Path(cwd)
+for p in [cur, *cur.parents]:
+    if (p / "workspace.blood").exists():
+        ws = p
+        break
+entry = {
+    "cwd": cwd,
+    "args": args,
+    "workspace": (ws / "workspace.blood").read_text() if ws else "",
+    "workspace_root": str(ws) if ws else "",
+}
+with open(os.environ["FAKE_BLOOD_LOG"], "a", encoding="utf-8") as f:
+    f.write(json.dumps(entry) + "\n")
+if args and args[0] == "build" and "-o" in args:
+    symbol = args[1] if len(args) > 1 else ""
+    out = args[args.index("-o") + 1]
+    if not os.path.isabs(out):
+        out = os.path.join(cwd, out)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    inner = r"""#!/usr/bin/env python3
+import json, os, signal, sys, time
+
+ENTRY = __ENTRY__
+
+def log_event(event, **extra):
+    rec = {
+        "event": event,
+        "entry": ENTRY,
+        "pid": os.getpid(),
+        "cwd": os.getcwd(),
+        "argv": sys.argv[1:],
+        "env": dict(os.environ),
+    }
+    rec.update(extra)
+    path = os.environ.get("FAKE_LAUNCH_LOG")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+
+def on_term(signum, frame):
+    log_event("term", signal=signum)
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, on_term)
+signal.signal(signal.SIGINT, on_term)
+config = {}
+cfg_path = os.environ.get("FAKE_LAUNCH_CONFIG")
+if cfg_path:
+    with open(cfg_path, encoding="utf-8") as f:
+        config = json.load(f)
+spec = config.get(ENTRY, {})
+log_event("start")
+if spec.get("lines", True):
+    sys.stdout.write("out:" + ENTRY + " tag=" + os.environ.get("NODE_TAG", "") + "\n")
+    sys.stdout.flush()
+    sys.stderr.write("err:" + ENTRY + " tag=" + os.environ.get("NODE_TAG", "") + "\n")
+    sys.stderr.flush()
+delay = float(spec.get("delay", 0.0))
+end = time.monotonic() + delay
+while time.monotonic() < end:
+    time.sleep(min(0.02, max(0.0, end - time.monotonic())))
+code = int(spec.get("code", 0))
+if os.environ.get("FAKE_RUN_FAIL") == "1":
+    code = 3
+log_event("exit", code=code)
+sys.exit(code)
+"""
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(inner.replace("__ENTRY__", repr(symbol)))
+    os.chmod(out, 0o755)
+''',
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return str(bin_dir), log
 
 
 def _discovery_str(value: str) -> bytes:
@@ -957,6 +1046,350 @@ class CliTests(unittest.TestCase):
             self.assertIn(str(bad_path.resolve()), out.stderr)
             self.assertRegex(out.stderr, r"bad\.yaml:\d+:\d+: ")
             self.assertIn(word.lower(), out.stderr.lower())
+
+    def _launch_fixture(self):
+        self.runtime = self.ws / "runtime"
+        target = self.ws / "target"
+        target.mkdir()
+        (target / "workspace.blood").write_text('Workspace { members: ["app"] }\n')
+        app = make_package(target, "app", deps=["core"], node="talker")
+        (app / "src" / "listener.blood").write_text(
+            "namespace app.listener\n\npub fn main() -> i32 {\n    0\n}\n"
+        )
+        (app / "launch").mkdir()
+        under = self.ws / "under"
+        under.mkdir()
+        (under / "workspace.blood").write_text('Workspace { members: ["core"] }\n')
+        make_package(under, "core")
+        bin_dir, blood_log = install_launch_blood(self.ws)
+        env = {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "FAKE_BLOOD_LOG": str(blood_log),
+            "FAKE_LAUNCH_LOG": str(self.ws / "launch-events.log"),
+        }
+        return target, app, under, blood_log, env
+
+    def test_launch_runs_nodes_with_args_env_and_cwd(self):
+        target, app, under, blood_log, env = self._launch_fixture()
+        (app / "launch" / "demo.yaml").write_text(
+            "arguments:\n"
+            "  count: 2\n"
+            "nodes:\n"
+            "  - name: talker\n"
+            "    package: app\n"
+            "    executable: talker\n"
+            '    args: ["--count", "${count}"]\n'
+            "    env:\n"
+            "      NODE_TAG: alpha\n"
+            "      FLESH_PARAMS: '{\"from_env\":1,\"rate_hz\":5}'\n"
+            "    params:\n"
+            "      rate_hz: 10\n"
+            "      label: talker-${count}\n"
+            "  - name: listener\n"
+            "    package: app\n"
+            "    executable: listener\n"
+            "    env:\n"
+            "      NODE_TAG: beta\n"
+            "    params:\n"
+            "      mode: quiet\n"
+        )
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} launch app demo --arg count=4
+        """
+        run_env = dict(env)
+        run_env["FLESH_PARAMS"] = '{"inherited":1,"rate_hz":99}'
+        out = self.run_shell(script, cwd=target, env=run_env)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("[talker] out:app.talker.main tag=alpha", out.stdout)
+        self.assertIn("[talker] err:app.talker.main tag=alpha", out.stdout)
+        self.assertIn("[listener] out:app.listener.main tag=beta", out.stdout)
+        self.assertIn("[listener] err:app.listener.main tag=beta", out.stdout)
+
+        events = read_blood_log(self.ws / "launch-events.log")
+        starts = {e["entry"]: e for e in events if e["event"] == "start"}
+        self.assertEqual(set(starts), {"app.talker.main", "app.listener.main"})
+        talker = starts["app.talker.main"]
+        listener = starts["app.listener.main"]
+        self.assertEqual(Path(talker["cwd"]), (target / "app").resolve())
+        self.assertEqual(Path(listener["cwd"]), (target / "app").resolve())
+        self.assertEqual(talker["argv"], ["--count", "4"])
+        self.assertEqual(listener["argv"], [])
+        self.assertEqual(talker["env"]["NODE_TAG"], "alpha")
+        self.assertEqual(listener["env"]["NODE_TAG"], "beta")
+        talker_params = json.loads(talker["env"]["FLESH_PARAMS"])
+        listener_params = json.loads(listener["env"]["FLESH_PARAMS"])
+        self.assertEqual(
+            talker_params,
+            {"inherited": 1, "from_env": 1, "rate_hz": 10, "label": "talker-4"},
+        )
+        self.assertEqual(
+            listener_params,
+            {"inherited": 1, "rate_hz": 99, "mode": "quiet"},
+        )
+        builds = read_blood_log(blood_log)
+        self.assertEqual(len(builds), 2, builds)
+        for call in builds:
+            stage_root = Path(call["workspace_root"])
+            self.assertNotEqual(stage_root, target.resolve())
+            self.assertFalse(stage_root.exists())
+
+    def test_launch_builds_once_and_forwards_build_flags(self):
+        target, app, under, blood_log, env = self._launch_fixture()
+        (app / "launch" / "multi.yaml").write_text(
+            "nodes:\n"
+            "  - name: talker\n"
+            "    package: app\n"
+            "    executable: talker\n"
+            "    env:\n"
+            "      NODE_TAG: one\n"
+            "  - name: talker2\n"
+            "    package: app\n"
+            "    executable: talker\n"
+            "    env:\n"
+            "      NODE_TAG: two\n"
+            "  - name: listener\n"
+            "    package: app\n"
+            "    executable: listener\n"
+        )
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} launch --release --target linux app multi
+        """
+        out = self.run_shell(script, cwd=target, env=env)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        builds = read_blood_log(blood_log)
+        self.assertEqual(len(builds), 2, builds)
+        symbols = {call["args"][1] for call in builds}
+        self.assertEqual(symbols, {"app.talker.main", "app.listener.main"})
+        for call in builds:
+            self.assertEqual(call["args"][4:], ["--release", "--target", "linux"])
+        self.assertIn("[talker2] out:app.talker.main tag=two", out.stdout)
+        events = read_blood_log(self.ws / "launch-events.log")
+        start_entries = [e["entry"] for e in events if e["event"] == "start"]
+        self.assertEqual(start_entries.count("app.talker.main"), 2)
+        self.assertEqual(start_entries.count("app.listener.main"), 1)
+
+    def test_launch_rejects_invalid_inputs_before_spawning(self):
+        target, app, under, blood_log, env = self._launch_fixture()
+        launch_path = app / "launch" / "bad.yaml"
+        valid = (
+            "nodes:\n"
+            "  - package: app\n"
+            "    executable: talker\n"
+        )
+        cases = [
+            (
+                "arguments:\n  x: 1\n" + valid,
+                ["--arg", "missing=1"],
+                "unknown launch argument",
+            ),
+            (
+                "nodes:\n  - package: app\n    executable: talker\n"
+                '    args: ["${missing}"]\n',
+                [],
+                "unknown launch argument",
+            ),
+            (
+                "nodes:\n"
+                "  - name: same\n    package: app\n    executable: talker\n"
+                "  - name: same\n    package: app\n    executable: listener\n",
+                [],
+                "duplicate",
+            ),
+            (
+                "nodes:\n  - package: app\n    executable: nope\n",
+                [],
+                "not found",
+            ),
+            (
+                "nodes:\n"
+                "  - package: app\n    executable: talker\n"
+                "    env:\n      FLESH_PARAMS: '{bad'\n",
+                [],
+                "FLESH_PARAMS",
+            ),
+            (
+                "nodes:\n"
+                "  - package: app\n    executable: talker\n"
+                "    params:\n      x: null\n",
+                [],
+                "null",
+            ),
+            (
+                "nodes:\n\t- package: app\n    executable: talker\n",
+                [],
+                "tab",
+            ),
+        ]
+        for text, extra_args, needle in cases:
+            launch_path.write_text(text)
+            for log_path in (blood_log, self.ws / "launch-events.log"):
+                if log_path.exists():
+                    log_path.unlink()
+            out = run_cli(["launch", "app", "bad", *extra_args], cwd=target, env=env)
+            self.assertNotEqual(out.returncode, 0, (text, out.stdout, out.stderr))
+            self.assertIn(needle.lower(), out.stderr.lower(), (text, out.stderr))
+            self.assertFalse(blood_log.exists(), (text, read_blood_log(blood_log) if blood_log.exists() else None))
+            self.assertFalse((self.ws / "launch-events.log").exists())
+
+        launch_path.write_text(valid)
+        bad_env = dict(env)
+        bad_env["FLESH_PARAMS"] = "{bad"
+        out = run_cli(["launch", "app", "bad"], cwd=target, env=bad_env)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("FLESH_PARAMS", out.stderr)
+        self.assertFalse(blood_log.exists())
+        missing = run_cli(["launch", "app", "missing"], cwd=target, env=env)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("launch file not found", missing.stderr)
+
+    def test_launch_failure_stops_siblings(self):
+        target, app, under, blood_log, env = self._launch_fixture()
+        (app / "launch" / "fail.yaml").write_text(
+            "nodes:\n"
+            "  - name: talker\n    package: app\n    executable: talker\n"
+            "  - name: listener\n    package: app\n    executable: listener\n"
+        )
+        cfg = self.ws / "launch-config.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "app.talker.main": {"delay": 0.1, "code": 3},
+                    "app.listener.main": {"delay": 5.0, "code": 0},
+                }
+            )
+        )
+        run_env = dict(env)
+        run_env["FAKE_LAUNCH_CONFIG"] = str(cfg)
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} launch app fail
+        """
+        start = time.monotonic()
+        out = self.run_shell(script, cwd=target, env=run_env)
+        elapsed = time.monotonic() - start
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertLess(elapsed, 3.0)
+        events = read_blood_log(self.ws / "launch-events.log")
+        self.assertTrue(any(e["event"] == "term" and e["entry"] == "app.listener.main" for e in events))
+        builds = read_blood_log(blood_log)
+        for call in builds:
+            self.assertFalse(Path(call["workspace_root"]).exists())
+
+    def test_launch_successful_child_keeps_siblings_running(self):
+        target, app, under, blood_log, env = self._launch_fixture()
+        (app / "launch" / "ok.yaml").write_text(
+            "nodes:\n"
+            "  - name: talker\n    package: app\n    executable: talker\n"
+            "  - name: listener\n    package: app\n    executable: listener\n"
+        )
+        cfg = self.ws / "launch-config.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "app.talker.main": {"delay": 0.05, "code": 0},
+                    "app.listener.main": {"delay": 0.3, "code": 0},
+                }
+            )
+        )
+        run_env = dict(env)
+        run_env["FAKE_LAUNCH_CONFIG"] = str(cfg)
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} launch app ok
+        """
+        start = time.monotonic()
+        out = self.run_shell(script, cwd=target, env=run_env)
+        elapsed = time.monotonic() - start
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertGreaterEqual(elapsed, 0.25)
+        events = read_blood_log(self.ws / "launch-events.log")
+        exits = {e["entry"]: e["code"] for e in events if e["event"] == "exit"}
+        self.assertEqual(exits, {"app.talker.main": 0, "app.listener.main": 0})
+
+    def test_launch_ctrl_c_stops_children(self):
+        target, app, under, blood_log, env = self._launch_fixture()
+        (app / "launch" / "sleepy.yaml").write_text(
+            "nodes:\n"
+            "  - name: talker\n    package: app\n    executable: talker\n"
+            "  - name: listener\n    package: app\n    executable: listener\n"
+        )
+        cfg = self.ws / "launch-config.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "app.talker.main": {"delay": 5.0, "code": 0},
+                    "app.listener.main": {"delay": 5.0, "code": 0},
+                }
+            )
+        )
+        run_env = self.shell_env()
+        run_env.update(env)
+        run_env["FAKE_LAUNCH_CONFIG"] = str(cfg)
+        proc = subprocess.Popen(
+            [FLESH, "launch", "app", "sleepy"],
+            cwd=target,
+            env=run_env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            events = []
+            while time.monotonic() < deadline:
+                if (self.ws / "launch-events.log").exists():
+                    events = read_blood_log(self.ws / "launch-events.log")
+                    if len([e for e in events if e["event"] == "start"]) >= 2:
+                        break
+                time.sleep(0.05)
+            self.assertGreaterEqual(len([e for e in events if e["event"] == "start"]), 2)
+            proc.send_signal(signal.SIGINT)
+            stdout, stderr = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 130, (stdout, stderr))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        events = read_blood_log(self.ws / "launch-events.log")
+        terms = {e["entry"] for e in events if e["event"] == "term"}
+        self.assertEqual(terms, {"app.talker.main", "app.listener.main"})
+        builds = read_blood_log(blood_log)
+        for call in builds:
+            self.assertFalse(Path(call["workspace_root"]).exists())
+
+    def test_launch_completion_candidates(self):
+        app = self.ws / "demo"
+        (app / "launch").mkdir()
+        (app / "launch" / "demo.yaml").write_text(
+            "nodes:\n  - package: demo\n    executable: talker\n"
+        )
+        top = run_cli(["__complete", "launch", ""], cwd=self.ws)
+        self.assertEqual(top.returncode, 0, top.stderr)
+        self.assertIn("list", top.stdout.splitlines())
+        pkg = run_cli(["__complete", "launch", "demo", ""], cwd=self.ws)
+        self.assertEqual(pkg.returncode, 0, pkg.stderr)
+        self.assertIn("demo", pkg.stdout.splitlines())
+        flags = run_cli(["__complete", "launch", "--"], cwd=self.ws)
+        self.assertEqual(flags.returncode, 0, flags.stderr)
+        self.assertIn("--release", flags.stdout.splitlines())
+        self.assertIn("--arg", flags.stdout.splitlines())
+        list_pkg = run_cli(["__complete", "launch", "list", ""], cwd=self.ws)
+        self.assertEqual(list_pkg.returncode, 0, list_pkg.stderr)
+        self.assertIn("demo", list_pkg.stdout.splitlines())
 
     def test_build_stages_active_workspace_underlay(self):
         self.runtime = self.ws / "runtime"
