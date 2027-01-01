@@ -1380,6 +1380,10 @@ class CliTests(unittest.TestCase):
         top = run_cli(["__complete", "launch", ""], cwd=self.ws)
         self.assertEqual(top.returncode, 0, top.stderr)
         self.assertIn("list", top.stdout.splitlines())
+        self.assertIn("demo", top.stdout.splitlines())
+        partial = run_cli(["__complete", "launch", "de"], cwd=self.ws)
+        self.assertEqual(partial.returncode, 0, partial.stderr)
+        self.assertIn("demo", partial.stdout.splitlines())
         pkg = run_cli(["__complete", "launch", "demo", ""], cwd=self.ws)
         self.assertEqual(pkg.returncode, 0, pkg.stderr)
         self.assertIn("demo", pkg.stdout.splitlines())
@@ -1390,6 +1394,30 @@ class CliTests(unittest.TestCase):
         list_pkg = run_cli(["__complete", "launch", "list", ""], cwd=self.ws)
         self.assertEqual(list_pkg.returncode, 0, list_pkg.stderr)
         self.assertIn("demo", list_pkg.stdout.splitlines())
+
+    def test_launch_completion_keeps_current_workspace_with_active_underlay(self):
+        self.runtime = self.ws / "runtime"
+        under = self.ws / "under"
+        under.mkdir()
+        (under / "workspace.blood").write_text('Workspace { members: ["other"] }\n')
+        make_package(under, "other")
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            echo ==exec==
+            {q(FLESH)} __complete launch ""
+            echo ==list==
+            {q(FLESH)} __complete launch list ""
+        """
+        out = self.run_shell(script, cwd=self.ws)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        exec_out = out.stdout.split("==exec==", 1)[1].split("==", 1)[0].splitlines()
+        list_out = out.stdout.split("==list==", 1)[1].splitlines()
+        self.assertIn("demo", exec_out)
+        self.assertIn("other", exec_out)
+        self.assertIn("demo", list_out)
+        self.assertIn("other", list_out)
 
     def test_build_stages_active_workspace_underlay(self):
         self.runtime = self.ws / "runtime"
