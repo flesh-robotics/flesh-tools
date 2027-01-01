@@ -2389,7 +2389,7 @@ class CliTests(unittest.TestCase):
         # after the message/type before any JSON has been typed.
         self.assertEqual(
             complete(["topic", "pub", "chatter", "Rich", ""]),
-            ["seq", "enabled", "inner", "items", "label"],
+            ['{"seq": 0, "enabled": false, "inner": {"x": 0, "flag": false}, "items": [], "label": ""}'],
         )
         self.assertEqual(
             complete(["topic", "pub", "chatter", "Rich", '{"']),
@@ -2449,7 +2449,7 @@ class CliTests(unittest.TestCase):
         # empty current word right after the service type).
         self.assertEqual(
             complete(["service", "call", "add_two_ints", "demo.AddTwoInts", ""]),
-            ["a", "b"],
+            ['{"a": 0, "b": 0}'],
         )
         self.assertEqual(
             complete(["service", "call", "add_two_ints", "demo.AddTwoInts", '{"']),
@@ -2471,11 +2471,11 @@ class CliTests(unittest.TestCase):
         # Shell mode returns full replacement tokens and preserves opening quotes.
         self.assertEqual(
             complete(["topic", "pub", "chatter", "Rich", ""], shell=True),
-            ["'{\"seq\":", "'{\"enabled\":", "'{\"inner\":", "'{\"items\":", "'{\"label\":"],
+            ["'{\"seq\": 0, \"enabled\": false, \"inner\": {\"x\": 0, \"flag\": false}, \"items\": [], \"label\": \"\"}'"],
         )
         self.assertEqual(
             complete(["service", "call", "add_two_ints", "demo.AddTwoInts", ""], shell=True),
-            ["'{\"a\":", "'{\"b\":"],
+            ["'{\"a\": 0, \"b\": 0}'"],
         )
         self.assertEqual(
             complete(["topic", "pub", "chatter", "Rich", "'{\"se"], shell=True),

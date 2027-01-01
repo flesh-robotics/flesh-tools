@@ -246,10 +246,14 @@ generated scripts call the hidden `__complete` command, which returns:
   positional;
 - partial JSON request payloads for `flesh topic pub` (from the local `.pulse`
   message fields) and `flesh service call` (from the local `.srv` request
-  fields): field names at the current object level (excluding keys already
-  present), nested message fields, array-of-message elements, boolean
-  `true`/`false` values, and partial field names; shell completion mode emits
-  full replacement tokens so quoted single-line JSON arguments stay intact;
+  fields): with an empty current word immediately after the message/service
+  type it offers a complete JSON template with default values (numbers `0`,
+  booleans `false`, strings `""`, lists `[]`, nested objects expanded), ready
+  to edit; after typing `{`/`{"` it completes field names at the current
+  object level (excluding keys already present), nested message fields,
+  array-of-message elements, boolean `true`/`false` values, and partial field
+  names; shell completion mode emits full replacement tokens (including a
+  complete single-quoted template) so arguments stay valid shell/JSON;
 - directory candidates for directory arguments (`build/check/test/list`,
   `workspace add`, `pulse list/show`, `topic list`).
 

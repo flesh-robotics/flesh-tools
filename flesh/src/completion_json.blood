@@ -170,6 +170,63 @@ priv fn json_find_string_end(b: [u8], start: u64) -> Option<u64> {
     .None
 }
 
+priv fn json_template_object(
+    fields: Vec<JsonField>,
+    package: str,
+    pulses: Vec<PulseInfo>,
+    depth: u64,
+) -> str {
+    let out = "{"
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        let f = fields[i]
+        out.push("\"")
+        out.push(f.name.clone())
+        out.push("\": ")
+        out.push(json_template_for_type(f.ty.clone(), package.clone(), pulses, depth + 1u64))
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+priv fn json_template_for_type(
+    ty: str,
+    package: str,
+    pulses: Vec<PulseInfo>,
+    depth: u64,
+) -> str {
+    if ty == "bool" {
+        return "false".clone()
+    }
+    if ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64"
+        || ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64"
+        || ty == "f32" || ty == "f64"
+    {
+        return "0".clone()
+    }
+    if ty == "str" {
+        let s = "\""
+        s.push("\"")
+        return s
+    }
+    let inner = json_vec_inner(ty)
+    if std.text.len(inner) > 0u64 {
+        return "[]".clone()
+    }
+    if depth >= 6u64 {
+        return "{}".clone()
+    }
+    let fields = json_pulse_fields_for_type(ty, package, pulses)
+    if fields.len() == 0u64 {
+        return "{}".clone()
+    }
+    json_template_object(fields, package, pulses, depth)
+}
+
 priv fn json_back_has_unterminated_quote() -> bool {
     false
 }
@@ -198,16 +255,11 @@ pub fn json_complete(
     let core = prefix[start..std.text.len(prefix)].clone()
     if std.text.len(core) == 0u64 {
         let root_fields = json_convert_fields(fields.clone())
+        let template = json_template_object(root_fields, package.clone(), pulses, 0u64)
         if shell_mode {
-            let q = if std.text.len(prefix_quote) > 0u64 {
-                prefix_quote.clone()
-            } else {
-                "'".clone()
-            }
-            let shell_stem = "${q}{\""
-            json_add_key_candidates(mut out, root_fields, Vec.new<str>(), "".clone(), shell_stem, true)
+            out.push("'${template}'")
         } else {
-            json_add_key_candidates(mut out, root_fields, Vec.new<str>(), "".clone(), "".clone(), false)
+            out.push(template)
         }
         return out
     }
