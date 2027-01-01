@@ -935,7 +935,7 @@ priv fn usage() needs { std.sys.Stdio } {
     eprint("  ${cyan("flesh node info")} <name|id> [--timeout-ms N]\n")
     eprint("  ${cyan("flesh topic list")} [DIR] [--timeout-ms N]  active topics only\n")
     eprint("  ${cyan("flesh topic info")} <topic> [--timeout-ms N]\n")
-    eprint("  ${cyan("flesh topic pub")} <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT]\n")
+    eprint("  ${cyan("flesh topic pub")} <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT] [--quiet]\n")
     eprint("  ${cyan("flesh topic echo")} <topic> [--once|--count N] [--timeout-ms N]\n")
     eprint("  ${cyan("flesh topic hz")} <topic> [--count N] [--timeout-ms N]\n")
     eprint("  ${cyan("flesh param get")} <node-name|id> <param-name> [--timeout-ms N]\n")

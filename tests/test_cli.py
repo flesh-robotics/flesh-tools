@@ -269,6 +269,8 @@ def metadata_packet(
     version: int = 2,
     topics=(),
     services=(),
+    clients=(),
+    activity=(),
 ) -> bytes:
     out = b"FLMD" + bytes([version, 0]) + struct.pack("<Q", robot_id)
     out += _discovery_str(name)
@@ -278,20 +280,30 @@ def metadata_packet(
         out += bytes([flags, lane_tag])
         out += struct.pack("<IQ", topic_id, schema_id)
         out += _discovery_str(topic_name)
-    if version in (2, 3):
+    if version in (2, 3, 4):
         out += struct.pack("<H", len(params))
         for param_name, type_tag, value in params:
             nb = param_name.encode("utf-8")
             vb = value.encode("utf-8")
             out += struct.pack("<H", len(nb)) + bytes([type_tag]) + struct.pack("<H", len(vb))
             out += nb + vb
-    if version == 3:
+    if version in (3, 4):
         out += struct.pack("<H", len(services))
         for service_name, service_id, schema_id, type_name in services:
             nb = service_name.encode("utf-8")
             tb = type_name.encode("utf-8")
             out += struct.pack("<IQHH", service_id, schema_id, len(nb), len(tb))
             out += nb + tb
+    if version == 4:
+        out += struct.pack("<H", len(clients))
+        for client_name, service_id, schema_id, type_name in clients:
+            nb = client_name.encode("utf-8")
+            tb = type_name.encode("utf-8")
+            out += struct.pack("<IQHH", service_id, schema_id, len(nb), len(tb))
+            out += nb + tb
+        out += struct.pack("<H", len(activity))
+        for service_id, schema_id, calls, retries, last_client_id in activity:
+            out += struct.pack("<IQQQQ", service_id, schema_id, calls, retries, last_client_id)
     return out
 
 
@@ -2046,6 +2058,81 @@ class CliTests(unittest.TestCase):
         self.assertEqual(empty.returncode, 0, empty.stderr)
         self.assertIn("No active services found", empty.stdout)
 
+    def test_service_visibility_shows_clients_and_activity(self):
+        runtime = self.ws / "runtime"
+        runtime.mkdir()
+        add_id = fnv1a64("add_two_ints") & 0xFFFFFFFF
+        only_id = fnv1a64("client_only_svc") & 0xFFFFFFFF
+        add_schema = 0x1111
+        only_schema = 0x2222
+        packets = [
+            beacon_packet(201, 18201, 18202),
+            metadata_packet(
+                201,
+                "server_node",
+                version=4,
+                services=[("add_two_ints", add_id, add_schema, "demo.AddTwoInts")],
+                activity=[(add_id, add_schema, 3, 1, 202)],
+            ),
+            beacon_packet(202, 18203, 18204),
+            metadata_packet(
+                202,
+                "client_node",
+                version=4,
+                clients=[
+                    ("add_two_ints", add_id, add_schema, "demo.AddTwoInts"),
+                    ("client_only_svc", only_id, only_schema, "demo.ClientOnly"),
+                ],
+            ),
+        ]
+        with FakeDiscovery(packets):
+            listed = run_cli(
+                ["service", "list", "--timeout-ms", "500"],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+            self.assertIn("SERVERS", listed.stdout)
+            self.assertIn("CLIENTS", listed.stdout)
+            self.assertIn("CALLS", listed.stdout)
+            rows = [l for l in listed.stdout.splitlines() if "add_two_ints" in l]
+            self.assertEqual(len(rows), 1, listed.stdout)
+            self.assertRegex(rows[0], r"add_two_ints\s+demo\.AddTwoInts\s+0x0*1111\s+1\s+1\s+3")
+            only_rows = [l for l in listed.stdout.splitlines() if "client_only_svc" in l]
+            self.assertEqual(len(only_rows), 1, listed.stdout)
+            self.assertRegex(only_rows[0], r"client_only_svc\s+demo\.ClientOnly\s+0x0*2222\s+0\s+1\s+0")
+
+            info = run_cli(
+                ["service", "info", "add_two_ints", "--timeout-ms", "500"],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(info.returncode, 0, info.stderr)
+            self.assertIn("server_node", info.stdout)
+            self.assertIn("client_node", info.stdout)
+            self.assertIn("calls=3", info.stdout)
+            self.assertIn("retries=1", info.stdout)
+            self.assertIn("last_client=client_node (id=202)", info.stdout)
+            self.assertIn("Clients", info.stdout)
+
+            only = run_cli(
+                ["service", "info", "client_only_svc", "--timeout-ms", "500"],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(only.returncode, 0, only.stderr)
+            self.assertRegex(only.stdout, r"Servers:\s+0")
+            self.assertRegex(only.stdout, r"Clients:\s+1")
+            self.assertIn("client_node", only.stdout)
+
+            comp = run_cli(
+                ["__complete", "service", "info", ""],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+            self.assertIn("client_only_svc", comp.stdout.splitlines())
+
     def test_service_call_encodes_json_and_decodes_response(self):
         runtime = self.ws / "runtime"
         runtime.mkdir()
@@ -2385,6 +2472,32 @@ class CliTests(unittest.TestCase):
             pass
         self.assertEqual(received, 3)
 
+        quiet = run_cli(
+            [
+                "topic", "pub", "chatter", "demo.Ping",
+                '{"seq": 1, "data": "hi"}',
+                "--peer", f"127.0.0.1:{port}", "--rate", "100", "--count", "2", "--quiet",
+            ],
+            cwd=self.ws,
+            env=env,
+        )
+        self.assertEqual(quiet.returncode, 0, quiet.stderr)
+        self.assertNotIn("pub chatter", quiet.stdout)
+        self.assertIn("OK published 2", quiet.stdout)
+        quiet_received = 0
+        try:
+            while True:
+                data, _ = sock.recvfrom(4096)
+                if data.startswith(b"FLSH"):
+                    quiet_received += 1
+        except socket.timeout:
+            pass
+        self.assertEqual(quiet_received, 2)
+
+        flags = run_cli(["__complete", "topic", "pub", "--"], cwd=self.ws, env=env)
+        self.assertEqual(flags.returncode, 0, flags.stderr)
+        self.assertIn("--quiet", flags.stdout.splitlines())
+
         proc = subprocess.Popen(
             [
                 FLESH, "topic", "pub", "chatter", "demo.Ping",
@@ -2508,6 +2621,41 @@ class CliTests(unittest.TestCase):
             [],
         )
 
+        # Empty value slots offer a placeholder for every scalar/shape, and
+        # container starts let the next TAB complete inside them.
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"seq": ']),
+            ["0"],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"label": ']),
+            ['""'],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"inner": ']),
+            ["{"],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"inner": {']),
+            ["x", "flag"],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"items": ']),
+            ["["],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"items": [']),
+            ["{"],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"items": [{"x": 1}, ']),
+            ["{"],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"items": [{"']),
+            ["x", "flag"],
+        )
+
         # Service request fields (including nested message fields and an
         # empty current word right after the service type).
         self.assertEqual(
@@ -2556,6 +2704,14 @@ class CliTests(unittest.TestCase):
         self.assertEqual(
             complete(["service", "call", "add_two_ints", "demo.AddTwoInts", "'{\"a\": 2, \""], shell=True),
             ["'{\"a\": 2, \"b\":"],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", "'{\"seq\": "], shell=True),
+            ["'{\"seq\": 0"],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", "'{\"items\": ["], shell=True),
+            ["'{\"items\": [{"],
         )
 
         # Re-tabbing after a completed JSON argument must not insert another

@@ -231,6 +231,38 @@ priv fn json_back_has_unterminated_quote() -> bool {
     false
 }
 
+priv fn json_default_value_start(ty: str) -> str {
+    if ty == "str" {
+        let s = "\""
+        s.push("\"")
+        return s
+    }
+    if ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64"
+        || ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64"
+        || ty == "f32" || ty == "f64"
+    {
+        return "0".clone()
+    }
+    let inner = json_vec_inner(ty)
+    if std.text.len(inner) > 0u64 {
+        return "[".clone()
+    }
+    "{".clone()
+}
+
+priv fn json_add_single_value(
+    mut out: Vec<str>,
+    value: str,
+    shell_stem: str,
+    shell_mode: bool,
+) {
+    if shell_mode {
+        out.push("${shell_stem}${value}")
+    } else {
+        out.push(value.clone())
+    }
+}
+
 pub fn json_complete(
     prefix: str,
     fields: Vec<msgc.Field>,
@@ -485,17 +517,37 @@ pub fn json_complete(
     }
     let top = frames.len() - 1u64
     if frames[top].is_array {
-        if frames[top].expect == 0u8 && frames[top].elem_type == "bool" {
+        if frames[top].expect == 0u8 {
+            let elem_ty = frames[top].elem_type.clone()
             let shell_stem = "${prefix_quote}${core}"
-            json_add_value_candidates(mut out, json_bool_values(), "".clone(), shell_stem, shell_mode)
+            if elem_ty == "bool" {
+                json_add_value_candidates(mut out, json_bool_values(), "".clone(), shell_stem, shell_mode)
+            } else if std.text.len(elem_ty) > 0u64 {
+                json_add_single_value(
+                    mut out,
+                    json_default_value_start(elem_ty),
+                    shell_stem,
+                    shell_mode,
+                )
+            }
         }
     } else {
         if frames[top].expect == 0u8 {
             let shell_stem = "${prefix_quote}${core}\""
             json_add_key_candidates(mut out, frames[top].fields.clone(), frames[top].used_keys.clone(), "".clone(), shell_stem, shell_mode)
-        } else if frames[top].expect == 2u8 && frames[top].pending_type == "bool" {
+        } else if frames[top].expect == 2u8 {
+            let pending_ty = frames[top].pending_type.clone()
             let shell_stem = "${prefix_quote}${core}"
-            json_add_value_candidates(mut out, json_bool_values(), "".clone(), shell_stem, shell_mode)
+            if pending_ty == "bool" {
+                json_add_value_candidates(mut out, json_bool_values(), "".clone(), shell_stem, shell_mode)
+            } else if std.text.len(pending_ty) > 0u64 {
+                json_add_single_value(
+                    mut out,
+                    json_default_value_start(pending_ty),
+                    shell_stem,
+                    shell_mode,
+                )
+            }
         }
     }
     out

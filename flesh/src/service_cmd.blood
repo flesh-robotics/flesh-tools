@@ -10,6 +10,16 @@ priv struct ServiceServerView {
     name: str,
     host: str,
     control_port: u16,
+    calls: u64,
+    retries: u64,
+    last_client_id: u64,
+}
+
+priv struct ServiceClientView {
+    robot_id: u64,
+    node_name: str,
+    host: str,
+    control_port: u16,
 }
 
 priv struct ServiceGroup {
@@ -18,6 +28,7 @@ priv struct ServiceGroup {
     type_name: str,
     schema_id: u64,
     servers: Vec<ServiceServerView>,
+    clients: Vec<ServiceClientView>,
 }
 
 @derive(Copy)
@@ -118,6 +129,7 @@ priv fn collect_service_groups(nodes: Vec<NodeInfo>) -> Vec<ServiceGroup> {
                         type_name: svc.type_name.clone(),
                         schema_id: svc.schema_id,
                         servers: Vec.new<ServiceServerView>(),
+                        clients: Vec.new<ServiceClientView>(),
                     })
                     groups.len() - 1u64
                 },
@@ -131,18 +143,84 @@ priv fn collect_service_groups(nodes: Vec<NodeInfo>) -> Vec<ServiceGroup> {
                 sj += 1u64
             }
             if !exists {
+                let calls: u64 = 0u64
+                let retries: u64 = 0u64
+                let last_client_id: u64 = 0u64
+                let ai: u64 = 0u64
+                while ai < n.service_activity.len() {
+                    let a = n.service_activity[ai]
+                    if a.service_id == svc.service_id && a.schema_id == svc.schema_id {
+                        calls = a.calls
+                        retries = a.retries
+                        last_client_id = a.last_client_id
+                    }
+                    ai += 1u64
+                }
                 groups[gi].servers.push(ServiceServerView {
                     robot_id: n.robot_id,
                     name: n.name.clone(),
                     host: n.host.clone(),
                     control_port: n.control_port,
+                    calls,
+                    retries,
+                    last_client_id,
                 })
             }
             si += 1u64
         }
+        let ci: u64 = 0u64
+        while ci < n.service_clients.len() {
+            let cli = n.service_clients[ci]
+            let found = find_group(groups, cli.name, cli.type_name, cli.schema_id)
+            let gi: u64 = match found {
+                .Some(v) => v,
+                .None => {
+                    groups.push(ServiceGroup {
+                        name: cli.name.clone(),
+                        service_id: cli.service_id,
+                        type_name: cli.type_name.clone(),
+                        schema_id: cli.schema_id,
+                        servers: Vec.new<ServiceServerView>(),
+                        clients: Vec.new<ServiceClientView>(),
+                    })
+                    groups.len() - 1u64
+                },
+            }
+            let exists: bool = false
+            let cj: u64 = 0u64
+            while cj < groups[gi].clients.len() {
+                if groups[gi].clients[cj].robot_id == n.robot_id {
+                    exists = true
+                }
+                cj += 1u64
+            }
+            if !exists {
+                groups[gi].clients.push(ServiceClientView {
+                    robot_id: n.robot_id,
+                    node_name: n.name.clone(),
+                    host: n.host.clone(),
+                    control_port: n.control_port,
+                })
+            }
+            ci += 1u64
+        }
         ni += 1u64
     }
     groups
+}
+
+priv fn service_node_label(nodes: Vec<NodeInfo>, id: u64) -> str {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].robot_id == id {
+            if std.text.len(nodes[i].name) > 0u64 {
+                return "${nodes[i].name} (id=${id})"
+            }
+            return "id=${id}".clone()
+        }
+        i += 1u64
+    }
+    "id=${id}".clone()
 }
 
 pub fn cmd_service_list(argv: Vec<str>) -> u8 needs {
@@ -209,6 +287,14 @@ pub fn cmd_service_list(argv: Vec<str>) -> u8 needs {
         row.push(g.type_name.clone())
         row.push("0x${std.text.fmt_hex_u64(g.schema_id, 16u64)}")
         row.push("${g.servers.len()}")
+        row.push("${g.clients.len()}")
+        let calls: u64 = 0u64
+        let si: u64 = 0u64
+        while si < g.servers.len() {
+            calls += g.servers[si].calls
+            si += 1u64
+        }
+        row.push("${calls}")
         rows.push(row)
         gi += 1u64
     }
@@ -217,6 +303,8 @@ pub fn cmd_service_list(argv: Vec<str>) -> u8 needs {
         "TYPE".clone(),
         "SCHEMA".clone(),
         "SERVERS".clone(),
+        "CLIENTS".clone(),
+        "CALLS".clone(),
     ]
     say(table(headers, rows))
     say("${dim("${rows.len()} active service group(s), observed over ${timeout_ms} ms")}\n")
@@ -396,8 +484,28 @@ pub fn cmd_service_info(argv: Vec<str>) -> u8 needs {
             } else {
                 "id=${s.robot_id} ${s.host}:${s.control_port}".clone()
             }
-            say(bullet(label))
+            let activity = "calls=${s.calls}"
+            if s.retries > 0u64 {
+                activity.push(" retries=${s.retries}")
+            }
+            if s.last_client_id != 0u64 {
+                let caller = service_node_label(obs.nodes, s.last_client_id)
+                activity.push(" last_client=${caller}")
+            }
+            say(bullet("${label} ${dim(activity)}"))
             si += 1u64
+        }
+        say(kv("Clients", "${g.clients.len()}"))
+        let ci: u64 = 0u64
+        while ci < g.clients.len() {
+            let c = g.clients[ci]
+            let label = if std.text.len(c.node_name) > 0u64 {
+                "${green(c.node_name)} ${dim("(id=${c.robot_id})")} ${c.host}:${c.control_port}"
+            } else {
+                "id=${c.robot_id} ${c.host}:${c.control_port}".clone()
+            }
+            say(bullet(label))
+            ci += 1u64
         }
         mi += 1u64
     }

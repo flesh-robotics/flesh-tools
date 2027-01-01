@@ -150,7 +150,7 @@ flesh param dump <node-name|id> [--timeout-ms N]
   parameters exit 1. `param list` prints declared names and types, and `param
   dump` prints names, types and values in declaration order. If several active
   nodes share a target name the commands report ambiguity with node ids and
-  suggest using an id. Parameters are announced in discovery metadata v2/v3;
+  suggest using an id. Parameters are announced in discovery metadata v2+;
   metadata v1 nodes are accepted with an empty parameter list. Node names
   match with or without a leading `/` (namespaces).
 - `param set` discovers the target node, calls its built-in
@@ -179,20 +179,25 @@ flesh service info <service> [--timeout-ms N]
 flesh service call <service> <Package.Service> <json> [--timeout-ms N]
 ```
 
-All four read live discovery metadata v3 (default timeout 1300 ms). Version
-1/2 nodes are still observed for nodes/topics/params and contribute no
-services.
+All four read live discovery metadata v4 (default timeout 1300 ms). Version
+1/2 nodes are still observed for nodes/topics/params and v3 nodes for their
+services, but only v4 nodes advertise service clients and activity counters.
 
-- `list` groups active servers by `(service name, type name, schema id)` and
-  prints SERVICE, TYPE, SCHEMA (16-digit hex) and SERVERS (server count)
-  columns; conflicting type/schema variants appear on separate rows. With no
-  active services it prints `No active services found` and exits 0.
+- `list` groups active servers and clients by `(service name, type name,
+  schema id)` and prints SERVICE, TYPE, SCHEMA (16-digit hex), SERVERS,
+  CLIENTS and CALLS (sum of server calls) columns; conflicting type/schema
+  variants appear on separate rows, and client-only services appear with
+  SERVERS 0. With no active services or clients it prints
+  `No active services found` and exits 0.
 - `type` prints only the active `Package.Service` type name when all active
   servers for `<service>` agree. Multiple type names exit 1 with each variant
   listed. The same type name with differing schema ids still prints that type;
   use `info` to see schema disagreements.
 - `info` prints the service id and one section per distinct `(type, schema)`
-  group with its active servers (node name/id, host and control port).
+  group with its active servers (node name/id, host, control port, calls,
+  deduplicated retries and last caller when present) and active clients (node
+  name/id, host and control port). Client-only services are shown with zero
+  servers so waiting clients remain visible.
 - `call` looks up the local `<Package.Service>` definition in `.srv` files from
   the current/active workspace roots, encodes `<json>` using the same field
   naming and JSON encoding rules as `topic pub`, waits for a matching-schema
@@ -207,7 +212,7 @@ services.
 ```sh
 flesh topic pub <topic> <Message> <json> [--rate HZ] [--count N]
                  [--lane critical|best-effort] [--peer HOST:PORT]...
-                 [--discovery-ms N]
+                 [--discovery-ms N] [--quiet]
 flesh topic echo <topic> [--once | --count N] [--timeout-ms N]
 flesh topic hz <topic> [--count N] [--timeout-ms N]
 ```
@@ -217,7 +222,8 @@ flesh topic hz <topic> [--count N] [--timeout-ms N]
   interrupted, unless `--count N` limits the number of messages (`--count 1`
   publishes once). Each publish prints a trace line
   `pub <topic> seq=<n> peers=<count> bytes=<payload>` and send failures are
-  reported per peer. `--lane` defaults to the lane inferred from source
+  reported per peer; `--quiet`/`-q` suppresses those per-publish trace lines
+  while keeping the final summary. `--lane` defaults to the lane inferred from source
   `advertise`/`subscribe` calls (or `critical`). Peers come from `--peer`,
   `FLESH_PEERS`, or discovery.
 - `echo` listens for matching topic frames, decodes known message schemas, and
@@ -249,9 +255,9 @@ generated scripts call the hidden `__complete` command, which returns:
   `pub` (active topics from live discovery metadata/frames only; uncreated
   source-declared topics are not offered), active parameter names for
   `param get/set`, and active service names for
-  `service type/info/call` (from live discovery metadata with a short local
-  cache); local `Package.Service` type names for the second `service call`
-  positional;
+  `service type/info/call` (from live discovery metadata including client
+  registrations, with a short local cache); local `Package.Service` type names
+  for the second `service call` positional;
 - partial JSON request payloads for `flesh topic pub` (from the local `.msg`
   message fields) and `flesh service call` (from the local `.srv` request
   fields): with an empty current word immediately after the message/service
@@ -260,8 +266,11 @@ generated scripts call the hidden `__complete` command, which returns:
   to edit; after typing `{`/`{"` it completes field names at the current
   object level (excluding keys already present), nested message fields,
   array-of-message elements, boolean `true`/`false` values, and partial field
-  names; shell completion mode emits full replacement tokens (including a
-  complete single-quoted template) so arguments stay valid shell/JSON;
+  names; empty value slots offer scalar placeholders (`0`, `""`,
+  `true`/`false`) or container starts (`{`, `[`) so nested objects and arrays
+  can be completed step by step; shell completion mode emits full replacement
+  tokens (including a complete single-quoted template) so arguments stay
+  valid shell/JSON;
 - directory candidates for directory arguments (`build/check/test/list`,
   `workspace add`, `message list/show`, `topic list`).
 
@@ -289,7 +298,8 @@ flesh completion fish > ~/.config/fish/completions/flesh.fish
 - Active discovery cache for completion lives at
   `$XDG_RUNTIME_DIR/flesh-active-cache` (fallback `$HOME/.cache/flesh/active-cache`)
   and expires after 2000 ms; it stores nodes, topics, parameters and live
-  services (`service <node-id> <name> <type>` lines).
+  services from both servers and clients (`service <node-id> <name> <type>`
+  lines).
 - Node runtime configuration is read by the core package from `FLESH_*`
   environment variables (`FLESH_ROBOT_ID`, `FLESH_CONTROL_PORT`,
   `FLESH_BULK_PORT`, `FLESH_DISCOVERY_PORT`, `FLESH_PEERS`, `FLESH_PARAMS`).

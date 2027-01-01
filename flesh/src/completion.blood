@@ -660,7 +660,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                 if std.text.starts_with(prefix, "-") {
                     add_flags(mut candidates, [
                         "--rate".clone(), "--count".clone(), "--lane".clone(), "--peer".clone(),
-                        "--discovery-ms".clone(), "--help".clone(),
+                        "--discovery-ms".clone(), "--quiet".clone(), "--help".clone(),
                     ])
                 } else {
                     let posargs = positional_words(words, 2u64)
@@ -700,7 +700,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                     } else {
                         add_flags(mut candidates, [
                             "--rate".clone(), "--count".clone(), "--lane".clone(), "--peer".clone(),
-                            "--discovery-ms".clone(), "--help".clone(),
+                            "--discovery-ms".clone(), "--quiet".clone(), "--help".clone(),
                         ])
                     }
                 }

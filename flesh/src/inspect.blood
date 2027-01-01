@@ -25,12 +25,29 @@ pub struct MetaService {
     pub type_name: str,
 }
 
+pub struct MetaServiceClient {
+    pub name: str,
+    pub service_id: u32,
+    pub schema_id: u64,
+    pub type_name: str,
+}
+
+pub struct MetaServiceActivity {
+    pub service_id: u32,
+    pub schema_id: u64,
+    pub calls: u64,
+    pub retries: u64,
+    pub last_client_id: u64,
+}
+
 pub struct NodeMetaInfo {
     pub robot_id: u64,
     pub name: str,
     pub topics: Vec<MetaTopic>,
     pub params: Vec<MetaParam>,
     pub services: Vec<MetaService>,
+    pub service_clients: Vec<MetaServiceClient>,
+    pub service_activity: Vec<MetaServiceActivity>,
 }
 
 pub struct NodeInfo {
@@ -43,6 +60,8 @@ pub struct NodeInfo {
     pub topics: Vec<MetaTopic>,
     pub params: Vec<MetaParam>,
     pub services: Vec<MetaService>,
+    pub service_clients: Vec<MetaServiceClient>,
+    pub service_activity: Vec<MetaServiceActivity>,
 }
 
 pub struct ActiveTopicInfo {
@@ -153,6 +172,12 @@ pub fn save_active_cache(nodes: Vec<NodeInfo>, topics: Vec<ActiveTopicInfo>) nee
             let svc = n.services[si]
             out.push("service ${n.robot_id} ${svc.name} ${svc.type_name}\n")
             si += 1u64
+        }
+        let cli: u64 = 0u64
+        while cli < n.service_clients.len() {
+            let svc = n.service_clients[cli]
+            out.push("service ${n.robot_id} ${svc.name} ${svc.type_name}\n")
+            cli += 1u64
         }
         ni += 1u64
     }
@@ -376,7 +401,7 @@ priv fn parse_metadata(data: [u8], n: u64) -> Option<NodeMetaInfo> {
         return .None
     }
     let version = data[4]
-    if version != 1u8 && version != 2u8 && version != 3u8 {
+    if version != 1u8 && version != 2u8 && version != 3u8 && version != 4u8 {
         return .None
     }
     let rid = std.bytes.load_u64_le(data, 6u64)
@@ -474,7 +499,7 @@ priv fn parse_metadata(data: [u8], n: u64) -> Option<NodeMetaInfo> {
         }
     }
     let services = Vec.new<MetaService>()
-    if version == 3u8 {
+    if version >= 3u8 {
         if mut_pos + 2u64 > n {
             return .None
         }
@@ -525,10 +550,97 @@ priv fn parse_metadata(data: [u8], n: u64) -> Option<NodeMetaInfo> {
             s += 1u64
         }
     }
+    let service_clients = Vec.new<MetaServiceClient>()
+    let service_activity = Vec.new<MetaServiceActivity>()
+    if version >= 4u8 {
+        if mut_pos + 2u64 > n {
+            return .None
+        }
+        let ccount = std.bytes.load_u16_le(data, mut_pos).to_u64()
+        mut_pos += 2u64
+        if ccount > 32u64 {
+            return .None
+        }
+        let mut_client_section: u64 = 2u64
+        let cli: u64 = 0u64
+        while cli < ccount {
+            if mut_pos + 16u64 > n {
+                return .None
+            }
+            let service_id = std.bytes.load_u32_le(data, mut_pos)
+            let schema_id = std.bytes.load_u64_le(data, mut_pos + 4u64)
+            let nlen = std.bytes.load_u16_le(data, mut_pos + 12u64).to_u64()
+            let tlen = std.bytes.load_u16_le(data, mut_pos + 14u64).to_u64()
+            mut_pos += 16u64
+            if nlen == 0u64 || nlen > 64u64 || tlen == 0u64 || tlen > 128u64 {
+                return .None
+            }
+            if mut_pos + nlen + tlen > n {
+                return .None
+            }
+            let cname = match meta_str(data, mut_pos, nlen) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            mut_pos += nlen
+            let ctype = match meta_str(data, mut_pos, tlen) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            mut_pos += tlen
+            mut_client_section += 16u64 + nlen + tlen
+            if mut_client_section > 4096u64 {
+                return .None
+            }
+            service_clients.push(MetaServiceClient {
+                name: cname,
+                service_id,
+                schema_id,
+                type_name: ctype,
+            })
+            cli += 1u64
+        }
+        if mut_pos + 2u64 > n {
+            return .None
+        }
+        let acount = std.bytes.load_u16_le(data, mut_pos).to_u64()
+        mut_pos += 2u64
+        if acount > 32u64 {
+            return .None
+        }
+        let act: u64 = 0u64
+        while act < acount {
+            if mut_pos + 36u64 > n {
+                return .None
+            }
+            let service_id = std.bytes.load_u32_le(data, mut_pos)
+            let schema_id = std.bytes.load_u64_le(data, mut_pos + 4u64)
+            let calls = std.bytes.load_u64_le(data, mut_pos + 12u64)
+            let retries = std.bytes.load_u64_le(data, mut_pos + 20u64)
+            let last_client_id = std.bytes.load_u64_le(data, mut_pos + 28u64)
+            mut_pos += 36u64
+            service_activity.push(MetaServiceActivity {
+                service_id,
+                schema_id,
+                calls,
+                retries,
+                last_client_id,
+            })
+            act += 1u64
+        }
+    }
     if mut_pos != n {
         return .None
     }
-    .Some(NodeMetaInfo { robot_id: rid, name, topics, params, services })
+    .Some(NodeMetaInfo {
+        robot_id: rid,
+        name,
+        topics,
+        params,
+        services,
+        service_clients,
+        service_activity,
+    })
 }
 
 priv fn socket_host(addr: std.sys.SocketAddr) -> str {
@@ -564,6 +676,8 @@ priv fn update_nodes(
                     topics: n.topics.clone(),
                     params: n.params.clone(),
                     services: n.services.clone(),
+                    service_clients: n.service_clients.clone(),
+                    service_activity: n.service_activity.clone(),
                 })
                 found = true
             }
@@ -578,6 +692,8 @@ priv fn update_nodes(
                 topics: n.topics.clone(),
                 params: n.params.clone(),
                 services: n.services.clone(),
+                service_clients: n.service_clients.clone(),
+                service_activity: n.service_activity.clone(),
             })
         }
         i += 1u64
@@ -593,6 +709,8 @@ priv fn update_nodes(
             topics: Vec.new<MetaTopic>(),
             params: Vec.new<MetaParam>(),
             services: Vec.new<MetaService>(),
+            service_clients: Vec.new<MetaServiceClient>(),
+            service_activity: Vec.new<MetaServiceActivity>(),
         })
     }
     out
@@ -619,6 +737,8 @@ priv fn update_node_meta(
                 topics: meta.topics.clone(),
                 params: meta.params.clone(),
                 services: meta.services.clone(),
+                service_clients: meta.service_clients.clone(),
+                service_activity: meta.service_activity.clone(),
             })
         } else {
             out.push(NodeInfo {
@@ -631,6 +751,8 @@ priv fn update_node_meta(
                 topics: n.topics.clone(),
                 params: n.params.clone(),
                 services: n.services.clone(),
+                service_clients: n.service_clients.clone(),
+                service_activity: n.service_activity.clone(),
             })
         }
         i += 1u64

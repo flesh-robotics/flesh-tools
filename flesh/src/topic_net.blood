@@ -714,6 +714,7 @@ priv fn cmd_topic_pub(argv: Vec<str>) -> u8 needs {
     let json_text = ""
     let rate: f64 = 1.0f64
     let count: u64 = 0u64
+    let quiet: bool = false
     let lane_opt = ""
     let discovery_ms: u64 = 1300u64
     let peers = Vec.new<std.sys.SocketAddr>()
@@ -722,9 +723,13 @@ priv fn cmd_topic_pub(argv: Vec<str>) -> u8 needs {
     while i < argv.len() {
         let a = argv[i]
         if a == "-h" || a == "--help" {
-            eprint("usage: flesh topic pub <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT] [--discovery-ms N]\n")
-        eprint("  publishes continuously at --rate until interrupted unless --count N is given\n")
+            eprint("usage: flesh topic pub <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT] [--discovery-ms N] [--quiet]\n")
+            eprint("  publishes continuously at --rate until interrupted unless --count N is given\n")
+            eprint("  --quiet/-q suppresses per-publish trace lines\n")
             return 0u8
+        } else if a == "-q" || a == "--quiet" {
+            quiet = true
+            i += 1u64
         } else if a == "--rate" || a == "--count" || a == "--lane" || a == "--peer" || a == "--discovery-ms" {
             if i + 1u64 >= argv.len() {
                 eprint("flesh: ${a} requires a value\n")
@@ -919,7 +924,9 @@ priv fn cmd_topic_pub(argv: Vec<str>) -> u8 needs {
             }
             fi += 1u64
         }
-        say("${dim("pub")} ${cyan(topic)} seq=${seq} peers=${peers.len()} bytes=${payload.view_of().len()}\n")
+        if !quiet {
+            say("${dim("pub")} ${cyan(topic)} seq=${seq} peers=${peers.len()} bytes=${payload.view_of().len()}\n")
+        }
         sent += 1u64
         seq += 1u64
         if count != 0u64 && sent >= count {

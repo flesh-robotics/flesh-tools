@@ -40,12 +40,13 @@ flesh completion fish > ~/.config/fish/completions/flesh.fish
 ```
 
 The hidden `flesh completion` helper is not offered in help or tab
-completion; it only generates the scripts above. Active `node info` and
-`topic info` completion comes from live discovery metadata (with a short
-local cache). Directory arguments (`build`/`check`/`test`/`list`,
-`workspace add`, `message list`/`show`, and `topic list`) complete directories
-and keep completing into subdirectories without inserting a space in bash,
-zsh, and fish.
+completion; it only generates the scripts above. Active `node info`,
+`topic info`, `param`, and `service` completion comes from live discovery
+metadata, including client-only services (with a short local cache).
+`flesh topic pub --quiet` suppresses per-publish trace lines. Directory
+arguments (`build`/`check`/`test`/`list`, `workspace add`, `message list`/
+`show`, and `topic list`) complete directories and keep completing into
+subdirectories without inserting a space in bash, zsh, and fish.
 
 ## Per-terminal workspaces
 
