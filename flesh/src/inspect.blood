@@ -3,12 +3,29 @@ namespace flesh
 
 priv const DISCOVERY_PORT: u16 = 7401u16;
 
+pub struct MetaTopic {
+    pub name: str,
+    pub topic_id: u32,
+    pub lane_tag: u8,
+    pub schema_id: u64,
+    pub published: bool,
+    pub subscribed: bool,
+}
+
+pub struct NodeMetaInfo {
+    pub robot_id: u64,
+    pub name: str,
+    pub topics: Vec<MetaTopic>,
+}
+
 pub struct NodeInfo {
     pub robot_id: u64,
+    pub name: str,
     pub host: str,
     pub control_port: u16,
     pub bulk_port: u16,
     pub last_seen_ns: u64,
+    pub topics: Vec<MetaTopic>,
 }
 
 pub struct ActiveTopicInfo {
@@ -30,6 +47,7 @@ pub struct ObserveResult {
 pub struct ActiveCache {
     pub fresh: bool,
     pub nodes: Vec<u64>,
+    pub node_names: Vec<str>,
     pub topics: Vec<str>,
 }
 
@@ -60,15 +78,50 @@ pub fn save_active_cache(nodes: Vec<NodeInfo>, topics: Vec<ActiveTopicInfo>) nee
         .None => {},
     }
     let out = "time ${std.perf.now_ns()}\n"
+    let names = Vec.new<str>()
     let ni: u64 = 0u64
     while ni < nodes.len() {
-        out.push("node ${nodes[ni].robot_id}\n")
+        let n = nodes[ni]
+        if std.text.len(n.name) > 0u64 {
+            out.push("node ${n.robot_id} ${n.name}\n")
+        } else {
+            out.push("node ${n.robot_id}\n")
+        }
+        let ti: u64 = 0u64
+        while ti < n.topics.len() {
+            let tn = n.topics[ti].name
+            let seen = false
+            let k: u64 = 0u64
+            while k < names.len() {
+                if names[k] == tn {
+                    seen = true
+                }
+                k += 1u64
+            }
+            if !seen {
+                names.push(tn.clone())
+                out.push("topic ${tn}\n")
+            }
+            ti += 1u64
+        }
         ni += 1u64
     }
-    let ti: u64 = 0u64
-    while ti < topics.len() {
-        out.push("topic ${topics[ti].name}\n")
-        ti += 1u64
+    let oi: u64 = 0u64
+    while oi < topics.len() {
+        let tn = topics[oi].name
+        let seen = false
+        let k: u64 = 0u64
+        while k < names.len() {
+            if names[k] == tn {
+                seen = true
+            }
+            k += 1u64
+        }
+        if !seen {
+            names.push(tn.clone())
+            out.push("topic ${tn}\n")
+        }
+        oi += 1u64
     }
     let _ = try {
         std.sys.Fs.write(path, std.bytes.of_str(out))?
@@ -80,6 +133,7 @@ pub fn save_active_cache(nodes: Vec<NodeInfo>, topics: Vec<ActiveTopicInfo>) nee
 
 pub fn load_active_cache(ttl_ms: u64) -> ActiveCache needs { std.sys.Env, std.sys.Fs } {
     let nodes = Vec.new<u64>()
+    let node_names = Vec.new<str>()
     let topics = Vec.new<str>()
     let mut_time: u64 = 0u64
     let text_opt: Option<str> = try {
@@ -101,15 +155,25 @@ pub fn load_active_cache(ttl_ms: u64) -> ActiveCache needs { std.sys.Env, std.sy
                         _ => 0u64,
                     }
                 } else if std.text.starts_with(line, "node ") {
-                    let raw = line[5u64..]
-                    let parsed: Option<u64> = try {
-                        .Some(std.num.parse_u64(raw)?)
-                    } catch {
-                        _ => .None,
-                    }
-                    match parsed {
-                        .Some(id) => nodes.push(id),
-                        .None => {},
+                    let rest = line[5u64..].clone()
+                    let parts = std.text.split(rest, " ")
+                    if parts.len() > 0u64 {
+                        let parsed: Option<u64> = try {
+                            .Some(std.num.parse_u64(parts[0])?)
+                        } catch {
+                            _ => .None,
+                        }
+                        match parsed {
+                            .Some(id) => {
+                                nodes.push(id)
+                                if parts.len() > 1u64 {
+                                    node_names.push(parts[1].clone())
+                                } else {
+                                    node_names.push("".clone())
+                                }
+                            },
+                            .None => {},
+                        }
                     }
                 } else if std.text.starts_with(line, "topic ") {
                     topics.push(line[6u64..].clone())
@@ -121,7 +185,7 @@ pub fn load_active_cache(ttl_ms: u64) -> ActiveCache needs { std.sys.Env, std.sy
     }
     let now = std.perf.now_ns()
     let fresh = mut_time > 0u64 && now >= mut_time && now - mut_time <= ttl_ms * 1_000_000u64
-    ActiveCache { fresh, nodes, topics }
+    ActiveCache { fresh, nodes, node_names, topics }
 }
 
 priv fn beacon_fields(data: [u8], n: u64) -> Option<(u8, u64, u16, u16)> {
@@ -140,6 +204,72 @@ priv fn beacon_fields(data: [u8], n: u64) -> Option<(u8, u64, u16, u16)> {
         std.bytes.load_u16_le(data, 14u64),
         std.bytes.load_u16_le(data, 16u64),
     ))
+}
+
+priv fn meta_str(data: [u8], pos: u64, len: u64) -> Option<str> {
+    if pos + len > data.len() {
+        return .None
+    }
+    try {
+        .Some(std.bytes.to_str(data[pos..pos + len])?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn parse_metadata(data: [u8], n: u64) -> Option<NodeMetaInfo> {
+    if n < 16u64 || data[0] != 0x46u8 || data[1] != 0x4Cu8 || data[2] != 0x4Du8
+        || data[3] != 0x44u8 || data[4] != 1u8
+    {
+        return .None
+    }
+    let rid = std.bytes.load_u64_le(data, 6u64)
+    let name_len = std.bytes.load_u16_le(data, 14u64).to_u64()
+    let mut_pos: u64 = 16u64
+    if mut_pos + name_len + 2u64 > n {
+        return .None
+    }
+    let name = match meta_str(data, mut_pos, name_len) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    mut_pos += name_len
+    let count = std.bytes.load_u16_le(data, mut_pos).to_u64()
+    mut_pos += 2u64
+    let topics = Vec.new<MetaTopic>()
+    let i: u64 = 0u64
+    while i < count {
+        if mut_pos + 16u64 > n {
+            return .None
+        }
+        let flags = data[mut_pos]
+        let lane_tag = data[mut_pos + 1u64]
+        let topic_id = std.bytes.load_u32_le(data, mut_pos + 2u64)
+        let schema_id = std.bytes.load_u64_le(data, mut_pos + 6u64)
+        let tlen = std.bytes.load_u16_le(data, mut_pos + 14u64).to_u64()
+        mut_pos += 16u64
+        if mut_pos + tlen > n {
+            return .None
+        }
+        let tname = match meta_str(data, mut_pos, tlen) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        mut_pos += tlen
+        topics.push(MetaTopic {
+            name: tname,
+            topic_id,
+            lane_tag,
+            schema_id,
+            published: (flags & 1u8) != 0u8,
+            subscribed: (flags & 2u8) != 0u8,
+        })
+        i += 1u64
+    }
+    if mut_pos != n {
+        return .None
+    }
+    .Some(NodeMetaInfo { robot_id: rid, name, topics })
 }
 
 priv fn socket_host(addr: std.sys.SocketAddr) -> str {
@@ -167,20 +297,24 @@ priv fn update_nodes(
             if kind == 1u8 {
                 out.push(NodeInfo {
                     robot_id: id,
+                    name: n.name.clone(),
                     host: host.clone(),
                     control_port,
                     bulk_port,
                     last_seen_ns: now,
+                    topics: n.topics.clone(),
                 })
                 found = true
             }
         } else {
             out.push(NodeInfo {
                 robot_id: n.robot_id,
+                name: n.name.clone(),
                 host: n.host.clone(),
                 control_port: n.control_port,
                 bulk_port: n.bulk_port,
                 last_seen_ns: n.last_seen_ns,
+                topics: n.topics.clone(),
             })
         }
         i += 1u64
@@ -188,11 +322,49 @@ priv fn update_nodes(
     if kind == 1u8 && !found {
         out.push(NodeInfo {
             robot_id: id,
+            name: "".clone(),
             host: host.clone(),
             control_port,
             bulk_port,
             last_seen_ns: now,
+            topics: Vec.new<MetaTopic>(),
         })
+    }
+    out
+}
+
+priv fn update_node_meta(
+    nodes: Vec<NodeInfo>,
+    meta: NodeMetaInfo,
+    host: str,
+    now: u64,
+) -> Vec<NodeInfo> {
+    let out = Vec.new<NodeInfo>()
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        let n = nodes[i]
+        if n.robot_id == meta.robot_id {
+            out.push(NodeInfo {
+                robot_id: n.robot_id,
+                name: meta.name.clone(),
+                host: host.clone(),
+                control_port: n.control_port,
+                bulk_port: n.bulk_port,
+                last_seen_ns: now,
+                topics: meta.topics.clone(),
+            })
+        } else {
+            out.push(NodeInfo {
+                robot_id: n.robot_id,
+                name: n.name.clone(),
+                host: n.host.clone(),
+                control_port: n.control_port,
+                bulk_port: n.bulk_port,
+                last_seen_ns: n.last_seen_ns,
+                topics: n.topics.clone(),
+            })
+        }
+        i += 1u64
     }
     out
 }
@@ -234,11 +406,11 @@ pub fn discover_nodes(timeout_ms: u64) -> Vec<NodeInfo> needs {
         return nodes
     }
     let deadline = std.perf.now_ns() + timeout_ms * 1_000_000u64
-    let buf = std.bytes.Bytes.with_capacity(64u64)
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
     while std.perf.now_ns() < deadline {
         buf.clear()
         let got: Option<std.sys.DatagramInfo> = try {
-            .Some(std.sys.Net.recv_from(fd, mut buf, 64u64)?)
+            .Some(std.sys.Net.recv_from(fd, mut buf, 4096u64)?)
         } catch {
             _ => .None,
         }
@@ -257,7 +429,19 @@ pub fn discover_nodes(timeout_ms: u64) -> Vec<NodeInfo> needs {
                             std.perf.now_ns(),
                         )
                     },
-                    .None => {},
+                    .None => {
+                        match parse_metadata(data, info.len) {
+                            .Some(meta) => {
+                                nodes = update_node_meta(
+                                    nodes,
+                                    meta,
+                                    socket_host(info.addr),
+                                    std.perf.now_ns(),
+                                )
+                            },
+                            .None => {},
+                        }
+                    },
                 }
             },
             .None => std.time.sleep(std.time.millis(4)),
@@ -458,7 +642,7 @@ pub fn observe_session(
     let self_id = client_id()
     let nodes = Vec.new<NodeInfo>()
     let active = Vec.new<ActiveTopicInfo>()
-    let dbuf = std.bytes.Bytes.with_capacity(64u64)
+    let dbuf = std.bytes.Bytes.with_capacity(4096u64)
     let cbuf = std.bytes.Bytes.with_capacity(2048u64)
     let start = std.perf.now_ns()
     let deadline = start + timeout_ms * 1_000_000u64
@@ -473,7 +657,7 @@ pub fn observe_session(
         while draining_d {
             dbuf.clear()
             let got: Option<std.sys.DatagramInfo> = try {
-                .Some(std.sys.Net.recv_from(dfd, mut dbuf, 64u64)?)
+                .Some(std.sys.Net.recv_from(dfd, mut dbuf, 4096u64)?)
             } catch {
                 _ => .None,
             }
@@ -495,7 +679,21 @@ pub fn observe_session(
                                 )
                             }
                         },
-                        .None => {},
+                        .None => {
+                            match parse_metadata(data, info.len) {
+                                .Some(meta) => {
+                                    if meta.robot_id != self_id {
+                                        nodes = update_node_meta(
+                                            nodes,
+                                            meta,
+                                            socket_host(info.addr),
+                                            std.perf.now_ns(),
+                                        )
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
                     }
                 },
             }
@@ -593,9 +791,95 @@ priv fn parse_timeout_args(argv: Vec<str>, allow_dir: bool) -> Option<(str, u64)
     .Some((base, timeout_ms))
 }
 
+priv fn u64_in_list_local(ids: Vec<u64>, id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] == id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn name_in_list_local(names: Vec<str>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn lane_name(tag: u8) -> str {
+    match tag {
+        1u8 => "Critical".clone(),
+        2u8 => "BestEffort".clone(),
+        3u8 => "Bulk".clone(),
+        _ => "Unknown".clone(),
+    }
+}
+
+priv fn node_name_of(nodes: Vec<NodeInfo>, id: u64) -> str {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].robot_id == id {
+            return nodes[i].name.clone()
+        }
+        i += 1u64
+    }
+    "".clone()
+}
+
+priv fn topic_type_name(
+    pulses: Vec<PulseInfo>,
+    schema_id: u64,
+    lane_tag: u8,
+    fallback: str,
+) -> str {
+    if lane_tag == 3u8 {
+        return "Tensor".clone()
+    }
+    let named = message_for_schema(pulses, schema_id)
+    if std.text.len(named) > 0u64 {
+        return named
+    }
+    if std.text.len(fallback) > 0u64 {
+        return fallback.clone()
+    }
+    if schema_id != 0u64 {
+        return "0x${std.text.fmt_hex_u64(schema_id, 16u64)}".clone()
+    }
+    "unknown".clone()
+}
+
+priv fn summary_index(summaries: Vec<TopicSummary>, tid: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < summaries.len() {
+        if summaries[i].topic_id == tid {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv struct TopicSummary {
+    name: str,
+    topic_id: u32,
+    schema_id: u64,
+    lane_tag: u8,
+    message: str,
+    publishers: Vec<u64>,
+    subscribers: Vec<u64>,
+    frames: u64,
+}
+
 pub fn cmd_topic_list_active(argv: Vec<str>) -> u8 needs {
-    std.sys.Env,
     std.sys.Fs,
+    std.sys.Env,
     std.sys.Stdio,
     std.sys.Net,
     std.sys.Clock,
@@ -612,33 +896,109 @@ pub fn cmd_topic_list_active(argv: Vec<str>) -> u8 needs {
     }
     let base = parsed.0
     let timeout_ms = parsed.1
+    let pulses = match collect_pulses(base) {
+        .Some(p) => p,
+        .None => return 1u8,
+    }
     let obs = match observe_session(base, timeout_ms) {
         .Some(o) => o,
         .None => return 1u8,
     }
-    if obs.topics.len() == 0u64 {
+    let summaries = Vec.new<TopicSummary>()
+    let ni: u64 = 0u64
+    while ni < obs.nodes.len() {
+        let n = obs.nodes[ni]
+        let ti: u64 = 0u64
+        while ti < n.topics.len() {
+            let t = n.topics[ti]
+            let idx = summary_index(summaries, t.topic_id)
+            let j: u64 = match idx {
+                .Some(v) => v,
+                .None => {
+                    let msg = topic_type_name(pulses, t.schema_id, t.lane_tag, "")
+                    summaries.push(TopicSummary {
+                        name: t.name.clone(),
+                        topic_id: t.topic_id,
+                        schema_id: t.schema_id,
+                        lane_tag: t.lane_tag,
+                        message: msg,
+                        publishers: Vec.new<u64>(),
+                        subscribers: Vec.new<u64>(),
+                        frames: 0u64,
+                    })
+                    summaries.len() - 1u64
+                },
+            }
+            if t.published && !u64_in_list_local(summaries[j].publishers, n.robot_id) {
+                summaries[j].publishers.push(n.robot_id)
+            }
+            if t.subscribed && !u64_in_list_local(summaries[j].subscribers, n.robot_id) {
+                summaries[j].subscribers.push(n.robot_id)
+            }
+            ti += 1u64
+        }
+        ni += 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < obs.topics.len() {
+        let at = obs.topics[oi]
+        let idx = summary_index(summaries, at.topic_id)
+        let j: u64 = match idx {
+            .Some(v) => v,
+            .None => {
+                let msg = topic_type_name(pulses, at.schema_id, at.lane_tag, at.message)
+                summaries.push(TopicSummary {
+                    name: at.name.clone(),
+                    topic_id: at.topic_id,
+                    schema_id: at.schema_id,
+                    lane_tag: at.lane_tag,
+                    message: msg,
+                    publishers: Vec.new<u64>(),
+                    subscribers: Vec.new<u64>(),
+                    frames: 0u64,
+                })
+                summaries.len() - 1u64
+            },
+        }
+        summaries[j].frames = at.frames
+        let si: u64 = 0u64
+        while si < at.senders.len() {
+            let sid = at.senders[si]
+            if !u64_in_list_local(summaries[j].publishers, sid) {
+                summaries[j].publishers.push(sid)
+            }
+            si += 1u64
+        }
+        oi += 1u64
+    }
+    if summaries.len() == 0u64 {
         say("${yellow("No active topics found")} ${dim("(waited ${timeout_ms} ms)")}\n")
         return 0u8
     }
     let rows = Vec.new<Vec<str>>()
-    let ti: u64 = 0u64
-    while ti < obs.topics.len() {
-        let t = obs.topics[ti]
-        let lane = if t.lane_tag == 1u8 { "Critical".clone() } else { "BestEffort".clone() }
+    let k: u64 = 0u64
+    while k < summaries.len() {
+        let sm = summaries[k]
         let row = Vec.new<str>()
-        row.push(t.name.clone())
-        row.push(t.message.clone())
-        row.push(lane)
-        row.push("${t.senders.len()}")
-        row.push("${t.frames}")
+        row.push(sm.name.clone())
+        row.push(sm.message.clone())
+        row.push(lane_name(sm.lane_tag))
+        row.push("${sm.publishers.len()}")
+        row.push("${sm.subscribers.len()}")
+        if sm.frames > 0u64 {
+            row.push("${sm.frames}")
+        } else {
+            row.push("-".clone())
+        }
         rows.push(row)
-        ti += 1u64
+        k += 1u64
     }
     let headers: Vec<str> = [
         "TOPIC".clone(),
         "TYPE".clone(),
         "LANE".clone(),
         "PUBLISHERS".clone(),
+        "SUBSCRIBERS".clone(),
         "MSGS".clone(),
     ]
     say(table(headers, rows))
@@ -646,31 +1006,9 @@ pub fn cmd_topic_list_active(argv: Vec<str>) -> u8 needs {
     0u8
 }
 
-priv fn name_in_list_local(names: Vec<str>, name: str) -> bool {
-    let i: u64 = 0u64
-    while i < names.len() {
-        if names[i] == name {
-            return true
-        }
-        i += 1u64
-    }
-    false
-}
-
-priv fn u64_in_list_local(ids: Vec<u64>, id: u64) -> bool {
-    let i: u64 = 0u64
-    while i < ids.len() {
-        if ids[i] == id {
-            return true
-        }
-        i += 1u64
-    }
-    false
-}
-
 pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
-    std.sys.Env,
     std.sys.Fs,
+    std.sys.Env,
     std.sys.Stdio,
     std.sys.Net,
     std.sys.Clock,
@@ -723,7 +1061,6 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
         .Some(t) => t,
         .None => return 1u8,
     }
-    let known = collect_known_nodes(base)
     let obs = match observe_session(base, timeout_ms) {
         .Some(o) => o,
         .None => return 1u8,
@@ -731,8 +1068,8 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
     let tid = topic_id_of_name(topic)
     let static_count: u64 = 0u64
     let static_packages = Vec.new<str>()
-    let static_msg = ""
-    let static_lane = ""
+    let static_msg = "".clone()
+    let static_lane = "".clone()
     let si: u64 = 0u64
     while si < static_topics.len() {
         let st = static_topics[si]
@@ -748,78 +1085,76 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
         }
         si += 1u64
     }
-    let observed: Option<ActiveTopicInfo> = .None
-    let ti: u64 = 0u64
-    while ti < obs.topics.len() {
-        if obs.topics[ti].topic_id == tid || obs.topics[ti].name == topic {
-            observed = .Some(obs.topics[ti].clone())
+    let publishers = Vec.new<u64>()
+    let subscribers = Vec.new<u64>()
+    let meta_found = false
+    let meta_schema: u64 = 0u64
+    let meta_lane: u8 = 0u8
+    let ni: u64 = 0u64
+    while ni < obs.nodes.len() {
+        let n = obs.nodes[ni]
+        let ti: u64 = 0u64
+        while ti < n.topics.len() {
+            let t = n.topics[ti]
+            if t.topic_id == tid || t.name == topic {
+                meta_found = true
+                if meta_schema == 0u64 {
+                    meta_schema = t.schema_id
+                    meta_lane = t.lane_tag
+                }
+                if t.published && !u64_in_list_local(publishers, n.robot_id) {
+                    publishers.push(n.robot_id)
+                }
+                if t.subscribed && !u64_in_list_local(subscribers, n.robot_id) {
+                    subscribers.push(n.robot_id)
+                }
+            }
+            ti += 1u64
         }
-        ti += 1u64
+        ni += 1u64
     }
-    if static_count == 0u64 && observed is .None {
+    let frames: u64 = 0u64
+    let last_seq: u64 = 0u64
+    let oi: u64 = 0u64
+    while oi < obs.topics.len() {
+        let at = obs.topics[oi]
+        if at.topic_id == tid || at.name == topic {
+            frames = at.frames
+            last_seq = at.last_seq
+            let psi: u64 = 0u64
+            while psi < at.senders.len() {
+                let sid = at.senders[psi]
+                if !u64_in_list_local(publishers, sid) {
+                    publishers.push(sid)
+                }
+                psi += 1u64
+            }
+        }
+        oi += 1u64
+    }
+    if !meta_found && frames == 0u64 && static_count == 0u64 {
         eprint("${red("error:")} topic not found: ${topic}\n")
         return 1u8
     }
-    let schema_id: u64 = 0u64
-    let message = "".clone()
-    let lane = "".clone()
-    let frames: u64 = 0u64
-    let last_seq: u64 = 0u64
-    let senders = Vec.new<u64>()
-    match observed {
-        .Some(o) => {
-            schema_id = o.schema_id
-            message = o.message.clone()
-            lane = if o.lane_tag == 1u8 { "Critical".clone() } else { "BestEffort".clone() }
-            frames = o.frames
-            last_seq = o.last_seq
-            let k: u64 = 0u64
-            while k < o.senders.len() {
-                senders.push(o.senders[k])
-                k += 1u64
-            }
-        },
-        .None => {
-            lane = static_lane.clone()
-            message = static_msg.clone()
-            match find_pulse_by_name_index(pulses, static_msg) {
-                .Some(pidx) => {
-                    let p = pulses[pidx]
-                    schema_id = p.schema_id
-                    message = "${p.package}.${p.name}"
-                },
-                .None => {},
-            }
-        },
-    }
-    if std.text.len(lane) == 0u64 {
-        lane = "unknown".clone()
-    }
-    if std.text.len(message) == 0u64 {
-        message = "unknown".clone()
-    }
-    let static_sub_ids = Vec.new<u64>()
-    let si2: u64 = 0u64
-    while si2 < static_topics.len() {
-        let st = static_topics[si2]
-        if st.name == topic && st.kind == "sub" && std.text.len(st.node) > 0u64 {
-            let raw_id = fnv1a64_str(st.node)
-            let sid = if raw_id == 0u64 { 1u64 } else { raw_id }
-            if !u64_in_list_local(static_sub_ids, sid) {
-                static_sub_ids.push(sid)
-            }
+    let schema_id = meta_schema
+    if schema_id == 0u64 && std.text.len(static_msg) > 0u64 {
+        match find_pulse_by_name_index(pulses, static_msg) {
+            .Some(pidx) => {
+                let p = pulses[pidx]
+                schema_id = p.schema_id
+            },
+            .None => {},
         }
-        si2 += 1u64
     }
-    let subscribers = Vec.new<u64>()
-    let sni: u64 = 0u64
-    while sni < obs.nodes.len() {
-        let nid = obs.nodes[sni].robot_id
-        if u64_in_list_local(static_sub_ids, nid) && !u64_in_list_local(subscribers, nid) {
-            subscribers.push(nid)
-        }
-        sni += 1u64
+    let lane_tag = meta_lane
+    let lane = if lane_tag != 0u8 {
+        lane_name(lane_tag)
+    } else if std.text.len(static_lane) > 0u64 {
+        static_lane.clone()
+    } else {
+        "unknown".clone()
     }
+    let message = topic_type_name(pulses, schema_id, lane_tag, static_msg)
     say(section("Topic ${topic}"))
     say(kv("Topic ID", "0x${std.text.fmt_hex_u64(tid.to_u64(), 8u64)} (${tid})"))
     say(kv("Message", message))
@@ -841,24 +1176,24 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
         }
         say(kv("Packages", pkgs))
     }
-    say(kv("Publishers", "${senders.len()}"))
-    let k: u64 = 0u64
-    while k < senders.len() {
-        let id = senders[k]
-        let nname = known_node_name(known, id)
+    say(kv("Publishers", "${publishers.len()}"))
+    let pk: u64 = 0u64
+    while pk < publishers.len() {
+        let id = publishers[pk]
+        let nname = node_name_of(obs.nodes, id)
         let label = if std.text.len(nname) > 0u64 {
             "${green(nname)} ${dim("(id=${id})")}"
         } else {
             "id=${id}".clone()
         }
         say(bullet(label))
-        k += 1u64
+        pk += 1u64
     }
     say(kv("Subscribers", "${subscribers.len()}"))
     let sk: u64 = 0u64
     while sk < subscribers.len() {
         let id = subscribers[sk]
-        let nname = known_node_name(known, id)
+        let nname = node_name_of(obs.nodes, id)
         let label = if std.text.len(nname) > 0u64 {
             "${green(nname)} ${dim("(id=${id})")}"
         } else {
@@ -876,8 +1211,8 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
 }
 
 pub fn cmd_node(argv: Vec<str>) -> u8 needs {
-    std.sys.Env,
     std.sys.Fs,
+    std.sys.Env,
     std.sys.Stdio,
     std.sys.Net,
     std.sys.Clock,
@@ -925,8 +1260,6 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
                 return 2u8
             }
         }
-        let base = find_workspace_root()
-        let known = collect_known_nodes(base)
         let nodes = discover_nodes(timeout_ms)
         if nodes.len() == 0u64 {
             say("${yellow("No active nodes found")} ${dim("(waited ${timeout_ms} ms on UDP ${DISCOVERY_PORT})")}\n")
@@ -936,10 +1269,9 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
         let ni: u64 = 0u64
         while ni < nodes.len() {
             let n = nodes[ni]
-            let nname = known_node_name(known, n.robot_id)
             let row = Vec.new<str>()
-            if std.text.len(nname) > 0u64 {
-                row.push(nname)
+            if std.text.len(n.name) > 0u64 {
+                row.push(n.name.clone())
             } else {
                 row.push("-".clone())
             }
@@ -997,54 +1329,6 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
             return 2u8
         }
         let base = find_workspace_root()
-        let known = collect_known_nodes(base)
-        let wanted_id = ""
-        let resolved = false
-        let mi: u64 = 0u64
-        while mi < known.len() {
-            if known[mi].name == target {
-                wanted_id = "${known[mi].id}"
-                resolved = true
-            }
-            mi += 1u64
-        }
-        if !resolved {
-            wanted_id = target.clone()
-        }
-        let node_id: u64 = 0u64
-        let parsed_ok = false
-        if std.text.starts_with(wanted_id, "0x") || std.text.starts_with(wanted_id, "0X") {
-            let resthex = wanted_id[2u64..]
-            let parsed_hex: Option<u64> = try {
-                .Some(std.num.parse_u64_radix(resthex, 16u8)?)
-            } catch {
-                _ => .None,
-            }
-            match parsed_hex {
-                .Some(v) => {
-                    node_id = v
-                    parsed_ok = true
-                },
-                .None => {},
-            }
-        } else {
-            let parsed_dec: Option<u64> = try {
-                .Some(std.num.parse_u64(wanted_id)?)
-            } catch {
-                _ => .None,
-            }
-            match parsed_dec {
-                .Some(v) => {
-                    node_id = v
-                    parsed_ok = true
-                },
-                .None => {},
-            }
-        }
-        if !parsed_ok {
-            eprint("${red("error:")} unknown node name or id: ${target}\n")
-            return 1u8
-        }
         let obs = match observe_session(base, timeout_ms) {
             .Some(o) => o,
             .None => return 1u8,
@@ -1052,22 +1336,55 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
         let found: Option<NodeInfo> = .None
         let ni: u64 = 0u64
         while ni < obs.nodes.len() {
-            if obs.nodes[ni].robot_id == node_id {
-                found = .Some(obs.nodes[ni].clone())
+            let n = obs.nodes[ni]
+            if std.text.len(n.name) > 0u64 && n.name == target {
+                found = .Some(n.clone())
+            } else if "${n.robot_id}" == target {
+                found = .Some(n.clone())
             }
             ni += 1u64
         }
+        if found is .None {
+            let parsed_hex: Option<u64> = if std.text.starts_with(target, "0x") || std.text.starts_with(target, "0X") {
+                try {
+                    .Some(std.num.parse_u64_radix(target[2u64..], 16u8)?)
+                } catch {
+                    _ => .None,
+                }
+            } else {
+                try {
+                    .Some(std.num.parse_u64(target)?)
+                } catch {
+                    _ => .None,
+                }
+            }
+            match parsed_hex {
+                .Some(pid) => {
+                    let nj: u64 = 0u64
+                    while nj < obs.nodes.len() {
+                        if obs.nodes[nj].robot_id == pid {
+                            found = .Some(obs.nodes[nj].clone())
+                        }
+                        nj += 1u64
+                    }
+                },
+                .None => {},
+            }
+        }
         match found {
             .None => {
-                eprint("${red("error:")} node not active: ${target}\n")
+                eprint("${red("error:")} node not active or unknown: ${target}\n")
                 return 1u8
             },
             .Some(n) => {
-                let nname = known_node_name(known, n.robot_id)
-                let title = if std.text.len(nname) > 0u64 { "Node ${nname}" } else { "Node ${n.robot_id}" }
+                let pulses = match collect_pulses(base) {
+                    .Some(p) => p,
+                    .None => Vec.new<PulseInfo>(),
+                }
+                let title = if std.text.len(n.name) > 0u64 { "Node ${n.name}" } else { "Node ${n.robot_id}" }
                 say(section(title))
-                if std.text.len(nname) > 0u64 {
-                    say(kv("Name", nname))
+                if std.text.len(n.name) > 0u64 {
+                    say(kv("Name", n.name))
                 }
                 say(kv("ID", "${n.robot_id} ${dim("(0x${std.text.fmt_hex_u64(n.robot_id, 16u64)})")}"))
                 say(kv("Host", n.host))
@@ -1076,18 +1393,34 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
                 let age_ms = (std.perf.now_ns() - n.last_seen_ns) / 1_000_000u64
                 say(kv("Last seen", "${age_ms} ms ago"))
                 say("  ${bold(cyan("Published topics:"))}\n")
-                let found_topics: u64 = 0u64
-                let ti: u64 = 0u64
-                while ti < obs.topics.len() {
-                    let t = obs.topics[ti]
-                    if sender_in(t.senders, n.robot_id) {
-                        say(bullet("${t.name} ${dim("(${t.message})")}"))
-                        found_topics += 1u64
+                let pub_count: u64 = 0u64
+                let pi: u64 = 0u64
+                while pi < n.topics.len() {
+                    let t = n.topics[pi]
+                    if t.published {
+                        let tn = topic_type_name(pulses, t.schema_id, t.lane_tag, t.name)
+                        say(bullet("${t.name} ${dim("(${tn})")}"))
+                        pub_count += 1u64
                     }
-                    ti += 1u64
+                    pi += 1u64
                 }
-                if found_topics == 0u64 {
-                    say("    ${dim("(none observed)")}\n")
+                if pub_count == 0u64 {
+                    say("    ${dim("(none)")}\n")
+                }
+                say("  ${bold(cyan("Subscribed topics:"))}\n")
+                let sub_count: u64 = 0u64
+                let si: u64 = 0u64
+                while si < n.topics.len() {
+                    let t = n.topics[si]
+                    if t.subscribed {
+                        let tn = topic_type_name(pulses, t.schema_id, t.lane_tag, t.name)
+                        say(bullet("${t.name} ${dim("(${tn})")}"))
+                        sub_count += 1u64
+                    }
+                    si += 1u64
+                }
+                if sub_count == 0u64 {
+                    say("    ${dim("(none)")}\n")
                 }
             },
         }

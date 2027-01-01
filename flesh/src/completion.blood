@@ -104,7 +104,7 @@ priv fn ensure_active_cache() -> ActiveCache needs {
     load_active_cache(2000u64)
 }
 
-priv fn add_active_node_candidates(base: str, mut out: Vec<str>) needs {
+priv fn add_active_node_candidates(mut out: Vec<str>) needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
@@ -114,13 +114,11 @@ priv fn add_active_node_candidates(base: str, mut out: Vec<str>) needs {
     std.os.Libc,
 } {
     let cache = ensure_active_cache()
-    let known = collect_known_nodes(base)
     let j: u64 = 0u64
     while j < cache.nodes.len() {
         let id = cache.nodes[j]
-        let known_name = known_node_name(known, id)
-        if std.text.len(known_name) > 0u64 {
-            add_candidate(mut out, known_name)
+        if j < cache.node_names.len() && std.text.len(cache.node_names[j]) > 0u64 {
+            add_candidate(mut out, cache.node_names[j].clone())
         }
         add_candidate(mut out, "${id}")
         j += 1u64
@@ -312,7 +310,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                 if std.text.starts_with(prefix, "-") {
                     add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
                 } else if count_positionals(words, 2u64) == 0u64 {
-                    add_active_node_candidates(".", mut candidates)
+                    add_active_node_candidates(mut candidates)
                 }
             } else {
                 add_flags(mut candidates, ["--help".clone()])
