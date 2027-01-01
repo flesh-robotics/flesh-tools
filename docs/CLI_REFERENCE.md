@@ -74,13 +74,21 @@ flesh launch [blood build flags...] <package> <launch> [--arg name=value ...]
   the same as `build`/`run` (`--dev`, `--release`, `--symbols`, `--offline`,
   `--target <triple>`); they apply to every built entry.
 - Launch YAML is a mapping with optional `description`, optional `arguments`
-  default scalars, and a required non-empty `nodes` sequence. Each node needs
-  `package` and `executable`; optional `name` (defaults to `executable`),
-  `args` (sequence), `env` (mapping), and `params` (mapping of non-null
-  scalars). Supported YAML subset: indentation mappings/sequences, inline
-  flow sequences (`[...]`), comments, quoted/plain scalars, booleans, numbers,
-  and `null`; tabs, anchors/aliases, tags, block scalars, inline mappings and
-  multi-document files are rejected with location errors.
+  default scalars, optional top-level `namespace` and `remappings`, and a
+  non-empty `nodes` sequence or `includes`/`include` declarations. Each node
+  needs `package` and `executable`; optional `name` (defaults to
+  `executable`), `args` (sequence), `env` (mapping), `params` (mapping of
+  non-null scalars), `namespace`, `remappings` (mapping or `from:=to`
+  sequence), `respawn` (boolean) and `respawn_delay_ms` (or `respawn_delay`
+  seconds, default 500 ms). Include entries accept `{ package?, file|launch,
+  args?, namespace?, remappings? }` and load `<package>/launch/<file>.yaml`;
+  includes may nest and cycles, missing files and duplicate fully-qualified
+  node labels are errors. Namespaces compose as `/a/b`; remappings merge
+  outer-to-inner with later rules winning. Supported YAML subset:
+  indentation mappings/sequences, inline flow sequences (`[...]`), comments,
+  quoted/plain scalars, booleans, numbers, and `null`; tabs, anchors/aliases,
+  tags, block scalars, inline mappings and multi-document files are rejected
+  with location errors.
 - `--arg name=value` (repeatable, last wins) overrides declared `arguments`.
   `${name}` placeholders in scalar node fields substitute launch arguments;
   undeclared `--arg` names and unknown placeholders fail validation before
@@ -94,10 +102,16 @@ flesh launch [blood build flags...] <package> <launch> [--arg name=value ...]
   gets `FLESH_PARAMS` from a per-key merge: inherited `FLESH_PARAMS` → node
   `env.FLESH_PARAMS` → launch node `params`. Invalid JSON, non-object
   `FLESH_PARAMS`, or `null` values fail before any child starts.
+- Launch sets `FLESH_NAMESPACE` and `FLESH_REMAPPINGS` for namespaced or
+  remapped nodes (after node `env`, overriding those keys); core `Node.open`
+  applies them to node identity, topics and services.
 - Child stdout and stderr are merged and every line is prefixed with
-  `[<name>] `. If a child exits nonzero, siblings get SIGTERM (then SIGKILL
-  after a short grace period) and the launcher exits 1. A child exiting 0 does
-  not stop siblings. Ctrl-C/SIGTERM stops all children and returns 130/143.
+  `[<label>] ` (namespace path plus node name when namespaced). A non-respawn
+  child exit nonzero sends SIGTERM (then SIGKILL after a short grace period)
+  to siblings and the launcher exits 1. A child exiting 0 does not stop
+  siblings. `respawn: true` restarts an exited child after its delay without
+  stopping siblings; stopping the launch kills current children and suppresses
+  respawn. Ctrl-C/SIGTERM stops all children and returns 130/143.
 - A node may declare at most 32 parameters, names are at most 64 bytes and
   canonical values at most 256 bytes, with at most 4096 bytes of encoded
   parameter section (and 8192 bytes total discovery metadata).

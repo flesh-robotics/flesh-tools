@@ -1490,6 +1490,28 @@ class CliTests(unittest.TestCase):
                 [],
                 "tab",
             ),
+            (
+                "includes:\n  - package: app\n    file: missing\n",
+                [],
+                "not found",
+            ),
+            (
+                "includes:\n  - package: app\n    file: bad\n",
+                [],
+                "cycle",
+            ),
+            (
+                "nodes:\n  - package: app\n    executable: talker\n"
+                "    remappings: [\"missing_sep\"]\n",
+                [],
+                "from:=to",
+            ),
+            (
+                "nodes:\n  - package: app\n    executable: talker\n"
+                "    respawn: maybe\n",
+                [],
+                "boolean",
+            ),
         ]
         for text, extra_args, needle in cases:
             launch_path.write_text(text)
@@ -1633,6 +1655,177 @@ class CliTests(unittest.TestCase):
         builds = read_blood_log(blood_log)
         for call in builds:
             self.assertFalse(Path(call["workspace_root"]).exists())
+
+    def test_launch_v2_namespaces_remappings_and_includes(self):
+        target, app, under, blood_log, env = self._launch_fixture()
+        (app / "launch" / "base.yaml").write_text(
+            "arguments:\n"
+            "  count: 1\n"
+            "namespace: robot1\n"
+            "remappings:\n"
+            "  chatter: /shared/chatter\n"
+            "nodes:\n"
+            "  - name: talker\n"
+            "    package: app\n"
+            "    executable: talker\n"
+            "    args: [\"--count\", \"${count}\"]\n"
+            "    namespace: arm\n"
+            "    remappings:\n"
+            "      chatter: /arm/chatter\n"
+            "    env:\n"
+            "      NODE_TAG: base\n"
+        )
+        (app / "launch" / "main.yaml").write_text(
+            "arguments:\n"
+            "  count: 2\n"
+            "namespace: /fleet\n"
+            "includes:\n"
+            "  - package: app\n"
+            "    file: base\n"
+            "    args:\n"
+            "      count: 3\n"
+            "    namespace: left\n"
+            "    remappings:\n"
+            "      extra: /x\n"
+            "nodes:\n"
+            "  - name: talker\n"
+            "    package: app\n"
+            "    executable: talker\n"
+            "    namespace: right\n"
+            '    remappings: ["chatter:=/right/chatter", "extra:=/y"]\n'
+            "    env:\n"
+            "      NODE_TAG: main\n"
+            "  - name: listener\n"
+            "    package: app\n"
+            "    executable: listener\n"
+        )
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} launch app main
+        """
+        out = self.run_shell(script, cwd=target, env=env)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        # Include executes with its own args, inherited namespace/remappings.
+        self.assertIn("[fleet/left/robot1/arm/talker] out:app.talker.main tag=base", out.stdout)
+        self.assertIn("[fleet/right/talker] out:app.talker.main tag=main", out.stdout)
+        self.assertIn("[fleet/listener] out:app.listener.main tag=", out.stdout)
+
+        events = read_blood_log(self.ws / "launch-events.log")
+        talker_starts = [e for e in events if e["event"] == "start" and e["entry"] == "app.talker.main"]
+        self.assertEqual(len(talker_starts), 2, talker_starts)
+        by_tag = {e["env"].get("NODE_TAG"): e for e in talker_starts}
+        base = by_tag["base"]
+        main = by_tag["main"]
+        self.assertEqual(base["argv"], ["--count", "3"])
+        self.assertEqual(base["env"]["FLESH_NAMESPACE"], "/fleet/left/robot1/arm")
+        self.assertIn("extra:=/x", base["env"]["FLESH_REMAPPINGS"])
+        self.assertIn("chatter:=/shared/chatter", base["env"]["FLESH_REMAPPINGS"])
+        self.assertIn("chatter:=/arm/chatter", base["env"]["FLESH_REMAPPINGS"])
+        self.assertEqual(main["argv"], [])
+        self.assertEqual(main["env"]["FLESH_NAMESPACE"], "/fleet/right")
+        self.assertEqual(
+            main["env"]["FLESH_REMAPPINGS"],
+            "chatter:=/right/chatter;extra:=/y",
+        )
+        listener_starts = [e for e in events if e["event"] == "start" and e["entry"] == "app.listener.main"]
+        self.assertEqual(len(listener_starts), 1)
+        self.assertEqual(listener_starts[0]["env"]["FLESH_NAMESPACE"], "/fleet")
+        self.assertNotIn("FLESH_REMAPPINGS", listener_starts[0]["env"])
+
+        # Each distinct package/entry is still built once.
+        builds = read_blood_log(blood_log)
+        self.assertEqual(len(builds), 2, builds)
+
+    def test_launch_v2_respawn_restarts_exited_node(self):
+        target, app, under, blood_log, env = self._launch_fixture()
+        (app / "launch" / "respawn.yaml").write_text(
+            "namespace: fleet\n"
+            "nodes:\n"
+            "  - name: talker\n"
+            "    package: app\n"
+            "    executable: talker\n"
+            "    respawn: true\n"
+            "    respawn_delay_ms: 20\n"
+            "    env:\n"
+            "      NODE_TAG: worker\n"
+            "  - name: listener\n"
+            "    package: app\n"
+            "    executable: listener\n"
+            "    env:\n"
+            "      NODE_TAG: steady\n"
+        )
+        cfg = self.ws / "launch-respawn.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "app.talker.main": {"delay": 30.0, "code": 0},
+                    "app.listener.main": {"delay": 30.0, "code": 0},
+                }
+            )
+        )
+        run_env = self.shell_env()
+        run_env.update(env)
+        run_env["FAKE_LAUNCH_CONFIG"] = str(cfg)
+        proc = subprocess.Popen(
+            [FLESH, "launch", "app", "respawn"],
+            cwd=target,
+            env=run_env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            starts = []
+            while time.monotonic() < deadline:
+                if (self.ws / "launch-events.log").exists():
+                    events = read_blood_log(self.ws / "launch-events.log")
+                    starts = [e for e in events if e["event"] == "start"]
+                    entries = {e["entry"] for e in starts}
+                    if entries == {"app.talker.main", "app.listener.main"}:
+                        break
+                time.sleep(0.05)
+            self.assertEqual(len(starts), 2, starts)
+            first_talker = next(e for e in starts if e["entry"] == "app.talker.main")
+            os.kill(first_talker["pid"], signal.SIGKILL)
+            deadline = time.monotonic() + 5.0
+            restarted = []
+            while time.monotonic() < deadline:
+                events = read_blood_log(self.ws / "launch-events.log")
+                restarted = [
+                    e
+                    for e in events
+                    if e["event"] == "start"
+                    and e["entry"] == "app.talker.main"
+                    and e["pid"] != first_talker["pid"]
+                ]
+                if restarted:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(restarted)
+            self.assertEqual(restarted[0]["env"]["NODE_TAG"], "worker")
+            self.assertEqual(restarted[0]["env"]["FLESH_NAMESPACE"], "/fleet")
+            proc.send_signal(signal.SIGINT)
+            stdout, stderr = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 130, (stdout, stderr))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        events = read_blood_log(self.ws / "launch-events.log")
+        before_count = len(events)
+        time.sleep(0.2)
+        events_after = read_blood_log(self.ws / "launch-events.log")
+        new_events = events_after[before_count:]
+        new_talker_starts = [
+            e
+            for e in new_events
+            if e["event"] == "start" and e["entry"] == "app.talker.main"
+        ]
+        self.assertEqual(new_talker_starts, [])
 
     def test_launch_completion_candidates(self):
         app = self.ws / "demo"

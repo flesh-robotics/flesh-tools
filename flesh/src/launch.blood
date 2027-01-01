@@ -26,6 +26,11 @@ priv struct LaunchEnvVar {
     value: str,
 }
 
+priv struct LaunchRemap {
+    from: str,
+    to: str,
+}
+
 priv struct LaunchNodeSpec {
     name: str,
     package: str,
@@ -33,6 +38,10 @@ priv struct LaunchNodeSpec {
     args: Vec<str>,
     env: Vec<LaunchEnvVar>,
     params: Vec<ParamEntry>,
+    node_namespace: str,
+    remappings: Vec<LaunchRemap>,
+    respawn: bool,
+    respawn_delay_ns: u64,
 }
 
 priv struct LaunchSpec {
@@ -158,10 +167,151 @@ priv fn merge_launch_arguments(
     out
 }
 
+priv fn launch_normalize_ns(ns: str) -> str {
+    let trimmed = std.text.trim(ns)
+    if std.text.len(trimmed) == 0u64 {
+        return "".clone()
+    }
+    let parts = std.text.split(trimmed, "/")
+    let joined = ""
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let part = std.text.trim(parts[i])
+        if std.text.len(part) > 0u64 {
+            if std.text.len(joined) > 0u64 {
+                joined.push("/")
+            }
+            joined.push(part)
+        }
+        i += 1u64
+    }
+    if std.text.len(joined) == 0u64 {
+        "".clone()
+    } else {
+        "/${joined}"
+    }
+}
+
+priv fn launch_compose_ns(parent: str, child: str) -> str {
+    let a = launch_normalize_ns(parent)
+    let b = launch_normalize_ns(child)
+    if std.text.len(a) == 0u64 {
+        return b
+    }
+    if std.text.len(b) == 0u64 {
+        return a
+    }
+    "${a}${b}"
+}
+
+priv fn launch_label(ns: str, name: str) -> str {
+    let n = launch_normalize_ns(ns)
+    if std.text.len(n) == 0u64 {
+        return name.clone()
+    }
+    if std.text.starts_with(n, "/") {
+        return "${n[1u64..]}/${name}"
+    }
+    "${n}/${name}"
+}
+
+priv fn parse_remappings_value(
+    value: view YamlValue,
+    args: Vec<LaunchArgValue>,
+) -> Vec<LaunchRemap> fails { LaunchError } {
+    let out = Vec.new<LaunchRemap>()
+    match value {
+        .Map { entries } => {
+            let ev = entries.view_of()
+            let i: u64 = 0u64
+            while i < ev.len() {
+                let raw_from = ev[i].key.clone()
+                let from = substitute_launch_str(raw_from, args.clone())?
+                let raw_to = match scalar_text(ev[i].value) {
+                    .Some(v) => v,
+                    .None => fail lerr("remapping target for '${from}' must be a scalar"),
+                }
+                let to = substitute_launch_str(raw_to, args.clone())?
+                if std.text.len(from) == 0u64 || std.text.len(to) == 0u64 {
+                    fail lerr("remappings must not use empty names")
+                }
+                out.push(LaunchRemap { from, to })
+                i += 1u64
+            }
+        },
+        .Seq { items } => {
+            let iv = items.view_of()
+            let i: u64 = 0u64
+            while i < iv.len() {
+                let raw = match scalar_text(iv[i]) {
+                    .Some(v) => v,
+                    .None => fail lerr("remapping entries must be scalars"),
+                }
+                let text = substitute_launch_str(raw, args.clone())?
+                let eq_opt: Option<u64> = try {
+                    .Some(std.text.find_from(text, ":=", 0u64)?)
+                } catch {
+                    _ => .None,
+                }
+                let eq = match eq_opt {
+                    .Some(v) => v,
+                    .None => fail lerr("remapping '${text}' must be from:=to"),
+                }
+                if eq == 0u64 || eq + 2u64 >= std.text.len(text) {
+                    fail lerr("remapping '${text}' must be from:=to")
+                }
+                let from = std.text.trim(text[0u64..eq])
+                let to = std.text.trim(text[eq + 2u64..])
+                if std.text.len(from) == 0u64 || std.text.len(to) == 0u64 {
+                    fail lerr("remappings must not use empty names")
+                }
+                out.push(LaunchRemap { from, to })
+                i += 1u64
+            }
+        },
+        _ => fail lerr("'remappings' must be a mapping or sequence"),
+    }
+    out
+}
+
+priv fn merge_remaps(parent: Vec<LaunchRemap>, child: Vec<LaunchRemap>) -> Vec<LaunchRemap> {
+    let out = Vec.new<LaunchRemap>()
+    let i: u64 = 0u64
+    while i < parent.len() {
+        let r = parent[i]
+        out.push(LaunchRemap { from: r.from.clone(), to: r.to.clone() })
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < child.len() {
+        let r = child[j]
+        out.push(LaunchRemap { from: r.from.clone(), to: r.to.clone() })
+        j += 1u64
+    }
+    out
+}
+
+priv fn encode_remaps_env(rules: Vec<LaunchRemap>) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < rules.len() {
+        if i > 0u64 {
+            out.push(";")
+        }
+        out.push(rules[i].from)
+        out.push(":=")
+        out.push(rules[i].to)
+        i += 1u64
+    }
+    out
+}
+
 priv fn parse_launch_node(
     value: view YamlValue,
     args: Vec<LaunchArgValue>,
     node_index: u64,
+    scope_ns: str,
+    scope_remaps: Vec<LaunchRemap>,
 ) -> LaunchNodeSpec fails { LaunchError } {
     let entries = match value {
         .Map { entries } => entries,
@@ -177,6 +327,12 @@ priv fn parse_launch_node(
     let node_args = Vec.new<str>()
     let env = Vec.new<LaunchEnvVar>()
     let params = Vec.new<ParamEntry>()
+    let node_namespace = "".clone()
+    let node_remaps = Vec.new<LaunchRemap>()
+    let respawn = false
+    let respawn_delay_ns: u64 = 500_000_000u64
+    let have_respawn_delay_ms = false
+    let have_respawn_delay = false
     let i: u64 = 0u64
     while i < ev.len() {
         let key = ev[i].key.clone()
@@ -264,6 +420,60 @@ priv fn parse_launch_node(
                 },
                 _ => fail lerr("node field 'params' must be a mapping"),
             }
+        } else if key == "namespace" {
+            let raw = match scalar_text(ev[i].value) {
+                .Some(v) => v,
+                .None => fail lerr("node field 'namespace' must be a scalar"),
+            }
+            node_namespace = substitute_launch_str(raw, args.clone())?
+        } else if key == "remappings" {
+            node_remaps = parse_remappings_value(ev[i].value, args.clone())?
+        } else if key == "respawn" {
+            match ev[i].value {
+                .Bool { value } => respawn = value,
+                _ => fail lerr("node field 'respawn' must be a boolean"),
+            }
+        } else if key == "respawn_delay_ms" {
+            let raw = match scalar_text(ev[i].value) {
+                .Some(v) => v,
+                .None => fail lerr("node field 'respawn_delay_ms' must be a number"),
+            }
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(raw)?)
+            } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(ms) => {
+                    respawn_delay_ns = std.u64.saturating_mul(ms, 1_000_000u64)
+                    have_respawn_delay_ms = true
+                },
+                .None => fail lerr("node field 'respawn_delay_ms' must be a non-negative integer"),
+            }
+        } else if key == "respawn_delay" {
+            let raw = match scalar_text(ev[i].value) {
+                .Some(v) => v,
+                .None => fail lerr("node field 'respawn_delay' must be a number"),
+            }
+            if have_respawn_delay_ms {
+                fail lerr("node cannot set both 'respawn_delay' and 'respawn_delay_ms'")
+            }
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(raw)?)
+            } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(secs) => {
+                    if !std.f64.is_finite(secs) || secs < 0.0 {
+                        fail lerr("node field 'respawn_delay' must be a non-negative finite number")
+                    }
+                    let ms = (secs * 1000.0).to_u64()
+                    respawn_delay_ns = std.u64.saturating_mul(ms, 1_000_000u64)
+                    have_respawn_delay = true
+                },
+                .None => fail lerr("node field 'respawn_delay' must be a number"),
+            }
         } else {
             fail lerr("unknown node field '${key}'")
         }
@@ -283,6 +493,8 @@ priv fn parse_launch_node(
     } else {
         executable.clone()
     }
+    let effective_ns = launch_compose_ns(scope_ns, node_namespace)
+    let effective_remaps = merge_remaps(scope_remaps, node_remaps)
     LaunchNodeSpec {
         name: final_name,
         package,
@@ -290,13 +502,137 @@ priv fn parse_launch_node(
         args: node_args,
         env,
         params,
+        node_namespace: effective_ns,
+        remappings: effective_remaps,
+        respawn,
+        respawn_delay_ns,
     }
+}
+
+priv fn parse_launch_include(
+    value: view YamlValue,
+    index: u64,
+    args: Vec<LaunchArgValue>,
+    owner_package: str,
+    packages: Vec<PackageInfo>,
+    scope_ns: str,
+    scope_remaps: Vec<LaunchRemap>,
+    stack: Vec<str>,
+) -> Vec<LaunchNodeSpec> needs { std.sys.Fs, std.sys.Stdio } fails { LaunchError } {
+    let entries = match value {
+        .Map { entries } => entries,
+        _ => fail lerr("include ${index} must be a mapping"),
+    }
+    let ev = entries.view_of()
+    let package_name = owner_package.clone()
+    let have_package = false
+    let file_name = ""
+    let have_file = false
+    let inc_args = Vec.new<LaunchArgValue>()
+    let inc_ns_raw = "".clone()
+    let inc_remaps = Vec.new<LaunchRemap>()
+    let i: u64 = 0u64
+    while i < ev.len() {
+        let key = ev[i].key.clone()
+        if key == "package" {
+            let raw = match scalar_text(ev[i].value) {
+                .Some(v) => v,
+                .None => fail lerr("include field 'package' must be a scalar"),
+            }
+            package_name = substitute_launch_str(raw, args.clone())?
+            have_package = true
+        } else if key == "file" || key == "launch" {
+            let raw = match scalar_text(ev[i].value) {
+                .Some(v) => v,
+                .None => fail lerr("include field '${key}' must be a scalar"),
+            }
+            file_name = substitute_launch_str(raw, args.clone())?
+            have_file = true
+        } else if key == "args" {
+            match ev[i].value {
+                .Map { entries: arg_entries } => {
+                    let ae = arg_entries.view_of()
+                    let ai: u64 = 0u64
+                    while ai < ae.len() {
+                        let aname = ae[ai].key.clone()
+                        let raw = match scalar_text(ae[ai].value) {
+                            .Some(v) => v,
+                            .None => fail lerr("include argument '${aname}' must be a scalar"),
+                        }
+                        let aval = substitute_launch_str(raw, args.clone())?
+                        inc_args.push(LaunchArgValue { name: aname, value: aval })
+                        ai += 1u64
+                    }
+                },
+                _ => fail lerr("include field 'args' must be a mapping"),
+            }
+        } else if key == "namespace" {
+            let raw = match scalar_text(ev[i].value) {
+                .Some(v) => v,
+                .None => fail lerr("include field 'namespace' must be a scalar"),
+            }
+            inc_ns_raw = substitute_launch_str(raw, args.clone())?
+        } else if key == "remappings" {
+            inc_remaps = parse_remappings_value(ev[i].value, args.clone())?
+        } else {
+            fail lerr("unknown include field '${key}'")
+        }
+        i += 1u64
+    }
+    if !have_file || std.text.len(file_name) == 0u64 {
+        fail lerr("include is missing required field 'file'")
+    }
+    if std.text.contains(file_name, "/") {
+        fail lerr("invalid include launch file name: ${file_name}")
+    }
+    if !have_package || std.text.len(package_name) == 0u64 {
+        package_name = owner_package.clone()
+    }
+    let pkg = match find_launch_package(packages.clone(), package_name.clone()) {
+        .Some(p) => p,
+        .None => fail lerr("include ${index}: package not found: ${package_name}"),
+    }
+    let actual_file = if std.text.ends_with(file_name, ".yaml") {
+        file_name.clone()
+    } else {
+        "${file_name}.yaml"
+    }
+    let path = join_path(join_path(pkg.dir.clone(), "launch"), actual_file.clone())
+    if !path_exists(path.clone()) {
+        fail lerr("include launch file not found: ${path}")
+    }
+    let ci: u64 = 0u64
+    while ci < stack.len() {
+        if stack[ci] == path {
+            fail lerr("include cycle detected at ${path}")
+        }
+        ci += 1u64
+    }
+    let child_ns = launch_compose_ns(scope_ns, inc_ns_raw)
+    let child_remaps = merge_remaps(scope_remaps, inc_remaps)
+    let child_stack = stack.clone()
+    child_stack.push(path.clone())
+    let child = load_launch_spec(
+        path,
+        package_name,
+        packages,
+        inc_args,
+        child_ns,
+        child_remaps,
+        child_stack,
+    )?
+    child.nodes
 }
 
 priv fn parse_launch_spec(
     root: YamlValue,
     cli_args: Vec<LaunchArgValue>,
-) -> LaunchSpec fails { LaunchError } {
+    owner_package: str,
+    packages: Vec<PackageInfo>,
+    scope_ns: str,
+    scope_remaps: Vec<LaunchRemap>,
+    stack: Vec<str>,
+) -> LaunchSpec needs { std.sys.Fs, std.sys.Stdio } fails { LaunchError } {
     let entries = match root {
         .Map { entries } => entries,
         _ => fail lerr("launch file must be a mapping"),
@@ -313,53 +649,189 @@ priv fn parse_launch_spec(
             }
         } else if key == "arguments" {
             defaults = parse_launch_arg_defaults(ev[i].value)?
-        } else if key == "nodes" {
+        } else if key == "namespace" {
+            match scalar_text(ev[i].value) {
+                .Some(_) => {},
+                .None => fail lerr("'namespace' must be a scalar"),
+            }
+        } else if key == "remappings" {
+            // validated after launch arguments are resolved
+        } else if key == "nodes" || key == "includes" || key == "include" {
         } else {
             fail lerr("unknown top-level field '${key}'")
         }
         i += 1u64
     }
     let args = merge_launch_arguments(defaults, cli_args)?
-    let nodes = Vec.new<LaunchNodeSpec>()
-    let have_nodes = false
+    let file_ns = ""
+    let file_remaps = Vec.new<LaunchRemap>()
     let j: u64 = 0u64
     while j < ev.len() {
-        if ev[j].key == "nodes" {
-            have_nodes = true
-            match ev[j].value {
+        let key = ev[j].key.clone()
+        if key == "namespace" {
+            let raw = match scalar_text(ev[j].value) {
+                .Some(v) => v,
+                .None => fail lerr("'namespace' must be a scalar"),
+            }
+            file_ns = substitute_launch_str(raw, args.clone())?
+        } else if key == "remappings" {
+            file_remaps = parse_remappings_value(ev[j].value, args.clone())?
+        }
+        j += 1u64
+    }
+    let effective_ns = launch_compose_ns(scope_ns, file_ns)
+    let effective_remaps = merge_remaps(scope_remaps, file_remaps)
+    let nodes = Vec.new<LaunchNodeSpec>()
+    let have_nodes_field = false
+    let have_includes = false
+    let k: u64 = 0u64
+    while k < ev.len() {
+        let key = ev[k].key.clone()
+        if key == "nodes" {
+            have_nodes_field = true
+            match ev[k].value {
                 .Seq { items } => {
                     let iv = items.view_of()
-                    if iv.len() == 0u64 {
-                        fail lerr("launch file must declare at least one node")
-                    }
                     let ni: u64 = 0u64
                     while ni < iv.len() {
-                        let node = parse_launch_node(iv[ni], args.clone(), ni + 1u64)?
-                        let nname = node.name.clone()
-                        let dup = false
-                        let k: u64 = 0u64
-                        while k < nodes.len() {
-                            if nodes[k].name == nname {
-                                dup = true
-                            }
-                            k += 1u64
-                        }
-                        if dup {
-                            fail lerr("duplicate launch node name '${nname}'")
-                        }
-                        nodes.push(node)
+                        let node = parse_launch_node(
+                            iv[ni],
+                            args.clone(),
+                            ni + 1u64,
+                            effective_ns.clone(),
+                            effective_remaps.clone(),
+                        )?
+                        nodes.push(move node)
                         ni += 1u64
                     }
                 },
                 _ => fail lerr("'nodes' must be a sequence"),
             }
+        } else if key == "includes" {
+            have_includes = true
+            match ev[k].value {
+                .Seq { items } => {
+                    let iv = items.view_of()
+                    let ii: u64 = 0u64
+                    while ii < iv.len() {
+                        let inc_nodes = parse_launch_include(
+                            iv[ii],
+                            ii + 1u64,
+                            args.clone(),
+                            owner_package.clone(),
+                            packages.clone(),
+                            effective_ns.clone(),
+                            effective_remaps.clone(),
+                            stack.clone(),
+                        )?
+                        let ci: u64 = 0u64
+                        while ci < inc_nodes.len() {
+                            nodes.push(inc_nodes[ci].clone())
+                            ci += 1u64
+                        }
+                        ii += 1u64
+                    }
+                },
+                _ => fail lerr("'includes' must be a sequence"),
+            }
+        } else if key == "include" {
+            have_includes = true
+            match ev[k].value {
+                .Map { entries: _ } => {
+                    let inc_nodes = parse_launch_include(
+                        ev[k].value,
+                        1u64,
+                        args.clone(),
+                        owner_package.clone(),
+                        packages.clone(),
+                        effective_ns.clone(),
+                        effective_remaps.clone(),
+                        stack.clone(),
+                    )?
+                    let ci: u64 = 0u64
+                    while ci < inc_nodes.len() {
+                        nodes.push(inc_nodes[ci].clone())
+                        ci += 1u64
+                    }
+                },
+                .Seq { items } => {
+                    let iv = items.view_of()
+                    let ii: u64 = 0u64
+                    while ii < iv.len() {
+                        let inc_nodes = parse_launch_include(
+                            iv[ii],
+                            ii + 1u64,
+                            args.clone(),
+                            owner_package.clone(),
+                            packages.clone(),
+                            effective_ns.clone(),
+                            effective_remaps.clone(),
+                            stack.clone(),
+                        )?
+                        let ci: u64 = 0u64
+                        while ci < inc_nodes.len() {
+                            nodes.push(inc_nodes[ci].clone())
+                            ci += 1u64
+                        }
+                        ii += 1u64
+                    }
+                },
+                _ => fail lerr("'include' must be a mapping or sequence"),
+            }
         }
-        j += 1u64
+        k += 1u64
     }
-    if !have_nodes {
+    if !have_nodes_field && !have_includes {
         fail lerr("launch file must declare 'nodes'")
     }
+    if nodes.len() == 0u64 {
+        fail lerr("launch file must declare at least one node")
+    }
+    let seen = Vec.new<str>()
+    let di: u64 = 0u64
+    while di < nodes.len() {
+        let label = launch_label(nodes[di].node_namespace.clone(), nodes[di].name.clone())
+        let dup = false
+        let si: u64 = 0u64
+        while si < seen.len() {
+            if seen[si] == label {
+                dup = true
+            }
+            si += 1u64
+        }
+        if dup {
+            fail lerr("duplicate launch node name '${label}'")
+        }
+        seen.push(label)
+        di += 1u64
+    }
     LaunchSpec { arguments: args, nodes }
+}
+
+priv fn load_launch_spec(
+    path: str,
+    owner_package: str,
+    packages: Vec<PackageInfo>,
+    cli_args: Vec<LaunchArgValue>,
+    scope_ns: str,
+    scope_remaps: Vec<LaunchRemap>,
+    stack: Vec<str>,
+) -> LaunchSpec needs { std.sys.Fs, std.sys.Stdio } fails { LaunchError } {
+    let text: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        _ => .None,
+    }
+    let source = match text {
+        .Some(t) => t,
+        .None => fail lerr("cannot read launch file: ${path}"),
+    }
+    let root: YamlValue = try {
+        parse_yaml(source, path.clone())?
+    } catch {
+        e => fail lerr(format_yaml_error(e)),
+    }
+    parse_launch_spec(root, cli_args, owner_package, packages, scope_ns, scope_remaps, stack)?
 }
 
 priv fn launch_usage() needs { std.sys.Stdio } {
@@ -600,6 +1072,8 @@ priv struct LaunchPreparedNode {
     args: Vec<str>,
     env: Vec<str>,
     cwd: str,
+    respawn: bool,
+    respawn_delay_ns: u64,
 }
 
 priv enum LaunchEvent {
@@ -615,7 +1089,19 @@ priv struct LaunchWorker {
     args: Vec<str>,
     cwd: str,
     env: Vec<str>,
+    respawn: bool,
+    respawn_delay_ns: u64,
+    stop: Shared<std.sync.Atomic<u32>>,
     sink: std.sync.Sink<LaunchEvent>,
+}
+
+priv fn launch_stop_requested(stop: Shared<std.sync.Atomic<u32>>) -> bool {
+    let v = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.load(std.sync.Ordering.Acquire) })
+    v != 0u32
+}
+
+priv fn launch_request_stop(stop: Shared<std.sync.Atomic<u32>>) {
+    let _ = stop.with(|a: std.sync.Atomic<u32>| -> u32 { a.store(1u32, std.sync.Ordering.Release); 0u32 })
 }
 
 priv fn collect_launch_packages(roots: Vec<str>) -> Option<Vec<PackageInfo>> needs { std.sys.Fs, std.sys.Stdio } {
@@ -687,99 +1173,133 @@ priv fn signal_launch_pids(pids: Vec<u64>, finished: Vec<bool>, sig: i32) needs 
     }
 }
 
-priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process } {
-    let cmd = std.sys.Command {
-        program: w.program.clone(),
-        args: w.args.clone(),
-        cwd: w.cwd.clone(),
-        env: .Some(w.env.clone()),
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
-        timeout_ns: 0u64,
-        raw_win_args: .None,
-    }
-    let opts = std.sys.SpawnOptions {
-        stdin: std.sys.StdinMode.Null,
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.MergeStdout,
-        own_group: true,
-        reset_sigpipe: true,
-        detached: false,
-    }
-    let child: std.sys.IoChild = try {
-        std.sys.spawn_io(cmd, opts)?
-    } catch {
-        _ => {
-            let msg = "flesh launch: failed to start ${w.name}"
-            let _ = std.sync.Sink.send(w.sink, LaunchEvent.Line { index: w.index, text: msg })
-            let _ = std.sync.Sink.send(w.sink, LaunchEvent.Exited { index: w.index, code: 127u8 })
-            std.sync.Sink.release(move w.sink)
-            return
-        },
-    }
-    let pid = child.pid().to_u64()
-    let _ = std.sync.Sink.send(w.sink, LaunchEvent.Started { index: w.index, pid })
-    let read_buf = std.bytes.Bytes.with_capacity(8192u64)
-    let pending = ""
-    let reading = true
-    while reading {
-        read_buf.clear()
-        let got: Option<u64> = try {
-            .Some(child.read_stdout_within(mut read_buf, 50_000_000u64)?)
-        } catch {
-            std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => .None,
-            _ => .Some(0u64),
+priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process, std.sys.Clock } {
+    let running = true
+    while running {
+        let cmd = std.sys.Command {
+            program: w.program.clone(),
+            args: w.args.clone(),
+            cwd: w.cwd.clone(),
+            env: .Some(w.env.clone()),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0u64,
+            raw_win_args: .None,
         }
-        match got {
-            .None => {},
-            .Some(n) => {
-                if n == 0u64 {
-                    reading = false
-                } else {
-                    let chunk = try {
-                        std.bytes.to_str(read_buf.view_of()[0u64..n])?
-                    } catch {
-                        _ => "".clone(),
-                    }
-                    pending.push(chunk)
-                    let splitting = true
-                    while splitting {
-                        let nl_opt: Option<u64> = try {
-                            .Some(std.text.find_from(pending, "\n", 0u64)?)
-                        } catch {
-                            _ => .None,
-                        }
-                        match nl_opt {
-                            .Some(pos) => {
-                                let line0 = pending[0u64..pos].clone()
-                                let line = if std.text.ends_with(line0, "\r") {
-                                    line0[0u64..std.text.len(line0) - 1u64].clone()
-                                } else {
-                                    line0
-                                }
-                                let _ = std.sync.Sink.send(w.sink, LaunchEvent.Line { index: w.index, text: line })
-                                pending = pending[pos + 1u64..].clone()
-                            },
-                            .None => splitting = false,
-                        }
-                    }
-                }
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.MergeStdout,
+            own_group: true,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let child_opt: Option<std.sys.IoChild> = try {
+            .Some(std.sys.spawn_io(cmd, opts)?)
+        } catch {
+            _ => .None,
+        }
+        let child = match child_opt {
+            .Some(c) => c,
+            .None => {
+                let msg = "flesh launch: failed to start ${w.name}"
+                let _ = std.sync.Sink.send(w.sink, LaunchEvent.Line { index: w.index, text: msg })
+                let _ = std.sync.Sink.send(w.sink, LaunchEvent.Exited { index: w.index, code: 127u8 })
+                running = false
+                break
             },
         }
+        let pid = child.pid().to_u64()
+        let _ = std.sync.Sink.send(w.sink, LaunchEvent.Started { index: w.index, pid })
+        let read_buf = std.bytes.Bytes.with_capacity(8192u64)
+        let pending = ""
+        let reading = true
+        while reading {
+            read_buf.clear()
+            let got: Option<u64> = try {
+                .Some(child.read_stdout_within(mut read_buf, 50_000_000u64)?)
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => .None,
+                _ => .Some(0u64),
+            }
+            match got {
+                .None => {},
+                .Some(n) => {
+                    if n == 0u64 {
+                        reading = false
+                    } else {
+                        let chunk = try {
+                            std.bytes.to_str(read_buf.view_of()[0u64..n])?
+                        } catch {
+                            _ => "".clone(),
+                        }
+                        pending.push(chunk)
+                        let splitting = true
+                        while splitting {
+                            let nl_opt: Option<u64> = try {
+                                .Some(std.text.find_from(pending, "\n", 0u64)?)
+                            } catch {
+                                _ => .None,
+                            }
+                            match nl_opt {
+                                .Some(pos) => {
+                                    let line0 = pending[0u64..pos].clone()
+                                    let line = if std.text.ends_with(line0, "\r") {
+                                        line0[0u64..std.text.len(line0) - 1u64].clone()
+                                    } else {
+                                        line0
+                                    }
+                                    let _ = std.sync.Sink.send(w.sink, LaunchEvent.Line { index: w.index, text: line })
+                                    pending = pending[pos + 1u64..].clone()
+                                },
+                                .None => splitting = false,
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        if std.text.len(pending) > 0u64 {
+            let _ = std.sync.Sink.send(w.sink, LaunchEvent.Line { index: w.index, text: pending.clone() })
+        }
+        let exit: std.sys.Exit = try {
+            child.wait()?
+        } catch {
+            _ => std.sys.Exit.Unknown,
+        }
+        let code: u8 = match exit {
+            std.sys.Exit.Code { code } => code,
+            _ => 1u8,
+        }
+        if w.respawn && !launch_stop_requested(w.stop) {
+            let _ = std.sync.Sink.send(w.sink, LaunchEvent.Line {
+                index: w.index,
+                text: "exited (code ${code}); respawning",
+            })
+            let started = std.perf.now_ns()
+            let waiting = true
+            while waiting && !launch_stop_requested(w.stop) {
+                let elapsed = std.perf.now_ns() - started
+                if elapsed >= w.respawn_delay_ns {
+                    waiting = false
+                } else {
+                    let left = w.respawn_delay_ns - elapsed
+                    let step = if left < 20_000_000u64 { left } else { 20_000_000u64 }
+                    if step > 0u64 {
+                        std.time.sleep(std.time.nanos(step))
+                    }
+                }
+            }
+            if launch_stop_requested(w.stop) {
+                let _ = std.sync.Sink.send(w.sink, LaunchEvent.Exited { index: w.index, code })
+                running = false
+            }
+        } else {
+            let _ = std.sync.Sink.send(w.sink, LaunchEvent.Exited { index: w.index, code })
+            running = false
+        }
     }
-    if std.text.len(pending) > 0u64 {
-        let _ = std.sync.Sink.send(w.sink, LaunchEvent.Line { index: w.index, text: pending.clone() })
-    }
-    let exit: std.sys.Exit = try {
-        child.wait()?
-    } catch {
-        _ => std.sys.Exit.Unknown,
-    }
-    let code: u8 = match exit {
-        std.sys.Exit.Code { code } => code,
-        _ => 1u8,
-    }
-    let _ = std.sync.Sink.send(w.sink, LaunchEvent.Exited { index: w.index, code })
+    Shared.release_atomic(move w.stop)
     std.sync.Sink.release(move w.sink)
 }
 
@@ -796,6 +1316,7 @@ priv fn run_launch_processes(
 } {
     let count = nodes.len()
     let events = std.sync.Channel.unbounded<LaunchEvent>()
+    let stop_flag = std.sync.Shared.new_atomic<u32>(0u32)
     let signals = Vec.new<std.sys.Signal>()
     signals.push(std.sys.Signal.Int)
     signals.push(std.sys.Signal.Term)
@@ -803,6 +1324,7 @@ priv fn run_launch_processes(
         std.sys.Signals.open(signals)?
     } catch {
         _ => {
+            Shared.release_atomic(move stop_flag)
             std.sync.Channel.release(move events)
             eprint("${red("error:")} cannot watch signals for launch\n")
             return 1u8
@@ -820,6 +1342,9 @@ priv fn run_launch_processes(
             args: nodes[si].args.clone(),
             cwd: nodes[si].cwd.clone(),
             env: nodes[si].env.clone(),
+            respawn: nodes[si].respawn,
+            respawn_delay_ns: nodes[si].respawn_delay_ns,
+            stop: Shared.share(stop_flag),
             sink: std.sync.Sink.share(base_sink),
         }
         match std.sys.Thread.spawn(move worker, { move a => launch_worker(move a) }) {
@@ -827,8 +1352,9 @@ priv fn run_launch_processes(
             .Err(err) => {
                 let std.sys.Thread.SpawnError { arg, error } = move err
                 let _ = error
-                let LaunchWorker { sink, .. } = move arg
+                let LaunchWorker { sink, stop: worker_stop, .. } = move arg
                 std.sync.Sink.release(move sink)
+                Shared.release_atomic(move worker_stop)
                 spawned_ok = false
             },
         }
@@ -836,6 +1362,7 @@ priv fn run_launch_processes(
     }
     std.sync.Sink.release(move base_sink)
     if !spawned_ok {
+        launch_request_stop(stop_flag)
         let deadline = std.perf.now_ns() + 100_000_000u64
         let pids0 = Vec.new<u64>()
         while std.perf.now_ns() < deadline {
@@ -872,6 +1399,7 @@ priv fn run_launch_processes(
         } catch {
             _ => false,
         }
+        Shared.release_atomic(move stop_flag)
         std.sync.Channel.release(move events)
         eprint("${red("error:")} failed to start launch worker thread\n")
         return 1u8
@@ -917,6 +1445,7 @@ priv fn run_launch_processes(
                                     stopping = true
                                     stop_reason = 1u8
                                     stop_since = std.perf.now_ns()
+                                    launch_request_stop(stop_flag)
                                     signal_launch_pids(pids.clone(), finished.clone(), 15i32)
                                 }
                             }
@@ -937,6 +1466,7 @@ priv fn run_launch_processes(
                     stopping = true
                     stop_reason = if sig == std.sys.Signal.Int { 130u8 } else { 143u8 }
                     stop_since = std.perf.now_ns()
+                    launch_request_stop(stop_flag)
                     signal_launch_pids(pids.clone(), finished.clone(), 15i32)
                 }
             },
@@ -958,6 +1488,7 @@ priv fn run_launch_processes(
     } catch {
         _ => false,
     }
+    Shared.release_atomic(move stop_flag)
     std.sync.Channel.release(move events)
     if stop_reason != 0u8 {
         stop_reason
@@ -1100,8 +1631,18 @@ pub fn cmd_launch(argv: Vec<str>) -> u8 needs {
             return 1u8
         },
     }
+    let stack = Vec.new<str>()
+    stack.push(path.clone())
     let spec: LaunchSpec = try {
-        parse_launch_spec(root, cli_args)?
+        parse_launch_spec(
+            root,
+            cli_args,
+            owner.name.clone(),
+            packages.clone(),
+            "".clone(),
+            Vec.new<LaunchRemap>(),
+            stack,
+        )?
     } catch {
         err => {
             eprint("${red("error:")} ${path}: ${err.message}\n")
@@ -1211,13 +1752,21 @@ pub fn cmd_launch(argv: Vec<str>) -> u8 needs {
             },
         }
         env_overrides.push(("FLESH_PARAMS".clone(), params_json.clone()))
+        if std.text.len(node.node_namespace) > 0u64 {
+            env_overrides.push(("FLESH_NAMESPACE".clone(), node.node_namespace.clone()))
+        }
+        if node.remappings.len() > 0u64 {
+            env_overrides.push(("FLESH_REMAPPINGS".clone(), encode_remaps_env(node.remappings.clone())))
+        }
         let child_env = env_with_overrides(base_env.clone(), env_overrides)
         prepared.push(LaunchPreparedNode {
-            name: node.name.clone(),
+            name: launch_label(node.node_namespace.clone(), node.name.clone()),
             build_index,
             args: node.args.clone(),
             env: child_env,
             cwd: owner_cwd.clone(),
+            respawn: node.respawn,
+            respawn_delay_ns: node.respawn_delay_ns,
         })
         ni += 1u64
     }
