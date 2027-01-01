@@ -9,6 +9,7 @@
 ///   flesh pulse list [DIR]
 ///   flesh pulse show <Message> [DIR]
 ///   flesh topic list|pub|echo|hz ...
+///   flesh --version
 ///
 /// DIR defaults to `.` and is searched recursively for `package.blood` files.
 /// Every package's `.pulse` messages are regenerated into
@@ -16,6 +17,8 @@
 /// `deps` declared in `package.blood`; all `pub fn main` entries in a package
 /// are built to `<package>/build/<entry>`.
 namespace flesh
+
+pub const FLESH_VERSION: str = "0.1.0"
 
 pub struct PackageInfo {
     pub name: str,
@@ -710,6 +713,7 @@ priv fn usage() needs { std.sys.Stdio } {
     eprint("  ${cyan("flesh topic echo")} <topic> [--once|--count N] [--timeout-ms N]\n")
     eprint("  ${cyan("flesh topic hz")} <topic> [--count N] [--timeout-ms N]\n")
     eprint("\n${bold("Other")}\n")
+    eprint("  ${cyan("flesh --version")}\n")
     eprint("  ${cyan("flesh help")}\n")
     eprint("\n${dim("DIR defaults to `.`; packages are found recursively via package.blood.")}\n")
 }
@@ -724,6 +728,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     }
     if command == "help" || command == "--help" || command == "-h" {
         usage()
+        return 0u8
+    }
+    if command == "version" || command == "--version" || command == "-V" {
+        say("flesh ${FLESH_VERSION}\n")
         return 0u8
     }
     if command != "build" && command != "check" && command != "test" && command != "run"

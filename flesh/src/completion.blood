@@ -219,6 +219,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         add_candidate(mut candidates, "pulse")
         add_candidate(mut candidates, "topic")
         add_candidate(mut candidates, "node")
+        add_candidate(mut candidates, "version")
         add_candidate(mut candidates, "help")
     } else if words[0] == "help" {
         add_candidate(mut candidates, "build")
@@ -229,6 +230,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         add_candidate(mut candidates, "pulse")
         add_candidate(mut candidates, "topic")
         add_candidate(mut candidates, "node")
+        add_candidate(mut candidates, "version")
     } else if words[0] == "pulse" {
         if words.len() == 1u64 {
             add_candidate(mut candidates, "list")

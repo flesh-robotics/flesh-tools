@@ -1,5 +1,6 @@
 Package {
     name: "flesh"
+    version: "0.1.0"
     src: "src"
     caps: [.Env, .Fs, .Process, .Stdio, .Net, .Clock]
     ffi: Ffi {}
