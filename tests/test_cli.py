@@ -1046,6 +1046,7 @@ class CliTests(unittest.TestCase):
             + '\nfn bindings() {\n'
             + '    let node = flesh.Node.open("talker")\n'
             + '    let pub = node.advertise<demo.Ping>("cmd", flesh.Lane.Critical)\n'
+            + '    let svc = node.advertise_service("svc_not_a_topic")\n'
             + '}\n'
         )
         other_src = ws_b / "other" / "src" / "listener.blood"
@@ -1074,10 +1075,10 @@ class CliTests(unittest.TestCase):
             {q(FLESH)} topic info chat --timeout-ms 1
             echo '==comp-pulses=='
             {q(FLESH)} __complete pulse show ""
-            echo '==comp-topics=='
-            {q(FLESH)} __complete topic pub ""
             echo '==comp-pub-pulses=='
             {q(FLESH)} __complete topic pub cmd ""
+            echo '==svc-info=='
+            {q(FLESH)} topic info svc_not_a_topic --timeout-ms 1 2>&1 || true
         """
         out = self.run_shell(script, cwd="/tmp")
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -1102,11 +1103,11 @@ class CliTests(unittest.TestCase):
         comp_pulses = section("comp-pulses")
         self.assertIn("demo.Ping", comp_pulses)
         self.assertIn("other.Ping", comp_pulses)
-        comp_topics = section("comp-topics")
-        self.assertIn("cmd", comp_topics)
-        self.assertIn("chat", comp_topics)
         comp_pub = section("comp-pub-pulses")
         self.assertIn("demo.Ping", comp_pub)
+        svc_info = section("svc-info")
+        self.assertIn("topic not found", svc_info)
+        self.assertNotIn("Topic svc_not_a_topic", svc_info)
 
     def test_workspace_completion_works_through_command_substitution(self):
         self.runtime = self.ws / "runtime"
@@ -2516,7 +2517,6 @@ class CliTests(unittest.TestCase):
         # Existing positional completion still works.
         self.assertIn("demo.AddTwoInts", complete(["service", "call", "add_two_ints", ""]))
         self.assertIn("Rich", complete(["topic", "pub", "chatter", ""]))
-        self.assertIn("chatter", complete(["topic", "pub", ""]))
 
     def test_topic_info_completion_avoids_metadata_fallback_duplicates(self):
         runtime = self.ws / "runtime"
@@ -2543,39 +2543,44 @@ class CliTests(unittest.TestCase):
             self.assertNotIn(fallback, names)
             self.assertEqual(len(names), len(set(names)))
 
-    def test_topic_completion_includes_current_workspace_topics_with_active_underlay(self):
-        self.runtime = self.ws / "runtime"
+    def test_topic_completion_uses_only_active_topics(self):
+        runtime = self.ws / "runtime"
+        runtime.mkdir()
         demo_src = self.ws / "demo" / "src" / "talker.blood"
         demo_src.write_text(
             demo_src.read_text()
             + '\nfn bindings() {\n'
             + '    let node = flesh.Node.open("talker")\n'
-            + '    let pub = node.advertise<demo.Ping>("cmd", flesh.Lane.Critical)\n'
+            + '    let pub = node.advertise<demo.Ping>("inactive_static", flesh.Lane.Critical)\n'
             + '}\n'
         )
-        under = self.ws / "under"
-        under.mkdir()
-        (under / "workspace.blood").write_text('Workspace { members: ["other"] }\n')
-        other = make_package(under, "other", node="listener")
-        other_src = other / "src" / "listener.blood"
-        other_src.write_text(
-            other_src.read_text()
-            + '\nfn bindings() {\n'
-            + '    let node = flesh.Node.open("listener")\n'
-            + '    let sub = node.subscribe<other.Ping>("extra", flesh.Lane.BestEffort)\n'
-            + '}\n'
-        )
-        q = shlex.quote
-        script = f"""
-            set -eu
-            {q(FLESH)} workspace add {q(str(under))} >/dev/null
-            {q(FLESH)} __complete topic echo ""
-        """
-        out = self.run_shell(script, cwd=self.ws)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        names = out.stdout.splitlines()
-        self.assertIn("cmd", names)
-        self.assertIn("extra", names)
+        cmd_id = fnv1a64("cmd") & 0xFFFFFFFF
+        extra_id = fnv1a64("extra") & 0xFFFFFFFF
+        packets = [
+            beacon_packet(7777, 18140, 18141),
+            metadata_packet(
+                7777,
+                "active_node",
+                version=3,
+                topics=[
+                    ("cmd", cmd_id, 2, 0x1111, True, False),
+                    ("extra", extra_id, 2, 0x2222, False, True),
+                ],
+            ),
+        ]
+        with FakeDiscovery(packets):
+            for sub in ("pub", "echo", "hz"):
+                out = run_cli(
+                    ["__complete", "topic", sub, ""],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(out.returncode, 0, out.stderr)
+                names = out.stdout.splitlines()
+                self.assertIn("cmd", names, (sub, names))
+                self.assertIn("extra", names, (sub, names))
+                self.assertNotIn("inactive_static", names)
+                self.assertNotIn("add_two_ints", names)
 
     def test_launch_completion_keeps_current_workspace_with_active_underlay(self):
         self.runtime = self.ws / "runtime"

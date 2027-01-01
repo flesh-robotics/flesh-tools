@@ -238,9 +238,11 @@ generated scripts call the hidden `__complete` command, which returns:
   `type`, `info`, `call`);
 - `run` packages/nodes and `--param`, plus `launch` packages and launch file
   names (from visible workspaces);
-- Pulse/message and topic names;
-- active node names/ids, active topic names for `node info`/`topic info`,
-  active parameter names for `param get/set`, and active service names for
+- Pulse/message names;
+- active node names/ids, active topic names for `topic info`/`echo`/`hz`/
+  `pub` (active topics from live discovery metadata/frames only; uncreated
+  source-declared topics are not offered), active parameter names for
+  `param get/set`, and active service names for
   `service type/info/call` (from live discovery metadata with a short local
   cache); local `Package.Service` type names for the second `service call`
   positional;

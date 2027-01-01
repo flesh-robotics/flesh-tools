@@ -405,6 +405,22 @@ priv fn scan_topics_text(
                 is_pub = false
                 is_tensor = false
             }
+            if kw_len > 0u64 {
+                let after_kw = dot + kw_len
+                let cb = std.bytes.of_str(clean)
+                if after_kw < cb.view_of().len() {
+                    let nc = cb.view_of()[after_kw]
+                    let ident_like = (nc >= 48u8 && nc <= 57u8)
+                        || (nc >= 65u8 && nc <= 90u8)
+                        || (nc >= 97u8 && nc <= 122u8)
+                        || nc == 95u8
+                    if ident_like {
+                        kw_len = 0u64
+                        is_pub = false
+                        is_tensor = false
+                    }
+                }
+            }
             if kw_len == 0u64 {
                 pos = dot
             } else {

@@ -585,7 +585,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                 } else {
                     let posargs = positional_words(words, 2u64)
                     if posargs.len() == 0u64 {
-                        add_topic_candidates(workspace_roots(find_workspace_root()), mut candidates)
+                        add_active_topic_candidates(mut candidates)
                     } else if posargs.len() == 1u64 {
                         add_pulse_candidates(workspace_roots(find_workspace_root()), mut candidates)
                     } else if posargs.len() == 2u64 {
@@ -634,11 +634,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                         add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
                     }
                 } else if count_positionals(words, 2u64) == 0u64 {
-                    if sub == "info" {
-                        add_active_topic_candidates(mut candidates)
-                    } else {
-                        add_topic_candidates(workspace_roots(find_workspace_root()), mut candidates)
-                    }
+                    add_active_topic_candidates(mut candidates)
                 }
             } else {
                 add_flags(mut candidates, ["--help".clone()])
