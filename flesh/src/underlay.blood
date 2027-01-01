@@ -1,0 +1,565 @@
+/// Cross-workspace underlay staging for build/check/test/run.
+namespace flesh
+
+pub struct StagedPackage {
+    pub name: str,
+    pub original_dir: str,
+    pub staged_dir: str,
+    pub staged_rel: str,
+    pub from_underlay: bool,
+}
+
+pub struct UnderlayContext {
+    pub staged: bool,
+    pub stage_root: str,
+    pub packages: Vec<StagedPackage>,
+}
+
+priv struct Candidate {
+    pkg: PackageInfo,
+    from_underlay: bool,
+    workspace_root: str,
+    underlay_index: u64,
+    original_dir: str,
+}
+
+priv fn underlay_name_in(names: Vec<str>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn resolve_abs(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.resolve(path)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn relative_below(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let r = match resolve_abs(root) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let p = match resolve_abs(path) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if r == p {
+        return .Some(".".clone())
+    }
+    let prefix = if std.text.ends_with(r, "/") {
+        r.clone()
+    } else {
+        "${r}/"
+    }
+    if std.text.starts_with(p, prefix) {
+        return .Some(p[std.text.len(prefix)..].clone())
+    }
+    .None
+}
+
+priv fn find_candidate(candidates: Vec<Candidate>, name: str) -> Option<Candidate> {
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        if candidates[i].pkg.name == name {
+            return .Some(candidates[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn stage_fail(stage_root: str, msg: str) -> Option<UnderlayContext> needs { std.sys.Fs, std.sys.Stdio } {
+    if std.text.len(msg) > 0u64 {
+        eprint("flesh: ${msg}\n")
+    }
+    let _ = try {
+        std.sys.Fs.remove_tree(stage_root)?
+        true
+    } catch {
+        _ => false,
+    }
+    .None
+}
+
+priv fn copy_dir_tree(
+    src: str,
+    dst: str,
+    skip_build: bool,
+    skip_root_workspace: bool,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let made = try {
+        std.sys.Fs.make_dir_all(dst)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            eprint("flesh: cannot create ${dst}\n")
+            false
+        },
+    }
+    if !made {
+        return false
+    }
+    let entries = try {
+        std.sys.Fs.list(src)?
+    } catch {
+        std.sys.IoError { .. } => {
+            eprint("flesh: cannot list ${src}\n")
+            return false
+        },
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry = entries[i]
+        let is_dir = match entry.kind {
+            .Dir => true,
+            _ => false,
+        }
+        let is_file = match entry.kind {
+            .File => true,
+            _ => false,
+        }
+        let skip = entry.name == ".git"
+            || (skip_build && is_dir && entry.name == "build")
+            || (skip_root_workspace && entry.name == "workspace.blood" && !is_dir)
+        if !skip {
+            let from = join_path(src, entry.name)
+            let to = join_path(dst, entry.name)
+            if is_dir {
+                if !copy_dir_tree(from, to, skip_build, false) {
+                    return false
+                }
+            } else if is_file {
+                let copied = try {
+                    let _ = std.sys.Fs.copy_file(from, to)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => {
+                        eprint("flesh: cannot copy ${from}\n")
+                        false
+                    },
+                }
+                if !copied {
+                    return false
+                }
+            } else if entry.kind is .Symlink {
+                eprint("flesh: symbolic link in package tree: ${from}\n")
+                return false
+            } else {
+                eprint("flesh: unsupported entry in package tree: ${from}\n")
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn underlay_is_ident_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn find_key_boundary(text: str, key: str) -> Option<u64> {
+    let pos: u64 = 0u64
+    let going: bool = true
+    while going {
+        let found = try {
+            std.text.find_from(text, key, pos)?
+        } catch {
+            _ => return .None,
+        }
+        if found == 0u64 || !underlay_is_ident_byte(std.text.byte(text, found - 1u64)) {
+            return .Some(found)
+        }
+        pos = found + 1u64
+    }
+    .None
+}
+
+priv fn matching_bracket(text: str, open: u64) -> Option<u64> {
+    let depth: u64 = 0u64
+    let in_str: bool = false
+    let escaped: bool = false
+    let i = open
+    while i < std.text.len(text) {
+        let b = std.text.byte(text, i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else if b == 34u8 {
+            in_str = true
+        } else if b == 91u8 {
+            depth += 1u64
+        } else if b == 93u8 {
+            if depth == 0u64 {
+                return .None
+            }
+            depth -= 1u64
+            if depth == 0u64 {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn render_members(rels: Vec<str>) -> str {
+    let out = "[\n"
+    let i: u64 = 0u64
+    while i < rels.len() {
+        out.push("        \"")
+        out.push(rels[i])
+        out.push("\",\n")
+        i += 1u64
+    }
+    out.push("    ]")
+    out
+}
+
+priv fn minimal_workspace_manifest(rels: Vec<str>) -> str {
+    let out = "Workspace {\n    members: "
+    out.push(render_members(rels))
+    out.push("\n}\n")
+    out
+}
+
+priv fn rewrite_workspace_members(text: str, rels: Vec<str>) -> str {
+    let key = "members:"
+    let key_at = match find_key_boundary(text, key) {
+        .Some(k) => k,
+        .None => return minimal_workspace_manifest(rels),
+    }
+    let open = try {
+        std.text.find_from(text, "[", key_at + std.text.len(key))?
+    } catch {
+        _ => return minimal_workspace_manifest(rels),
+    }
+    let close = match matching_bracket(text, open) {
+        .Some(c) => c,
+        .None => return minimal_workspace_manifest(rels),
+    }
+    let out = text[0u64..open].clone()
+    out.push(render_members(rels))
+    out.push(text[close + 1u64..])
+    out
+}
+
+pub fn prepare_underlay(
+    target_root: Option<str>,
+    target_packages: Vec<PackageInfo>,
+    selected: Vec<PackageInfo>,
+    include_test_deps: bool,
+    pre_generated: Vec<str>,
+) -> Option<UnderlayContext> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let active = active_workspaces()
+    if active.len() == 0u64 {
+        return .Some(UnderlayContext { staged: false, stage_root: "", packages: Vec.new() })
+    }
+    let target_abs = match target_root {
+        .Some(r) => match resolve_abs(r) {
+            .Some(v) => v,
+            .None => r.clone(),
+        },
+        .None => "".clone(),
+    }
+    let candidates = Vec.new<Candidate>()
+    let ti: u64 = 0u64
+    while ti < target_packages.len() {
+        let pkg = target_packages[ti]
+        let original_dir = match resolve_abs(pkg.dir) {
+            .Some(v) => v,
+            .None => {
+                eprint("flesh: cannot resolve package directory: ${pkg.dir}\n")
+                return .None
+            },
+        }
+        candidates.push(Candidate {
+            pkg: PackageInfo {
+                name: pkg.name.clone(),
+                dir: pkg.dir.clone(),
+                src: pkg.src.clone(),
+                deps: pkg.deps.clone(),
+                test_deps: pkg.test_deps.clone(),
+                unloaded: pkg.unloaded.clone(),
+            },
+            from_underlay: false,
+            workspace_root: target_abs.clone(),
+            underlay_index: 0u64,
+            original_dir,
+        })
+        ti += 1u64
+    }
+    let active_count: u64 = 0u64
+    let ai: u64 = 0u64
+    while ai < active.len() {
+        let root = match resolve_abs(active[ai]) {
+            .Some(v) => v,
+            .None => active[ai].clone(),
+        }
+        let same_target = std.text.len(target_abs) > 0u64 && root == target_abs
+        if !same_target {
+            let pkgs = match load_packages(root) {
+                .Some(p) => p,
+                .None => return .None,
+            }
+            let pj: u64 = 0u64
+            while pj < pkgs.len() {
+                let pkg = pkgs[pj]
+                let original_dir = match resolve_abs(pkg.dir) {
+                    .Some(v) => v,
+                    .None => {
+                        eprint("flesh: cannot resolve package directory: ${pkg.dir}\n")
+                        return .None
+                    },
+                }
+                candidates.push(Candidate {
+                    pkg: PackageInfo {
+                        name: pkg.name.clone(),
+                        dir: pkg.dir.clone(),
+                        src: pkg.src.clone(),
+                        deps: pkg.deps.clone(),
+                        test_deps: pkg.test_deps.clone(),
+                        unloaded: pkg.unloaded.clone(),
+                    },
+                    from_underlay: true,
+                    workspace_root: root.clone(),
+                    underlay_index: active_count,
+                    original_dir,
+                })
+                pj += 1u64
+            }
+            active_count += 1u64
+        }
+        ai += 1u64
+    }
+    let selected_names = Vec.new<str>()
+    let si: u64 = 0u64
+    while si < selected.len() {
+        selected_names.push(selected[si].name.clone())
+        si += 1u64
+    }
+    let queue = Vec.new<Candidate>()
+    let seen = Vec.new<str>()
+    let sel_i: u64 = 0u64
+    while sel_i < selected.len() {
+        match find_candidate(candidates, selected[sel_i].name) {
+            .Some(c) => {
+                if !underlay_name_in(seen, c.pkg.name) {
+                    seen.push(c.pkg.name.clone())
+                    queue.push(c)
+                }
+            },
+            .None => {},
+        }
+        sel_i += 1u64
+    }
+    let head: u64 = 0u64
+    while head < queue.len() {
+        let c = queue[head].clone()
+        let d: u64 = 0u64
+        while d < c.pkg.deps.len() {
+            let dep = c.pkg.deps[d]
+            match find_candidate(candidates, dep) {
+                .Some(cc) => {
+                    if !underlay_name_in(seen, cc.pkg.name) {
+                        seen.push(cc.pkg.name.clone())
+                        queue.push(cc)
+                    }
+                },
+                .None => {},
+            }
+            d += 1u64
+        }
+        if include_test_deps && underlay_name_in(selected_names, c.pkg.name) {
+            let t: u64 = 0u64
+            while t < c.pkg.test_deps.len() {
+                let dep = c.pkg.test_deps[t]
+                match find_candidate(candidates, dep) {
+                    .Some(cc) => {
+                        if !underlay_name_in(seen, cc.pkg.name) {
+                            seen.push(cc.pkg.name.clone())
+                            queue.push(cc)
+                        }
+                    },
+                    .None => {},
+                }
+                t += 1u64
+            }
+        }
+        head += 1u64
+    }
+    let needs_staging: bool = false
+    let qi: u64 = 0u64
+    while qi < queue.len() {
+        if queue[qi].from_underlay {
+            needs_staging = true
+        }
+        qi += 1u64
+    }
+    if !needs_staging {
+        return .Some(UnderlayContext { staged: false, stage_root: "", packages: Vec.new() })
+    }
+    let stage_root = try {
+        std.os.temp_dir("/tmp", "flesh-workspace")?
+    } catch {
+        _ => {
+            eprint("flesh: cannot create temporary staging workspace\n")
+            return .None
+        },
+    }
+    let staged = Vec.new<StagedPackage>()
+    let ci: u64 = 0u64
+    while ci < queue.len() {
+        let c = queue[ci].clone()
+        let staged_rel = if c.from_underlay {
+            let rel = match relative_below(c.workspace_root, c.original_dir) {
+                .Some(r) => r,
+                .None => ".".clone(),
+            }
+            let base = "_underlay/${c.underlay_index}"
+            if rel == "." {
+                base
+            } else {
+                join_path(base, rel)
+            }
+        } else if std.text.len(target_abs) > 0u64 {
+            match relative_below(target_abs, c.original_dir) {
+                .Some(r) => r,
+                .None => "_target/${c.pkg.name}",
+            }
+        } else {
+            "_target/${c.pkg.name}".clone()
+        }
+        let staged_dir = if staged_rel == "." {
+            stage_root.clone()
+        } else {
+            join_path(stage_root, staged_rel.clone())
+        }
+        staged.push(StagedPackage {
+            name: c.pkg.name.clone(),
+            original_dir: c.original_dir.clone(),
+            staged_dir,
+            staged_rel,
+            from_underlay: c.from_underlay,
+        })
+        ci += 1u64
+    }
+    let copy_i: u64 = 0u64
+    while copy_i < staged.len() {
+        let sp = staged[copy_i]
+        let c = queue[copy_i]
+        let skip_ws = std.text.len(c.workspace_root) > 0u64 && c.original_dir == c.workspace_root
+        if !copy_dir_tree(sp.original_dir, sp.staged_dir, true, skip_ws) {
+            return stage_fail(stage_root, "")
+        }
+        copy_i += 1u64
+    }
+    if std.text.len(target_abs) > 0u64 {
+        let lock = join_path(target_abs, "package.lock")
+        if path_exists(lock) {
+            let copied = try {
+                let _ = std.sys.Fs.copy_file(lock, join_path(stage_root, "package.lock"))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !copied {
+                return stage_fail(stage_root, "cannot copy ${lock}")
+            }
+        }
+    }
+    let rels = Vec.new<str>()
+    let ri: u64 = 0u64
+    while ri < staged.len() {
+        rels.push(staged[ri].staged_rel.clone())
+        ri += 1u64
+    }
+    let ws_manifest = if std.text.len(target_abs) > 0u64 && path_exists(join_path(target_abs, "workspace.blood")) {
+        let original = try {
+            std.sys.Fs.read_text(join_path(target_abs, "workspace.blood"))?
+        } catch {
+            _ => minimal_workspace_manifest(rels)
+        }
+        rewrite_workspace_members(original, rels)
+    } else {
+        minimal_workspace_manifest(rels)
+    }
+    let wrote_ws = try {
+        std.sys.Fs.write(join_path(stage_root, "workspace.blood"), std.bytes.of_str(ws_manifest))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote_ws {
+        return stage_fail(stage_root, "cannot write staged workspace manifest")
+    }
+    let gen_i: u64 = 0u64
+    while gen_i < staged.len() {
+        let sp = staged[gen_i]
+        let pre = !sp.from_underlay && underlay_name_in(pre_generated, sp.name)
+        if pre {
+            let src_gen = join_path(sp.original_dir, "build/generated")
+            if path_exists(src_gen) {
+                let dst_gen = join_path(sp.staged_dir, "build/generated")
+                if !copy_dir_tree(src_gen, dst_gen, false, false) {
+                    return stage_fail(stage_root, "")
+                }
+            }
+        } else {
+            let msgs = join_path(sp.staged_dir, "messages")
+            if path_exists(msgs) {
+                let out = join_path(sp.staged_dir, "build/generated")
+                if pulsec.compile(sp.name, msgs, out) != 0u8 {
+                    return stage_fail(stage_root, "message generation failed for package ${sp.name}")
+                }
+            }
+        }
+        gen_i += 1u64
+    }
+    .Some(UnderlayContext { staged: true, stage_root, packages: staged })
+}
+
+pub fn staged_package(ctx: UnderlayContext, name: str) -> Option<StagedPackage> {
+    let i: u64 = 0u64
+    while i < ctx.packages.len() {
+        if ctx.packages[i].name == name {
+            return .Some(ctx.packages[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn work_dir(ctx: UnderlayContext, pkg: PackageInfo) -> str {
+    if ctx.staged {
+        match staged_package(ctx, pkg.name) {
+            .Some(sp) => return sp.staged_dir,
+            .None => {},
+        }
+    }
+    pkg.dir.clone()
+}
+
+pub fn cleanup_underlay(ctx: UnderlayContext) needs { std.sys.Fs } {
+    if ctx.staged && std.text.len(ctx.stage_root) > 0u64 {
+        let _ = try {
+            std.sys.Fs.remove_tree(ctx.stage_root)?
+            true
+        } catch {
+            _ => false,
+        }
+    }
+}

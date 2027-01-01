@@ -55,6 +55,96 @@ def make_workspace(root: Path, package="demo", node="talker") -> None:
     )
 
 
+def make_package(
+    root: Path,
+    name: str,
+    deps=(),
+    test_deps=(),
+    node="main",
+    messages=False,
+    marker=None,
+) -> Path:
+    pkg = root / name
+    (pkg / "src").mkdir(parents=True, exist_ok=True)
+    dep_entries = ", ".join(f'Dep {{ name: "{d}" }}' for d in deps)
+    test_entries = ", ".join(f'Dep {{ name: "{d}" }}' for d in test_deps)
+    lines = [f'    name: "{name}"', '    src: "."']
+    if deps:
+        lines.append(f"    deps: [{dep_entries}]")
+    if test_deps:
+        lines.append(f"    test_deps: [{test_entries}]")
+    (pkg / "package.blood").write_text("Package {\n" + "\n".join(lines) + "\n}\n")
+    namespace = name if node == "main" else f"{name}.{node}"
+    (pkg / "src" / f"{node}.blood").write_text(
+        f"namespace {namespace}\n\npub fn main() -> i32 {{\n    0\n}}\n"
+    )
+    if messages:
+        (pkg / "messages").mkdir()
+        (pkg / "messages" / "Ping.pulse").write_text("u64 seq\n")
+    if marker is not None:
+        (pkg / "marker.txt").write_text(marker)
+    return pkg
+
+
+def install_fake_blood(root: Path):
+    bin_dir = root / "fakebin"
+    bin_dir.mkdir()
+    log = root / "blood.log"
+    script = bin_dir / "blood"
+    script.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys\n"
+        "args = sys.argv[1:]\n"
+        "cwd = os.path.realpath(os.getcwd())\n"
+        "ws = None\n"
+        "cur = pathlib.Path(cwd)\n"
+        "for p in [cur, *cur.parents]:\n"
+        "    if (p / 'workspace.blood').exists():\n"
+        "        ws = p\n"
+        "        break\n"
+        "files = []\n"
+        "for dirpath, dirnames, filenames in os.walk(cwd):\n"
+        "    dirnames[:] = [d for d in dirnames if d != '.git']\n"
+        "    for name in filenames:\n"
+        "        files.append(os.path.relpath(os.path.join(dirpath, name), cwd))\n"
+        "tree = []\n"
+        "markers = {}\n"
+        "if ws is not None:\n"
+        "    for dirpath, dirnames, filenames in os.walk(ws):\n"
+        "        dirnames[:] = [d for d in dirnames if d != '.git']\n"
+        "        for name in filenames:\n"
+        "            full = os.path.join(dirpath, name)\n"
+        "            rel = os.path.relpath(full, ws)\n"
+        "            tree.append(rel)\n"
+        "            if name == 'marker.txt':\n"
+        "                markers[rel] = pathlib.Path(full).read_text()\n"
+        "entry = {\n"
+        "    'cwd': cwd,\n"
+        "    'args': args,\n"
+        "    'workspace': (ws / 'workspace.blood').read_text() if ws else '',\n"
+        "    'workspace_root': str(ws) if ws else '',\n"
+        "    'files': sorted(files),\n"
+        "    'tree': sorted(tree),\n"
+        "    'markers': markers,\n"
+        "}\n"
+        "with open(os.environ['FAKE_BLOOD_LOG'], 'a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(entry) + '\\n')\n"
+        "if args and args[0] == 'build' and '-o' in args:\n"
+        "    out = args[args.index('-o') + 1]\n"
+        "    if not os.path.isabs(out):\n"
+        "        out = os.path.join(cwd, out)\n"
+        "    os.makedirs(os.path.dirname(out), exist_ok=True)\n"
+        "    with open(out, 'w', encoding='utf-8') as f:\n"
+        "        f.write('fake binary\\n')\n"
+    )
+    script.chmod(0o755)
+    return str(bin_dir), log
+
+
+def read_blood_log(path: Path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -546,6 +636,245 @@ class CliTests(unittest.TestCase):
         missing = run_cli(["pulse", "show", "Missing", str(self.ws)])
         self.assertEqual(missing.returncode, 1)
         self.assertIn("pulse not found", missing.stderr)
+
+    def test_build_stages_active_workspace_underlay(self):
+        self.runtime = self.ws / "runtime"
+        target = self.ws / "target"
+        target.mkdir()
+        (target / "workspace.blood").write_text('Workspace { members: ["app"] }\n')
+        make_package(target, "app", deps=["core"], messages=True)
+        under = self.ws / "core_ws"
+        under.mkdir()
+        (under / "workspace.blood").write_text('Workspace { members: ["."] }\n')
+        (under / "package.blood").write_text(
+            'Package {\n    name: "core"\n    src: "src"\n}\n'
+        )
+        (under / "src").mkdir()
+        (under / "src" / "lib.blood").write_text(
+            "namespace core\n\npub fn value() -> u64 {\n    1u64\n}\n"
+        )
+        bin_dir, log = install_fake_blood(self.ws)
+        q = shlex.quote
+        script = f"""
+            set -eu
+            cd {q(str(target))}
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            {q(FLESH)} build
+        """
+        out = self.run_shell(
+            script,
+            cwd=target,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        calls = read_blood_log(log)
+        self.assertEqual(len(calls), 1, calls)
+        call = calls[0]
+        cwd = Path(call["cwd"])
+        self.assertEqual(cwd.name, "app")
+        self.assertNotEqual(cwd, (target / "app").resolve())
+        stage_root = Path(call["workspace_root"])
+        self.assertEqual(stage_root, cwd.parent)
+        self.assertFalse(stage_root.exists())
+        self.assertIn('"app"', call["workspace"])
+        self.assertIn('"_underlay/0"', call["workspace"])
+        self.assertNotIn("vendor", call["workspace"])
+        self.assertIn("package.blood", call["files"])
+        self.assertIn("src/main.blood", call["files"])
+        self.assertIn("build/generated/ping.blood", call["files"])
+        self.assertIn("_underlay/0/package.blood", call["tree"])
+        self.assertIn("_underlay/0/src/lib.blood", call["tree"])
+        self.assertNotIn("_underlay/0/workspace.blood", call["tree"])
+        args = call["args"]
+        self.assertEqual(args[:2], ["build", "app.main"])
+        out_arg = args[args.index("-o") + 1]
+        expected_out = str((target / "app" / "build" / "app").resolve())
+        self.assertEqual(out_arg, expected_out)
+        self.assertTrue((target / "app" / "build" / "generated" / "ping.blood").exists())
+        self.assertTrue((target / "app" / "build" / "app").exists())
+
+    def test_build_does_not_stage_without_needed_underlay(self):
+        self.runtime = self.ws / "runtime"
+        target = self.ws / "target"
+        target.mkdir()
+        (target / "workspace.blood").write_text('Workspace { members: ["app"] }\n')
+        make_package(target, "app")
+        unrelated = self.ws / "unrelated"
+        unrelated.mkdir()
+        (unrelated / "workspace.blood").write_text(
+            'Workspace { members: ["other"] }\n'
+        )
+        make_package(unrelated, "other")
+        bin_dir, log = install_fake_blood(self.ws)
+        q = shlex.quote
+        script = f"""
+            set -eu
+            cd {q(str(target))}
+            {q(FLESH)} build
+            {q(FLESH)} workspace add {q(str(unrelated))} >/dev/null
+            {q(FLESH)} build
+        """
+        out = self.run_shell(
+            script,
+            cwd=target,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        calls = read_blood_log(log)
+        self.assertEqual(len(calls), 2, calls)
+        for call in calls:
+            self.assertEqual(Path(call["cwd"]), (target / "app").resolve())
+            self.assertEqual(
+                call["args"], ["build", "app.main", "-o", "build/app"]
+            )
+            self.assertEqual(Path(call["workspace_root"]), target.resolve())
+
+    def test_build_uses_underlay_priority_and_transitive_closure(self):
+        self.runtime = self.ws / "runtime"
+        target = self.ws / "target"
+        target.mkdir()
+        (target / "workspace.blood").write_text('Workspace { members: ["app"] }\n')
+        make_package(target, "app", deps=["core"])
+        low = self.ws / "low"
+        low.mkdir()
+        (low / "workspace.blood").write_text('Workspace { members: ["core"] }\n')
+        make_package(low, "core", marker="LOW")
+        high = self.ws / "high"
+        high.mkdir()
+        (high / "workspace.blood").write_text(
+            'Workspace { members: ["core", "util", "extra"] }\n'
+        )
+        make_package(high, "core", deps=["util"], marker="HIGH")
+        make_package(high, "util", marker="UTIL")
+        make_package(high, "extra", marker="EXTRA")
+        bin_dir, log = install_fake_blood(self.ws)
+        q = shlex.quote
+        script = f"""
+            set -eu
+            cd {q(str(target))}
+            {q(FLESH)} workspace add {q(str(low))} >/dev/null
+            {q(FLESH)} workspace add {q(str(high))} >/dev/null
+            {q(FLESH)} build
+        """
+        out = self.run_shell(
+            script,
+            cwd=target,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        calls = read_blood_log(log)
+        self.assertEqual(len(calls), 1)
+        call = calls[0]
+        markers = call["markers"]
+        self.assertEqual(markers.get("_underlay/0/core/marker.txt"), "HIGH")
+        self.assertEqual(markers.get("_underlay/0/util/marker.txt"), "UTIL")
+        self.assertNotIn("LOW", markers.values())
+        self.assertNotIn("EXTRA", markers.values())
+        self.assertIn("_underlay/0/core/package.blood", call["tree"])
+        self.assertIn("_underlay/0/util/package.blood", call["tree"])
+        self.assertFalse(
+            any(p.startswith("_underlay/0/extra") for p in call["tree"])
+        )
+
+    def test_underlay_symlink_rejection_and_cleanup(self):
+        self.runtime = self.ws / "runtime"
+        target = self.ws / "target"
+        target.mkdir()
+        (target / "workspace.blood").write_text('Workspace { members: ["app"] }\n')
+        make_package(target, "app", deps=["core"])
+        under = self.ws / "under"
+        under.mkdir()
+        (under / "workspace.blood").write_text('Workspace { members: ["core"] }\n')
+        pkg = make_package(under, "core")
+        os.symlink("main.blood", pkg / "src" / "link.blood")
+        bin_dir, log = install_fake_blood(self.ws)
+        q = shlex.quote
+        before = set(Path("/tmp").glob(".flesh-workspace.blood-tmp-*"))
+        script = f"""
+            set -eu
+            cd {q(str(target))}
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            {q(FLESH)} build
+        """
+        out = self.run_shell(
+            script,
+            cwd=target,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("symbolic link", out.stderr)
+        self.assertFalse(log.exists())
+        after = set(Path("/tmp").glob(".flesh-workspace.blood-tmp-*"))
+        self.assertEqual(before, after)
+
+    def test_test_deps_only_follow_selected_target_packages(self):
+        self.runtime = self.ws / "runtime"
+        target1 = self.ws / "target1"
+        target1.mkdir()
+        (target1 / "workspace.blood").write_text(
+            'Workspace { members: ["app"] }\n'
+        )
+        make_package(target1, "app", test_deps=["testlib"])
+        target2 = self.ws / "target2"
+        target2.mkdir()
+        (target2 / "workspace.blood").write_text(
+            'Workspace { members: ["app"] }\n'
+        )
+        make_package(target2, "app", deps=["core"])
+        under = self.ws / "under"
+        under.mkdir()
+        (under / "workspace.blood").write_text(
+            'Workspace { members: ["testlib", "core", "under_extra"] }\n'
+        )
+        make_package(under, "testlib", marker="TESTLIB")
+        make_package(under, "core", test_deps=["under_extra"], marker="CORE")
+        make_package(under, "under_extra", marker="UNDER_EXTRA")
+        bin_dir, log = install_fake_blood(self.ws)
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target1))}
+            {q(FLESH)} build
+            cd {q(str(target2))}
+            {q(FLESH)} build
+        """
+        out = self.run_shell(
+            script,
+            cwd=target1,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        calls = read_blood_log(log)
+        self.assertEqual(len(calls), 2, calls)
+        self.assertEqual(Path(calls[0]["cwd"]), (target1 / "app").resolve())
+        self.assertEqual(
+            Path(calls[1]["workspace_root"]), Path(calls[1]["cwd"]).parent
+        )
+        self.assertNotEqual(
+            Path(calls[1]["workspace_root"]), (target2 / "app").resolve()
+        )
+        self.assertIn("_underlay/0/core/package.blood", calls[1]["tree"])
+        self.assertIn('"_underlay/0/core"', calls[1]["workspace"])
+        self.assertNotIn(
+            "_underlay/0/under_extra/package.blood", calls[1]["tree"]
+        )
+        self.assertNotIn("_underlay/0/testlib/package.blood", calls[1]["tree"])
 
     def test_unknown_command_and_usage_errors(self):
         bad = run_cli(["not-a-command"])

@@ -26,6 +26,7 @@ pub struct PackageInfo {
     pub dir: str,
     pub src: str,
     pub deps: Vec<str>,
+    pub test_deps: Vec<str>,
     pub unloaded: Vec<str>,
 }
 
@@ -196,13 +197,81 @@ priv fn parse_string_array(text: str, key: str) -> Vec<str> {
     out
 }
 
-priv fn parse_deps(text: str) -> Vec<str> {
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn find_field_key(text: str, key: str) -> Option<u64> {
+    let pos: u64 = 0u64
+    let going: bool = true
+    while going {
+        let found = try {
+            std.text.find_from(text, key, pos)?
+        } catch {
+            _ => return .None,
+        }
+        if found == 0u64 || !is_ident_byte(std.text.byte(text, found - 1u64)) {
+            return .Some(found)
+        }
+        pos = found + 1u64
+    }
+    .None
+}
+
+priv fn find_matching_bracket(text: str, open: u64) -> Option<u64> {
+    let depth: u64 = 0u64
+    let in_str: bool = false
+    let escaped: bool = false
+    let i = open
+    while i < std.text.len(text) {
+        let b = std.text.byte(text, i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else if b == 34u8 {
+            in_str = true
+        } else if b == 91u8 {
+            depth += 1u64
+        } else if b == 93u8 {
+            if depth == 0u64 {
+                return .None
+            }
+            depth -= 1u64
+            if depth == 0u64 {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_dep_field(text: str, key: str) -> Vec<str> {
     let out = Vec.new<str>()
+    let key_at = match find_field_key(text, key) {
+        .Some(k) => k,
+        .None => return out,
+    }
+    let open = try {
+        std.text.find_from(text, "[", key_at + std.text.len(key))?
+    } catch {
+        _ => return out,
+    }
+    let close = match find_matching_bracket(text, open) {
+        .Some(c) => c,
+        .None => return out,
+    }
+    let body = text[open + 1u64..close]
     let pos: u64 = 0u64
     let going: bool = true
     while going {
         let dep_at = try {
-            std.text.find_from(text, "Dep", pos)?
+            std.text.find_from(body, "Dep", pos)?
         } catch {
             _ => {
                 going = false
@@ -210,7 +279,7 @@ priv fn parse_deps(text: str) -> Vec<str> {
             },
         }
         if going {
-            match find_quoted_value(text, "name:", dep_at) {
+            match find_quoted_value(body, "name:", dep_at) {
                 .Some(hit) => {
                     out.push(hit.value)
                     pos = hit.next
@@ -242,9 +311,10 @@ priv fn load_package(dir: str) -> Option<PackageInfo> needs { std.sys.Fs, std.sy
         .Some(hit) => hit.value,
         .None => "src".clone(),
     }
-    let deps = parse_deps(clean)
+    let deps = parse_dep_field(clean, "deps:")
+    let test_deps = parse_dep_field(clean, "test_deps:")
     let unloaded = parse_string_array(clean, "unloaded:")
-    .Some(PackageInfo { name, dir: dir.clone(), src, deps, unloaded })
+    .Some(PackageInfo { name, dir: dir.clone(), src, deps, test_deps, unloaded })
 }
 
 priv fn row_is_readable(entry: std.sys.DirEntry) -> bool {
@@ -411,6 +481,16 @@ priv fn discover_entries(pkg: PackageInfo) -> Option<Vec<EntryInfo>> needs { std
         return .None
     }
     .Some(out)
+}
+
+priv fn package_names(packages: Vec<PackageInfo>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < packages.len() {
+        out.push(packages[i].name.clone())
+        i += 1u64
+    }
+    out
 }
 
 priv fn package_index(packages: Vec<PackageInfo>, name: str) -> Option<u64> {
@@ -602,18 +682,20 @@ priv fn build_packages(
     order: Vec<u64>,
     base: str,
     extra: Vec<str>,
+    ctx: UnderlayContext,
 ) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let oi: u64 = 0u64
     while oi < order.len() {
         let idx = order[oi]
         let pkg = packages[idx]
+        let work = work_dir(ctx, pkg)
         let entries = match discover_entries(pkg) {
             .Some(e) => e,
             .None => return false,
         }
         if entries.len() == 0u64 {
             let args: Vec<str> = ["check".clone()]
-            if !run_blood(args, pkg.dir) {
+            if !run_blood(args, work) {
                 return false
             }
             say("${green("OK")} checked ${bold(pkg.name)} ${dim("(no executable entries)")}\n")
@@ -635,17 +717,26 @@ priv fn build_packages(
             while ei < entries.len() {
                 let e = entries[ei]
                 let target = join_path("build", e.out_name)
+                let out_arg = if ctx.staged {
+                    let abs_dir = match resolve_pkg_dir(pkg.dir) {
+                        .Some(v) => v,
+                        .None => return false,
+                    }
+                    join_path(join_path(abs_dir, "build"), e.out_name)
+                } else {
+                    target.clone()
+                }
                 let args = Vec.new<str>()
                 args.push("build".clone())
                 args.push(e.symbol.clone())
                 args.push("-o".clone())
-                args.push(target.clone())
+                args.push(out_arg)
                 let x: u64 = 0u64
                 while x < extra.len() {
                     args.push(extra[x].clone())
                     x += 1u64
                 }
-                if !run_blood(args, pkg.dir) {
+                if !run_blood(args, work) {
                     eprint("${red("ERROR")} build failed for ${e.symbol}\n")
                     return false
                 }
@@ -656,6 +747,17 @@ priv fn build_packages(
         oi += 1u64
     }
     true
+}
+
+priv fn resolve_pkg_dir(dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        .Some(std.sys.Fs.resolve(dir)?)
+    } catch {
+        std.sys.IoError { .. } => {
+            eprint("flesh: cannot resolve package directory: ${dir}\n")
+            .None
+        },
+    }
 }
 
 priv fn check_or_test(
@@ -1000,11 +1102,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         if !generate_all(packages) {
             return 1u8
         }
+        let target_root = resolve_workspace_root(base)
+        let target_packages = match target_root {
+            .Some(root) => match load_packages(root) {
+                .Some(p) => p,
+                .None => return 1u8,
+            },
+            .None => packages.clone(),
+        }
+        let pregen = package_names(packages)
+        let ctx = match prepare_underlay(target_root, target_packages, packages, false, pregen) {
+            .Some(c) => c,
+            .None => return 1u8,
+        }
         let ok = if command == "build" {
-            build_packages(packages, order, base, extra)
+            build_packages(packages, order, base, extra, ctx)
         } else {
             check_or_test(packages, order, base, command, extra)
         }
+        cleanup_underlay(ctx)
         if ok {
             0u8
         } else {

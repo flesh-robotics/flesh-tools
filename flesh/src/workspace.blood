@@ -271,7 +271,7 @@ priv fn clear_workspaces() -> bool needs { std.sys.Env, std.sys.Fs } {
     true
 }
 
-priv fn resolve_workspace_root(input: str) -> Option<str> needs { std.sys.Fs } {
+pub fn resolve_workspace_root(input: str) -> Option<str> needs { std.sys.Fs } {
     let abs = try {
         std.sys.Fs.resolve(input)?
     } catch {
