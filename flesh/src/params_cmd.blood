@@ -1,10 +1,340 @@
-/// Read-only live node parameter inspection.
+/// Live node parameter inspection and runtime mutation.
 namespace flesh
+
+priv const PARAM_SERVICE_TYPE_NAME: str = "flesh.SetParameter";
+priv const PARAM_SERVICE_SCHEMA_CANONICAL: str = "flesh.SetParameter{request:name:str;value:str;response:ok:bool;value:str;error:str;}";
 
 priv fn param_usage() needs { std.sys.Stdio } {
     eprint("usage: flesh param get <node-name|id> <param-name> [--timeout-ms N]\n")
+    eprint("       flesh param set <node-name|id> <param-name> <value> [--timeout-ms N]\n")
     eprint("       flesh param list <node-name|id> [--timeout-ms N]\n")
     eprint("       flesh param dump <node-name|id> [--timeout-ms N]\n")
+}
+
+priv fn strip_leading_slash(s: str) -> str {
+    if std.text.starts_with(s, "/") && std.text.len(s) > 1u64 {
+        s[1u64..].clone()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn param_node_name_matches(node_name: str, target: str) -> bool {
+    if std.text.len(node_name) == 0u64 {
+        return false
+    }
+    if node_name == target {
+        return true
+    }
+    let a = strip_leading_slash(node_name)
+    let b = strip_leading_slash(target)
+    std.text.len(a) > 0u64 && a == b
+}
+
+priv fn looks_negative_number(s: str) -> bool {
+    if std.text.len(s) < 2u64 || !std.text.starts_with(s, "-") {
+        return false
+    }
+    let bytes = std.bytes.of_str(s)
+    let b = bytes.view_of()[1u64]
+    (b >= 48u8 && b <= 57u8) || b == 46u8
+}
+
+priv struct ParamServiceTarget {
+    robot_id: u64,
+    host: str,
+    control_port: u16,
+    topic_id: u32,
+    schema_id: u64,
+}
+
+priv fn find_param_target(
+    target: str,
+    deadline: u64,
+    schema_id: u64,
+) -> Option<ParamServiceTarget> needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+    std.sys.Stdio,
+} {
+    let send_fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?)
+    } catch {
+        _ => .None,
+    }
+    let send_fd = match send_fd_opt {
+        .Some(f) => f,
+        .None => {
+            eprint("${red("error:")} could not open discovery beacon socket\n")
+            return .None
+        },
+    }
+    defer std.sys.Net.close_quiet(move send_fd)
+    let local_port: u16 = try {
+        std.sys.Net.local_port(send_fd)?
+    } catch {
+        _ => 0u16,
+    }
+    let dfd_opt = bind_reusable_udp(7401u16)
+    let dfd = match dfd_opt {
+        .Some(f) => f,
+        .None => {
+            eprint("${red("error:")} could not open discovery socket on UDP 7401\n")
+            return .None
+        },
+    }
+    defer std.sys.Net.close_quiet(move dfd)
+    let group = std.sys.Ipv4Addr.from_octets([239u8, 255u8, 77u8, 77u8])
+    let joined = try {
+        std.sys.Net.join_multicast_v4(dfd, group, std.sys.Ipv4Addr.UNSPECIFIED)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !joined {
+        eprint("${red("error:")} could not join discovery multicast group\n")
+        return .None
+    }
+    let nb = try {
+        std.sys.Net.set_nonblocking(dfd, true)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !nb {
+        eprint("${red("error:")} could not configure discovery socket\n")
+        return .None
+    }
+    let my_id = client_id()
+    let nodes = Vec.new<NodeInfo>()
+    let dbuf = std.bytes.Bytes.with_capacity(8192u64)
+    let id_opt = parse_param_target_id(target)
+    let next_beacon: u64 = 0u64
+    let result: Option<ParamServiceTarget> = .None
+    let failed: bool = false
+    while result is .None && !failed && std.perf.now_ns() < deadline {
+        let now = std.perf.now_ns()
+        if next_beacon == 0u64 || now >= next_beacon {
+            let _ = send_beacon(send_fd, 1u8, local_port)
+            next_beacon = std.u64.saturating_add(now, 300_000_000u64)
+        }
+        let draining: bool = true
+        while draining {
+            dbuf.clear()
+            let got: Option<std.sys.DatagramInfo> = try {
+                .Some(std.sys.Net.recv_from(dfd, mut dbuf, 8192u64)?)
+            } catch {
+                _ => .None,
+            }
+            match got {
+                .None => draining = false,
+                .Some(info) => {
+                    let data = dbuf.view_of()
+                    match beacon_fields(data, info.len) {
+                        .Some((kind, id, cp, bp)) => {
+                            if id != my_id {
+                                nodes = update_nodes(
+                                    nodes,
+                                    kind,
+                                    id,
+                                    socket_host(info.addr),
+                                    cp,
+                                    bp,
+                                    std.perf.now_ns(),
+                                )
+                            }
+                        },
+                        .None => {
+                            match parse_metadata(data, info.len) {
+                                .Some(meta) => {
+                                    if meta.robot_id != my_id {
+                                        nodes = update_node_meta(
+                                            nodes,
+                                            meta,
+                                            socket_host(info.addr),
+                                            std.perf.now_ns(),
+                                        )
+                                    }
+                                },
+                                .None => {},
+                            }
+                        },
+                    }
+                },
+            }
+        }
+        let matches = Vec.new<u64>()
+        let ni: u64 = 0u64
+        while ni < nodes.len() {
+            let n = nodes[ni]
+            let matched = match id_opt {
+                .Some(want) => n.robot_id == want,
+                .None => param_node_name_matches(n.name, target),
+            }
+            if matched {
+                matches.push(ni)
+            }
+            ni += 1u64
+        }
+        if matches.len() > 1u64 {
+            eprint("${red("error:")} ambiguous node name '${target}' (use a node id):\n")
+            let mi: u64 = 0u64
+            while mi < matches.len() {
+                let n = nodes[matches[mi]]
+                eprint("  ${n.name} id=${n.robot_id}\n")
+                mi += 1u64
+            }
+            failed = true
+        } else if matches.len() == 1u64 {
+            let n = nodes[matches[0]]
+            let found = false
+            let topic_id: u32 = 0u32
+            let svc_schema: u64 = 0u64
+            let si: u64 = 0u64
+            while si < n.services.len() {
+                let svc = n.services[si]
+                if svc.type_name == PARAM_SERVICE_TYPE_NAME && svc.schema_id == schema_id {
+                    found = true
+                    topic_id = svc.service_id
+                    svc_schema = svc.schema_id
+                }
+                si += 1u64
+            }
+            if found {
+                result = .Some(ParamServiceTarget {
+                    robot_id: n.robot_id,
+                    host: n.host.clone(),
+                    control_port: n.control_port,
+                    topic_id,
+                    schema_id: svc_schema,
+                })
+            } else {
+                eprint("${red("error:")} node '${target}' has no live parameter service\n")
+                failed = true
+            }
+        }
+        if result is .None && !failed {
+            std.time.sleep(std.time.millis(4))
+        }
+    }
+    match result {
+        .Some(t) => .Some(t),
+        .None => {
+            if !failed {
+                eprint("${red("error:")} node not active or unknown: ${target}\n")
+            }
+            .None
+        },
+    }
+}
+
+priv fn param_set_remote(
+    target: str,
+    param_name: str,
+    value_text: str,
+    timeout_ms: u64,
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+    std.sys.Stdio,
+} {
+    let deadline = std.u64.saturating_add(
+        std.perf.now_ns(),
+        std.u64.saturating_mul(timeout_ms, 1_000_000u64),
+    )
+    let schema_id = fnv1a64_str(PARAM_SERVICE_SCHEMA_CANONICAL)
+    let tgt = match find_param_target(target.clone(), deadline, schema_id) {
+        .Some(t) => t,
+        .None => return 1u8,
+    }
+    let body = Vec.with_capacity_u8(64u64)
+    let nb = std.bytes.of_str(param_name)
+    push_varint(mut body, nb.view_of().len())
+    body.push_bytes(nb.view_of())
+    let vb = std.bytes.of_str(value_text)
+    push_varint(mut body, vb.view_of().len())
+    body.push_bytes(vb.view_of())
+    let resp = match call_service_at(
+        tgt.topic_id,
+        tgt.schema_id,
+        tgt.robot_id,
+        tgt.host.clone(),
+        tgt.control_port,
+        body,
+        deadline,
+    ) {
+        .Some(r) => r,
+        .None => return 1u8,
+    }
+    let rv = resp.view_of()
+    if rv.len() < 1u64 {
+        eprint("${red("error:")} malformed parameter service response\n")
+        return 1u8
+    }
+    let ok = match rv[0] {
+        0u8 => false,
+        1u8 => true,
+        _ => {
+            eprint("${red("error:")} malformed parameter service response\n")
+            return 1u8
+        },
+    }
+    let pos_after_val = match read_varint(rv, 1u64) {
+        .Some(v) => v,
+        .None => {
+            eprint("${red("error:")} malformed parameter service response\n")
+            return 1u8
+        },
+    }
+    let vlen = pos_after_val.0
+    let vpos = pos_after_val.1
+    if vlen > rv.len() || vpos + vlen > rv.len() {
+        eprint("${red("error:")} malformed parameter service response\n")
+        return 1u8
+    }
+    let value_out = try {
+        std.bytes.to_str(rv[vpos..vpos + vlen])?
+    } catch {
+        _ => {
+            eprint("${red("error:")} malformed parameter service response\n")
+            return 1u8
+        },
+    }
+    let pos_after_err = match read_varint(rv, vpos + vlen) {
+        .Some(v) => v,
+        .None => {
+            eprint("${red("error:")} malformed parameter service response\n")
+            return 1u8
+        },
+    }
+    let elen = pos_after_err.0
+    let epos = pos_after_err.1
+    if elen > rv.len() || epos + elen > rv.len() || epos + elen != rv.len() {
+        eprint("${red("error:")} malformed parameter service response\n")
+        return 1u8
+    }
+    let error_out = try {
+        std.bytes.to_str(rv[epos..epos + elen])?
+    } catch {
+        _ => {
+            eprint("${red("error:")} malformed parameter service response\n")
+            return 1u8
+        },
+    }
+    if !ok {
+        if std.text.len(error_out) > 0u64 {
+            eprint("${red("error:")} parameter set failed: ${error_out}\n")
+        } else {
+            eprint("${red("error:")} parameter set failed\n")
+        }
+        return 1u8
+    }
+    say("${param_name} = ${value_out}\n")
+    0u8
 }
 
 priv fn param_type_name(tag: u8) -> str {
@@ -52,13 +382,15 @@ pub fn cmd_param(argv: Vec<str>) -> u8 needs {
         param_usage()
         return 0u8
     }
-    if sub != "get" && sub != "list" && sub != "dump" {
+    if sub != "get" && sub != "set" && sub != "list" && sub != "dump" {
         eprint("${red("error:")} unknown param command '${sub}'\n")
         param_usage()
         return 2u8
     }
     let target = ""
     let param_name = ""
+    let value_text = ""
+    let have_value = false
     let timeout_ms: u64 = 1300u64
     let i: u64 = 1u64
     while i < argv.len() {
@@ -80,23 +412,35 @@ pub fn cmd_param(argv: Vec<str>) -> u8 needs {
                 },
             }
             i += 2u64
-        } else if std.text.starts_with(a, "-") {
+        } else if std.text.starts_with(a, "-")
+            && !(sub == "set" && looks_negative_number(a) && std.text.len(target) > 0u64 && std.text.len(param_name) > 0u64 && !have_value)
+        {
             eprint("${red("error:")} unknown option '${a}'\n")
             return 2u8
         } else if std.text.len(target) == 0u64 {
             target = a.clone()
             i += 1u64
-        } else if sub == "get" && std.text.len(param_name) == 0u64 {
+        } else if (sub == "get" || sub == "set") && std.text.len(param_name) == 0u64 {
             param_name = a.clone()
+            i += 1u64
+        } else if sub == "set" && !have_value {
+            value_text = a.clone()
+            have_value = true
             i += 1u64
         } else {
             eprint("${red("error:")} too many arguments for param ${sub}\n")
             return 2u8
         }
     }
-    if std.text.len(target) == 0u64 || (sub == "get" && std.text.len(param_name) == 0u64) {
+    if std.text.len(target) == 0u64
+        || ((sub == "get" || sub == "set") && std.text.len(param_name) == 0u64)
+        || (sub == "set" && !have_value)
+    {
         param_usage()
         return 2u8
+    }
+    if sub == "set" {
+        return param_set_remote(target, param_name, value_text, timeout_ms)
     }
 
     let nodes = discover_nodes(timeout_ms)
@@ -123,7 +467,7 @@ pub fn cmd_param(argv: Vec<str>) -> u8 needs {
         let name_idx: u64 = 0u64
         let nj: u64 = 0u64
         while nj < nodes.len() {
-            if std.text.len(nodes[nj].name) > 0u64 && nodes[nj].name == target {
+            if param_node_name_matches(nodes[nj].name, target) {
                 name_count += 1u64
                 name_idx = nj
             }
@@ -135,7 +479,7 @@ pub fn cmd_param(argv: Vec<str>) -> u8 needs {
             eprint("${red("error:")} ambiguous node name '${target}' (use a node id):\n")
             let nk: u64 = 0u64
             while nk < nodes.len() {
-                if std.text.len(nodes[nk].name) > 0u64 && nodes[nk].name == target {
+                if param_node_name_matches(nodes[nk].name, target) {
                     eprint("  ${nodes[nk].name} id=${nodes[nk].robot_id}\n")
                 }
                 nk += 1u64

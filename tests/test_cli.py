@@ -2214,6 +2214,143 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(out.stdout, "")
                 self.assertGreaterEqual(len(responder.calls), 1)
 
+    def test_param_set_calls_node_parameter_service(self):
+        runtime = self.ws / "runtime"
+        runtime.mkdir()
+        service_name = "flesh/set_parameter"
+        service_id = fnv1a64(service_name) & 0xFFFFFFFF
+        schema_id = fnv1a64(
+            "flesh.SetParameter{request:name:str;value:str;response:ok:bool;value:str;error:str;}"
+        )
+        param_names = ["rate_hz", "label"]
+        calls = []
+
+        def pack_str(value: str) -> bytes:
+            raw = value.encode("utf-8")
+            return push_varint(len(raw)) + raw
+
+        def decode_param_request(req: bytes):
+            nlen, pos = read_varint(req, 0)
+            name = req[pos:pos + nlen].decode("utf-8")
+            vlen, pos = read_varint(req, pos + nlen)
+            value = req[pos:pos + vlen].decode("utf-8")
+            return name, value
+
+        def param_handler(req: bytes):
+            name, value = decode_param_request(req)
+            calls.append((name, value))
+            if name not in param_names:
+                return b"\x00" + pack_str("") + pack_str("unknown parameter")
+            if name == "rate_hz":
+                try:
+                    canonical = str(int(value))
+                except ValueError:
+                    return b"\x00" + pack_str("") + pack_str("invalid value")
+            else:
+                canonical = value
+            return b"\x01" + pack_str(canonical) + pack_str("")
+
+        with FakeServiceResponder(801, param_handler) as responder:
+            packets = [
+                beacon_packet(801, responder.port, 18130),
+                metadata_packet(
+                    801,
+                    "pnode",
+                    version=3,
+                    params=[
+                        ("rate_hz", 2, "10"),
+                        ("label", 5, "arm"),
+                    ],
+                    services=[(service_name, service_id, schema_id, "flesh.SetParameter")],
+                ),
+            ]
+            with FakeDiscovery(packets):
+                ok = run_cli(
+                    ["param", "set", "pnode", "rate_hz", "25", "--timeout-ms", "1000"],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(ok.returncode, 0, ok.stderr)
+                self.assertIn("rate_hz = 25", ok.stdout)
+                self.assertIn(("rate_hz", "25"), calls)
+
+                by_id = run_cli(
+                    ["param", "set", "801", "rate_hz", "-7", "--timeout-ms", "1000"],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(by_id.returncode, 0, by_id.stderr)
+                self.assertIn("rate_hz = -7", by_id.stdout)
+                self.assertIn(("rate_hz", "-7"), calls)
+
+                text_value = run_cli(
+                    ["param", "set", "pnode", "label", "rover", "--timeout-ms", "1000"],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(text_value.returncode, 0, text_value.stderr)
+                self.assertIn("label = rover", text_value.stdout)
+
+                bad_value = run_cli(
+                    ["param", "set", "pnode", "rate_hz", "abc", "--timeout-ms", "1000"],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(bad_value.returncode, 1)
+                self.assertIn("invalid value", bad_value.stderr)
+
+                missing = run_cli(
+                    ["param", "set", "pnode", "missing", "1", "--timeout-ms", "1000"],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(missing.returncode, 1)
+                self.assertIn("unknown parameter", missing.stderr)
+
+                usage = run_cli(["param", "set", "pnode", "rate_hz"], cwd=self.ws)
+                self.assertEqual(usage.returncode, 2)
+
+        no_node = run_cli(
+            ["param", "set", "ghost", "rate_hz", "5", "--timeout-ms", "150"],
+            cwd=self.ws,
+            env={"XDG_RUNTIME_DIR": str(runtime)},
+        )
+        self.assertEqual(no_node.returncode, 1)
+        self.assertIn("node not active or unknown", no_node.stderr)
+
+        with FakeDiscovery(
+            [
+                beacon_packet(802, 18132, 18133),
+                metadata_packet(802, "old_node", version=3, params=[("rate_hz", 2, "10")]),
+            ]
+        ):
+            no_service = run_cli(
+                ["param", "set", "old_node", "rate_hz", "5", "--timeout-ms", "500"],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(no_service.returncode, 1)
+            self.assertIn("no live parameter service", no_service.stderr)
+
+        with FakeServiceResponder(803, lambda req: None) as responder:
+            packets = [
+                beacon_packet(803, responder.port, 18134),
+                metadata_packet(
+                    803,
+                    "slow_node",
+                    version=3,
+                    services=[(service_name, service_id, schema_id, "flesh.SetParameter")],
+                ),
+            ]
+            with FakeDiscovery(packets):
+                timed_out = run_cli(
+                    ["param", "set", "slow_node", "rate_hz", "5", "--timeout-ms", "200"],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(timed_out.returncode, 1)
+                self.assertIn("timed out", timed_out.stderr)
+
     def test_topic_info_completion_avoids_metadata_fallback_duplicates(self):
         runtime = self.ws / "runtime"
         runtime.mkdir()

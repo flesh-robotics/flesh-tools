@@ -138,6 +138,7 @@ flesh node info <name|id> [--timeout-ms N]
 flesh topic list [DIR] [--timeout-ms N]
 flesh topic info <topic> [--timeout-ms N]
 flesh param get <node-name|id> <param-name> [--timeout-ms N]
+flesh param set <node-name|id> <param-name> <value> [--timeout-ms N]
 flesh param list <node-name|id> [--timeout-ms N]
 flesh param dump <node-name|id> [--timeout-ms N]
 ```
@@ -149,8 +150,17 @@ flesh param dump <node-name|id> [--timeout-ms N]
   parameters exit 1. `param list` prints declared names and types, and `param
   dump` prints names, types and values in declaration order. If several active
   nodes share a target name the commands report ambiguity with node ids and
-  suggest using an id. Parameters are announced in discovery metadata v2;
-  metadata v1 nodes are accepted with an empty parameter list.
+  suggest using an id. Parameters are announced in discovery metadata v2/v3;
+  metadata v1 nodes are accepted with an empty parameter list. Node names
+  match with or without a leading `/` (namespaces).
+- `param set` discovers the target node, calls its built-in
+  `flesh.SetParameter` (`flesh/set_parameter`) service within the total
+  timeout budget, and prints `<name> = <canonical value>` on success. The node
+  canonicalizes the value for the declared parameter type and immediately
+  re-announces discovery metadata so subsequent get/list/dump show the new
+  value. Invalid values, unknown parameters, nodes without a parameter
+  service, missing nodes/targets and timeouts exit 1; negative numeric values
+  are accepted as the value positional; usage errors exit 2.
 - `topic list` aggregates topics announced by active nodes plus control-plane
   activity, showing type, lane, publisher/subscriber counts, and observed
   frames.
@@ -224,7 +234,8 @@ flesh help
 generated scripts call the hidden `__complete` command, which returns:
 
 - commands/subcommands and flags, including `launch` (`--arg`, build flags),
-  `param` (`--timeout-ms`) and `service` (`list`, `type`, `info`, `call`);
+  `param` (`--timeout-ms`, `get`/`set`/`list`/`dump`) and `service` (`list`,
+  `type`, `info`, `call`);
 - `run` packages/nodes and `--param`, plus `launch` packages and launch file
   names (from visible workspaces);
 - Pulse/message and topic names;

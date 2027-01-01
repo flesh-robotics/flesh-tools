@@ -655,17 +655,18 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
     } else if words[0] == "param" {
         if words.len() == 1u64 {
             add_candidate(mut candidates, "get")
+            add_candidate(mut candidates, "set")
             add_candidate(mut candidates, "list")
             add_candidate(mut candidates, "dump")
             add_candidate(mut candidates, "help")
         } else {
             let sub = words[1]
-            if sub == "get" || sub == "list" || sub == "dump" {
+            if sub == "get" || sub == "set" || sub == "list" || sub == "dump" {
                 if std.text.starts_with(prefix, "-") {
                     add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
                 } else {
                     let pos = count_positionals(words, 2u64)
-                    if sub == "get" {
+                    if sub == "get" || sub == "set" {
                         if pos == 0u64 {
                             add_active_node_candidates(mut candidates)
                         } else if pos == 1u64 {

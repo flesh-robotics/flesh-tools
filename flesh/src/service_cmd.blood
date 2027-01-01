@@ -733,15 +733,64 @@ priv fn call_service_wire(
         }
         return .None
     }
+    let _ = found_name
+    call_service_at(
+        service_id,
+        schema_id,
+        found_id,
+        found_host,
+        found_port,
+        request_bytes,
+        deadline,
+    )
+}
+
+pub fn call_service_at(
+    topic_id: u32,
+    schema_id: u64,
+    robot_id: u64,
+    host: str,
+    control_port: u16,
+    request_bytes: Vec<u8>,
+    deadline: u64,
+) -> Option<Vec<u8>> needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?)
+    } catch {
+        _ => .None,
+    }
+    let ctl_fd = match fd_opt {
+        .Some(f) => f,
+        .None => {
+            eprint("${red("error:")} could not open UDP control socket\n")
+            return .None
+        },
+    }
+    defer std.sys.Net.close_quiet(move ctl_fd)
+    let nb: bool = try {
+        std.sys.Net.set_nonblocking(ctl_fd, true)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !nb {
+        eprint("${red("error:")} could not configure UDP control socket\n")
+        return .None
+    }
     let dest_opt: Option<std.sys.SocketAddr> = try {
-        .Some(std.sys.SocketAddr.parse_ip(found_host.clone(), found_port)?)
+        .Some(std.sys.SocketAddr.parse_ip(host.clone(), control_port)?)
     } catch {
         _ => .None,
     }
     let dest = match dest_opt {
         .Some(a) => a,
         .None => {
-            eprint("${red("error:")} invalid service endpoint ${found_host}:${found_port}\n")
+            eprint("${red("error:")} invalid service endpoint ${host}:${control_port}\n")
             return .None
         },
     }
@@ -752,14 +801,15 @@ priv fn call_service_wire(
         eprint("${red("error:")} service request exceeds ${SERVICE_MAX_PAYLOAD} bytes\n")
         return .None
     }
+    let my_id = client_id()
     let seed = my_id
         ^ std.time.wall_ns().to_u64()
-        ^ (service_id.to_u64() << 17u64)
+        ^ (topic_id.to_u64() << 17u64)
         ^ schema_id
     let request_id: u64 = if seed == 0u64 { 1u64 } else { seed }
     let frame = encode_service_wire(
         my_id,
-        service_id,
+        topic_id,
         schema_id,
         request_id,
         std.time.wall_ns().to_u64(),
@@ -799,8 +849,8 @@ priv fn call_service_wire(
                         let bytes = data[0u64..info.len]
                         match decode_service_wire(bytes) {
                             .Some(h) => {
-                                if h.sender_id == found_id
-                                    && h.topic_id == service_id
+                                if h.sender_id == robot_id
+                                    && h.topic_id == topic_id
                                     && h.schema_id == schema_id
                                     && h.seq == request_id
                                 {
@@ -819,9 +869,7 @@ priv fn call_service_wire(
         }
         if reply is .None {
             let now2 = std.perf.now_ns()
-            if now2 >= deadline {
-                // exit the wait loop below
-            } else {
+            if now2 < deadline {
                 let remain = deadline - now2
                 let wait_ns = if remain < 2_000_000u64 { remain } else { 2_000_000u64 }
                 if wait_ns > 0u64 {
@@ -831,10 +879,7 @@ priv fn call_service_wire(
         }
     }
     match reply {
-        .Some(v) => {
-            let _ = found_name
-            .Some(v)
-        },
+        .Some(v) => .Some(v),
         .None => {
             eprint("${red("error:")} service call timed out\n")
             .None
