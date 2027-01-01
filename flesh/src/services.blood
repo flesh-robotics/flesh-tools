@@ -1,0 +1,125 @@
+/// Local `.srv` service definition discovery and lookup.
+namespace flesh
+
+pub struct ServiceInfo {
+    pub package: str,
+    pub name: str,
+    pub path: str,
+    pub schema_id: u64,
+    pub request_fields: Vec<pulsec.Field>,
+    pub response_fields: Vec<pulsec.Field>,
+}
+
+pub fn service_full_name(s: ServiceInfo) -> str {
+    "${s.package}.${s.name}"
+}
+
+pub fn collect_services(base: str) -> Option<Vec<ServiceInfo>> needs { std.sys.Fs, std.sys.Stdio } {
+    let packages = match load_packages(base) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let out = Vec.new<ServiceInfo>()
+    let pi: u64 = 0u64
+    while pi < packages.len() {
+        let pkg = packages[pi]
+        let services = join_path(pkg.dir, "services")
+        if path_exists(services) {
+            let entries = try {
+                std.sys.Fs.list(services)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    eprint("flesh: cannot list ${services}\n")
+                    return .None
+                },
+            }
+            let ei: u64 = 0u64
+            while ei < entries.len() {
+                let fname = entries[ei].name
+                if std.text.ends_with(fname, ".srv") {
+                    let stem = try {
+                        std.text.strip_suffix(fname, ".srv")?
+                    } catch {
+                        _ => "",
+                    }
+                    let path = join_path(services, fname)
+                    match pulsec.load_service_file(path, stem) {
+                        .Some(svc) => {
+                            let schema = pulsec.service_schema_id(pkg.name, svc)
+                            out.push(ServiceInfo {
+                                package: pkg.name.clone(),
+                                name: svc.name,
+                                path,
+                                schema_id: schema,
+                                request_fields: svc.request_fields,
+                                response_fields: svc.response_fields,
+                            })
+                        },
+                        .None => return .None,
+                    }
+                }
+                ei += 1u64
+            }
+        }
+        pi += 1u64
+    }
+    .Some(out)
+}
+
+priv fn service_in_list(services: Vec<ServiceInfo>, package: str, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < services.len() {
+        if services[i].package == package && services[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn collect_services_roots(roots: Vec<str>) -> Option<Vec<ServiceInfo>> needs { std.sys.Fs, std.sys.Stdio } {
+    let out = Vec.new<ServiceInfo>()
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let found = match collect_services(roots[ri]) {
+            .Some(s) => s,
+            .None => return .None,
+        }
+        let i: u64 = 0u64
+        while i < found.len() {
+            let s = found[i]
+            if !service_in_list(out, s.package, s.name) {
+                out.push(ServiceInfo {
+                    package: s.package.clone(),
+                    name: s.name.clone(),
+                    path: s.path.clone(),
+                    schema_id: s.schema_id,
+                    request_fields: s.request_fields.clone(),
+                    response_fields: s.response_fields.clone(),
+                })
+            }
+            i += 1u64
+        }
+        ri += 1u64
+    }
+    .Some(out)
+}
+
+pub fn find_service_by_type(services: Vec<ServiceInfo>, wanted: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < services.len() {
+        let s = services[i]
+        if wanted == "${s.package}.${s.name}" || wanted == s.name {
+            found = .Some(i)
+            count += 1u64
+        }
+        i += 1u64
+    }
+    if count == 1u64 {
+        found
+    } else {
+        .None
+    }
+}

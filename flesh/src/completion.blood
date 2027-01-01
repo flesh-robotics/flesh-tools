@@ -178,6 +178,36 @@ priv fn add_topic_candidates(roots: Vec<str>, mut out: Vec<str>) needs { std.sys
     }
 }
 
+priv fn add_service_candidates(roots: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    match collect_services_roots(roots) {
+        .Some(ss) => {
+            let j: u64 = 0u64
+            while j < ss.len() {
+                add_candidate(mut out, "${ss[j].package}.${ss[j].name}")
+                j += 1u64
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn add_active_service_candidates(mut out: Vec<str>) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    let cache = ensure_active_cache()
+    let j: u64 = 0u64
+    while j < cache.services.len() {
+        add_candidate(mut out, cache.services[j].clone())
+        j += 1u64
+    }
+}
+
 priv fn ensure_active_cache() -> ActiveCache needs {
     std.sys.Env,
     std.sys.Fs,
@@ -451,6 +481,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         add_candidate(mut candidates, "topic")
         add_candidate(mut candidates, "node")
         add_candidate(mut candidates, "param")
+        add_candidate(mut candidates, "service")
         add_candidate(mut candidates, "workspace")
         add_candidate(mut candidates, "version")
         add_candidate(mut candidates, "help")
@@ -465,6 +496,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         add_candidate(mut candidates, "topic")
         add_candidate(mut candidates, "node")
         add_candidate(mut candidates, "param")
+        add_candidate(mut candidates, "service")
         add_candidate(mut candidates, "workspace")
         add_candidate(mut candidates, "version")
     } else if words[0] == "pulse" {
@@ -644,6 +676,40 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                         }
                     } else if pos == 0u64 {
                         add_active_node_candidates(mut candidates)
+                    }
+                }
+            } else {
+                add_flags(mut candidates, ["--help".clone()])
+            }
+        }
+    } else if words[0] == "service" {
+        if words.len() == 1u64 {
+            add_candidate(mut candidates, "list")
+            add_candidate(mut candidates, "type")
+            add_candidate(mut candidates, "info")
+            add_candidate(mut candidates, "call")
+            add_candidate(mut candidates, "help")
+        } else {
+            let sub = words[1]
+            if sub == "list" {
+                if std.text.starts_with(prefix, "-") {
+                    add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
+                }
+            } else if sub == "type" || sub == "info" {
+                if std.text.starts_with(prefix, "-") {
+                    add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
+                } else if count_positionals(words, 2u64) == 0u64 {
+                    add_active_service_candidates(mut candidates)
+                }
+            } else if sub == "call" {
+                if std.text.starts_with(prefix, "-") {
+                    add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
+                } else {
+                    let pos = count_positionals(words, 2u64)
+                    if pos == 0u64 {
+                        add_active_service_candidates(mut candidates)
+                    } else if pos == 1u64 {
+                        add_service_candidates(workspace_roots(find_workspace_root()), mut candidates)
                     }
                 }
             } else {

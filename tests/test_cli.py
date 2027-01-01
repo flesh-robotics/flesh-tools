@@ -262,7 +262,14 @@ def beacon_packet(robot_id: int, control_port: int = 17000, bulk_port: int = 170
     return b"FLBE" + bytes([1, 1]) + struct.pack("<QHH", robot_id, control_port, bulk_port)
 
 
-def metadata_packet(robot_id: int, name: str, params=(), version: int = 2, topics=()) -> bytes:
+def metadata_packet(
+    robot_id: int,
+    name: str,
+    params=(),
+    version: int = 2,
+    topics=(),
+    services=(),
+) -> bytes:
     out = b"FLMD" + bytes([version, 0]) + struct.pack("<Q", robot_id)
     out += _discovery_str(name)
     out += struct.pack("<H", len(topics))
@@ -271,13 +278,20 @@ def metadata_packet(robot_id: int, name: str, params=(), version: int = 2, topic
         out += bytes([flags, lane_tag])
         out += struct.pack("<IQ", topic_id, schema_id)
         out += _discovery_str(topic_name)
-    if version == 2:
+    if version in (2, 3):
         out += struct.pack("<H", len(params))
         for param_name, type_tag, value in params:
             nb = param_name.encode("utf-8")
             vb = value.encode("utf-8")
             out += struct.pack("<H", len(nb)) + bytes([type_tag]) + struct.pack("<H", len(vb))
             out += nb + vb
+    if version == 3:
+        out += struct.pack("<H", len(services))
+        for service_name, service_id, schema_id, type_name in services:
+            nb = service_name.encode("utf-8")
+            tb = type_name.encode("utf-8")
+            out += struct.pack("<IQHH", service_id, schema_id, len(nb), len(tb))
+            out += nb + tb
     return out
 
 
@@ -1512,6 +1526,95 @@ class CliTests(unittest.TestCase):
         list_pkg = run_cli(["__complete", "launch", "list", ""], cwd=self.ws)
         self.assertEqual(list_pkg.returncode, 0, list_pkg.stderr)
         self.assertIn("demo", list_pkg.stdout.splitlines())
+
+    def test_service_completion_and_v3_metadata_cache(self):
+        runtime = self.ws / "runtime"
+        runtime.mkdir()
+        services = self.ws / "demo" / "services"
+        services.mkdir()
+        (services / "AddTwoInts.srv").write_text("int64 a\nint64 b\n---\nint64 sum\n")
+        service_name = "add_two_ints"
+        service_id = fnv1a64(service_name) & 0xFFFFFFFF
+        topic_name = "v3_topic"
+        topic_id = fnv1a64(topic_name) & 0xFFFFFFFF
+        packets = [
+            beacon_packet(7777, 18000, 18001),
+            metadata_packet(
+                7777,
+                "v3_node",
+                params=[("rate", 2, "5")],
+                version=3,
+                topics=[(topic_name, topic_id, 2, 0x2222, True, False)],
+                services=[(service_name, service_id, 0x1111, "demo.AddTwoInts")],
+            ),
+        ]
+        with FakeDiscovery(packets):
+            top = run_cli(
+                ["__complete", "service", ""],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(top.returncode, 0, top.stderr)
+            subs = top.stdout.splitlines()
+            for expected in ("list", "type", "info", "call", "help"):
+                self.assertIn(expected, subs)
+
+            active = run_cli(
+                ["__complete", "service", "type", ""],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(active.returncode, 0, active.stderr)
+            self.assertIn(service_name, active.stdout.splitlines())
+
+            call_active = run_cli(
+                ["__complete", "service", "call", ""],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(call_active.returncode, 0, call_active.stderr)
+            self.assertIn(service_name, call_active.stdout.splitlines())
+
+            topic_active = run_cli(
+                ["__complete", "topic", "info", ""],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(topic_active.returncode, 0, topic_active.stderr)
+            self.assertIn(topic_name, topic_active.stdout.splitlines())
+
+            param_active = run_cli(
+                ["__complete", "param", "get", "7777", ""],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(param_active.returncode, 0, param_active.stderr)
+            self.assertIn("rate", param_active.stdout.splitlines())
+
+        # Cache still supplies active service names without discovery.
+        cached = run_cli(
+            ["__complete", "service", "info", ""],
+            cwd=self.ws,
+            env={"XDG_RUNTIME_DIR": str(runtime)},
+        )
+        self.assertEqual(cached.returncode, 0, cached.stderr)
+        self.assertIn(service_name, cached.stdout.splitlines())
+
+        local_types = run_cli(
+            ["__complete", "service", "call", service_name, ""],
+            cwd=self.ws,
+            env={"XDG_RUNTIME_DIR": str(runtime)},
+        )
+        self.assertEqual(local_types.returncode, 0, local_types.stderr)
+        self.assertIn("demo.AddTwoInts", local_types.stdout.splitlines())
+
+        flags = run_cli(
+            ["__complete", "service", "type", "--"],
+            cwd=self.ws,
+            env={"XDG_RUNTIME_DIR": str(runtime)},
+        )
+        self.assertEqual(flags.returncode, 0, flags.stderr)
+        self.assertIn("--timeout-ms", flags.stdout.splitlines())
 
     def test_topic_info_completion_avoids_metadata_fallback_duplicates(self):
         runtime = self.ws / "runtime"
