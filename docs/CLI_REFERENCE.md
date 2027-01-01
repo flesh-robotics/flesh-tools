@@ -240,10 +240,16 @@ generated scripts call the hidden `__complete` command, which returns:
   names (from visible workspaces);
 - Pulse/message and topic names;
 - active node names/ids, active topic names for `node info`/`topic info`,
-  active parameter names for `param get`, and active service names for
+  active parameter names for `param get/set`, and active service names for
   `service type/info/call` (from live discovery metadata with a short local
   cache); local `Package.Service` type names for the second `service call`
   positional;
+- partial JSON request payloads for `flesh topic pub` (from the local `.pulse`
+  message fields) and `flesh service call` (from the local `.srv` request
+  fields): field names at the current object level (excluding keys already
+  present), nested message fields, array-of-message elements, boolean
+  `true`/`false` values, and partial field names; shell completion mode emits
+  full replacement tokens so quoted single-line JSON arguments stay intact;
 - directory candidates for directory arguments (`build/check/test/list`,
   `workspace add`, `pulse list/show`, `topic list`).
 

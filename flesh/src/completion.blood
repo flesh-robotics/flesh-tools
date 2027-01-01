@@ -347,6 +347,37 @@ priv fn add_flags(mut out: Vec<str>, flags: Vec<str>) {
     }
 }
 
+priv fn positional_words(words: Vec<str>, start: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i = start
+    while i < words.len() {
+        let w = words[i]
+        if w == "--rate" || w == "--count" || w == "--lane" || w == "--peer"
+            || w == "--discovery-ms" || w == "--timeout-ms" || w == "--opt" || w == "--lto"
+            || w == "--pgo" || w == "--target" || w == "--seed" || w == "--seeds"
+            || w == "--arg" || w == "--param"
+            || w == "--fuzz" || w == "--replay" || w == "--engine" || w == "--trace"
+            || w == "--slowest" || w == "--timeout" || w == "--tag" || w == "--skip-tag"
+        {
+            i += 2u64
+        } else if std.text.starts_with(w, "-") {
+            i += 1u64
+        } else {
+            out.push(w.clone())
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn emit_raw_candidates(candidates: Vec<str>) needs { std.sys.Stdio } {
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        say("${candidates[i]}\n")
+        i += 1u64
+    }
+}
+
 priv fn count_positionals(words: Vec<str>, start: u64) -> u64 {
     let count: u64 = 0u64
     let i = start
@@ -452,6 +483,10 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         i += 1u64
     }
     let candidates = Vec.new<str>()
+    let shell_mode: bool = match std.sys.Env.var_non_empty("FLESH_COMPLETE_SHELL") {
+        .Some(_) => true,
+        .None => false,
+    }
     let expects_flag_value = if words.len() >= 1u64 {
         let last_word = words[words.len() - 1u64]
         last_word == "--lane" || last_word == "--rate" || last_word == "--count"
@@ -548,11 +583,36 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                         "--discovery-ms".clone(), "--help".clone(),
                     ])
                 } else {
-                    let pos = count_positionals(words, 2u64)
-                    if pos == 0u64 {
+                    let posargs = positional_words(words, 2u64)
+                    if posargs.len() == 0u64 {
                         add_topic_candidates(workspace_roots(find_workspace_root()), mut candidates)
-                    } else if pos == 1u64 {
+                    } else if posargs.len() == 1u64 {
                         add_pulse_candidates(workspace_roots(find_workspace_root()), mut candidates)
+                    } else {
+                        let msg_name = posargs[1].clone()
+                        match collect_pulses_roots(workspace_roots(find_workspace_root())) {
+                            .Some(ps) => {
+                                match json_find_pulse_index(ps, msg_name) {
+                                    .Some(pi) => {
+                                        let msg = ps[pi]
+                                        let fields = msg.fields.clone()
+                                        let pkg = msg.package.clone()
+                                        let json_out = json_complete(
+                                            prefix.clone(),
+                                            fields,
+                                            pkg,
+                                            ps,
+                                            shell_mode,
+                                        )
+                                        emit_raw_candidates(json_out)
+                                        return 0u8
+                                    },
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                        return 0u8
                     }
                 }
             } else if sub == "echo" || sub == "hz" || sub == "info" {
@@ -706,11 +766,41 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                 if std.text.starts_with(prefix, "-") {
                     add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
                 } else {
-                    let pos = count_positionals(words, 2u64)
-                    if pos == 0u64 {
+                    let posargs = positional_words(words, 2u64)
+                    if posargs.len() == 0u64 {
                         add_active_service_candidates(mut candidates)
-                    } else if pos == 1u64 {
+                    } else if posargs.len() == 1u64 {
                         add_service_candidates(workspace_roots(find_workspace_root()), mut candidates)
+                    } else {
+                        let type_name = posargs[1].clone()
+                        let roots = workspace_roots(find_workspace_root())
+                        match collect_services_roots(roots) {
+                            .Some(ss) => {
+                                match find_service_by_type(ss, type_name) {
+                                    .Some(si) => {
+                                        let svc = ss[si]
+                                        let req_fields = svc.request_fields.clone()
+                                        let pkg = svc.package.clone()
+                                        let pulses = match collect_pulses_roots(workspace_roots(find_workspace_root())) {
+                                            .Some(p) => p,
+                                            .None => Vec.new<PulseInfo>(),
+                                        }
+                                        let json_out = json_complete(
+                                            prefix.clone(),
+                                            req_fields,
+                                            pkg,
+                                            pulses,
+                                            shell_mode,
+                                        )
+                                        emit_raw_candidates(json_out)
+                                        return 0u8
+                                    },
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                        return 0u8
                     }
                 }
             } else {
@@ -783,8 +873,12 @@ pub fn cmd_completion(argv: Vec<str>) -> u8 needs { std.sys.Stdio } {
 _flesh_complete() {
     local cur out all_dirs reply
     cur="${COMP_WORDS[COMP_CWORD]}"
-    out="$(flesh __complete "${COMP_WORDS[@]:1}" 2>/dev/null)"
-    COMPREPLY=( $(compgen -W "$out" -- "$cur") )
+    out="$(env FLESH_COMPLETE_SHELL=1 flesh __complete "${COMP_WORDS[@]:1}" 2>/dev/null)"
+    COMPREPLY=()
+    while IFS= read -r reply; do
+        [[ -n "$reply" ]] || continue
+        COMPREPLY+=("$reply")
+    done <<< "$out"
     if [[ ${#COMPREPLY[@]} -gt 0 ]]; then
         all_dirs=1
         for reply in "${COMPREPLY[@]}"; do
@@ -803,7 +897,7 @@ complete -o default -F _flesh_complete flesh
         say(r#"#compdef flesh
 _flesh_complete() {
     local -a candidates
-    candidates=(${(f)"$(flesh __complete "${words[@]:1}" 2>/dev/null)"})
+    candidates=(${(f)"$(env FLESH_COMPLETE_SHELL=1 flesh __complete "${words[@]:1}" 2>/dev/null)"})
     if (( ${#candidates} == 0 )); then
         return 1
     fi
@@ -818,7 +912,7 @@ compdef _flesh_complete flesh
         return 0u8
     }
     if shell == "fish" {
-        say(r#"complete -c flesh -f -a '(flesh __complete (commandline -opc)[2..-1] (commandline -ct))'
+        say(r#"complete -c flesh -f -a '(env FLESH_COMPLETE_SHELL=1 flesh __complete (commandline -opc)[2..-1] (commandline -ct))'
 "#)
         return 0u8
     }

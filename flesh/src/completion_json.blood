@@ -1,0 +1,432 @@
+/// Partial JSON completion for topic messages and service requests.
+namespace flesh
+
+priv struct JsonField {
+    name: str,
+    ty: str,
+}
+
+priv struct JsonFrame {
+    is_array: bool,
+    fields: Vec<JsonField>,
+    used_keys: Vec<str>,
+    elem_type: str,
+    expect: u8,
+    pending_type: str,
+}
+
+priv fn json_convert_fields(fields: Vec<pulsec.Field>) -> Vec<JsonField> {
+    let out = Vec.new<JsonField>()
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let f = fields[i]
+        out.push(JsonField { name: f.name.clone(), ty: f.ty.clone() })
+        i += 1u64
+    }
+    out
+}
+
+priv fn json_find_pulse_index(pulses: Vec<PulseInfo>, wanted: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < pulses.len() {
+        let p = pulses[i]
+        if wanted == "${p.package}.${p.name}" || wanted == p.name {
+            found = .Some(i)
+            count += 1u64
+        }
+        i += 1u64
+    }
+    if count == 1u64 {
+        found
+    } else {
+        .None
+    }
+}
+
+priv fn json_pulse_fields_for_type(
+    ty: str,
+    package: str,
+    pulses: Vec<PulseInfo>,
+) -> Vec<JsonField> {
+    let i: u64 = 0u64
+    while i < pulses.len() {
+        let p = pulses[i]
+        if "${package}.${ty}" == "${p.package}.${p.name}" || ty == "${p.package}.${p.name}"
+            || ty == p.name
+        {
+            return json_convert_fields(p.fields)
+        }
+        i += 1u64
+    }
+    Vec.new<JsonField>()
+}
+
+priv fn json_lookup_field_type(fields: Vec<JsonField>, name: str) -> str {
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].name == name {
+            return fields[i].ty.clone()
+        }
+        i += 1u64
+    }
+    "".clone()
+}
+
+priv fn json_vec_inner(ty: str) -> str {
+    if std.text.starts_with(ty, "Vec<") && std.text.ends_with(ty, ">") {
+        ty[4u64..std.text.len(ty) - 1u64].clone()
+    } else {
+        "".clone()
+    }
+}
+
+priv fn json_is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn json_field_name_matches(name: str, partial: str) -> bool {
+    std.text.starts_with(name, partial)
+}
+
+priv fn json_match_str(s: str, partial: str) -> bool {
+    std.text.starts_with(s, partial)
+}
+
+priv fn json_name_in_list(names: Vec<str>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn json_add_key_candidates(
+    mut out: Vec<str>,
+    fields: Vec<JsonField>,
+    used: Vec<str>,
+    partial: str,
+    shell_stem: str,
+    shell_mode: bool,
+) {
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let name = fields[i].name.clone()
+        if !json_name_in_list(used.clone(), name.clone()) && json_field_name_matches(name, partial) {
+            if shell_mode {
+                out.push("${shell_stem}${name}\":")
+            } else {
+                out.push(name)
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn json_add_value_candidates(
+    mut out: Vec<str>,
+    values: Vec<str>,
+    partial: str,
+    shell_stem: str,
+    shell_mode: bool,
+) {
+    let i: u64 = 0u64
+    while i < values.len() {
+        let v = values[i]
+        if json_match_str(v, partial) {
+            if shell_mode {
+                out.push("${shell_stem}${v}")
+            } else {
+                out.push(v.clone())
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn json_bool_values() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("true".clone())
+    v.push("false".clone())
+    v
+}
+
+priv fn json_find_string_end(b: [u8], start: u64) -> Option<u64> {
+    let j = start + 1u64
+    while j < b.len() {
+        let c = b[j]
+        if c == 92u8 {
+            j += 2u64
+        } else if c == 34u8 {
+            return .Some(j)
+        } else {
+            j += 1u64
+        }
+    }
+    .None
+}
+
+priv fn json_back_has_unterminated_quote() -> bool {
+    false
+}
+
+pub fn json_complete(
+    prefix: str,
+    fields: Vec<pulsec.Field>,
+    package: str,
+    pulses: Vec<PulseInfo>,
+    shell_mode: bool,
+) -> Vec<str> {
+    let out = Vec.new<str>()
+    let prefix_quote = ""
+    let start: u64 = 0u64
+    let pb = std.bytes.of_str(prefix)
+    let pv = pb.view_of()
+    if pv.len() >= 2u64 && (pv[0] == 39u8 || pv[0] == 34u8)
+        && (pv[1] == 123u8 || pv[1] == 91u8)
+    {
+        prefix_quote = prefix[0u64..1u64].clone()
+        start = 1u64
+    }
+    let core = prefix[start..std.text.len(prefix)].clone()
+    let cb = std.bytes.of_str(core)
+    let b = cb.view_of()
+    if b.len() == 0u64 || b[0] != 123u8 {
+        return out
+    }
+    let frames = Vec.new<JsonFrame>()
+    frames.push(JsonFrame {
+        is_array: false,
+        fields: json_convert_fields(fields),
+        used_keys: Vec.new<str>(),
+        elem_type: "".clone(),
+        expect: 0u8,
+        pending_type: "".clone(),
+    })
+    let i: u64 = 1u64
+    let scanning: bool = true
+    while scanning && i < b.len() {
+        if json_is_ws(b[i]) {
+            i += 1u64
+        } else if frames.len() == 0u64 {
+            scanning = false
+        } else {
+            let top = frames.len() - 1u64
+            let is_array = frames[top].is_array
+            let expect = frames[top].expect
+            if !is_array {
+                if expect == 0u8 {
+                    if b[i] == 125u8 {
+                        let _ = try {
+                            Vec.pop<JsonFrame>(mut frames)?
+                            true
+                        } catch {
+                            _ => false,
+                        }
+                        i += 1u64
+                    } else if b[i] == 34u8 {
+                        match json_find_string_end(b, i) {
+                            .None => {
+                                let partial = core[i + 1u64..std.text.len(core)].clone()
+                                let key_start = i + 1u64
+                                let shell_stem = "${prefix_quote}${core[0u64..key_start]}"
+                                json_add_key_candidates(mut out, frames[top].fields.clone(), frames[top].used_keys.clone(), partial, shell_stem, shell_mode)
+                                return out
+                            },
+                            .Some(close) => {
+                                let key = core[i + 1u64..close].clone()
+                                let pty = json_lookup_field_type(frames[top].fields.clone(), key)
+                                frames[top].pending_type = pty
+                                frames[top].used_keys.push(key)
+                                frames[top].expect = 1u8
+                                i = close + 1u64
+                            },
+                        }
+                    } else {
+                        let j: u64 = i
+                        while j < b.len() && !json_is_ws(b[j]) && b[j] != 44u8 && b[j] != 125u8 {
+                            j += 1u64
+                        }
+                        if j >= b.len() {
+                            let partial = core[i..std.text.len(core)].clone()
+                            let shell_stem = "${prefix_quote}${core[0u64..i]}\""
+                            json_add_key_candidates(mut out, frames[top].fields.clone(), frames[top].used_keys.clone(), partial, shell_stem, shell_mode)
+                            return out
+                        }
+                        scanning = false
+                    }
+                } else if expect == 1u8 {
+                    if b[i] == 58u8 {
+                        frames[top].expect = 2u8
+                    }
+                    i += 1u64
+                } else if expect == 2u8 {
+                    let pending_ty = frames[top].pending_type.clone()
+                    if b[i] == 123u8 {
+                        let nested = json_pulse_fields_for_type(pending_ty, package.clone(), pulses)
+                        frames[top].expect = 3u8
+                        frames.push(JsonFrame {
+                            is_array: false,
+                            fields: nested,
+                            used_keys: Vec.new<str>(),
+                            elem_type: "".clone(),
+                            expect: 0u8,
+                            pending_type: "".clone(),
+                        })
+                        i += 1u64
+                    } else if b[i] == 91u8 {
+                        let inner_ty = json_vec_inner(pending_ty)
+                        frames[top].expect = 3u8
+                        frames.push(JsonFrame {
+                            is_array: true,
+                            fields: Vec.new<JsonField>(),
+                            used_keys: Vec.new<str>(),
+                            elem_type: inner_ty,
+                            expect: 0u8,
+                            pending_type: "".clone(),
+                        })
+                        i += 1u64
+                    } else if b[i] == 34u8 {
+                        match json_find_string_end(b, i) {
+                            .None => return out,
+                            .Some(close) => {
+                                frames[top].expect = 3u8
+                                i = close + 1u64
+                            },
+                        }
+                    } else {
+                        let frag_start = i
+                        let j: u64 = i
+                        while j < b.len() && !json_is_ws(b[j]) && b[j] != 44u8 && b[j] != 125u8 && b[j] != 93u8 {
+                            j += 1u64
+                        }
+                        if j >= b.len() {
+                            if pending_ty == "bool" {
+                                let partial = core[frag_start..std.text.len(core)].clone()
+                                let shell_stem = "${prefix_quote}${core[0u64..frag_start]}"
+                                json_add_value_candidates(mut out, json_bool_values(), partial, shell_stem, shell_mode)
+                            }
+                            return out
+                        }
+                        frames[top].expect = 3u8
+                        i = j
+                    }
+                } else {
+                    if b[i] == 44u8 {
+                        frames[top].expect = 0u8
+                        i += 1u64
+                    } else if b[i] == 125u8 {
+                        let _ = try {
+                            Vec.pop<JsonFrame>(mut frames)?
+                            true
+                        } catch {
+                            _ => false,
+                        }
+                        i += 1u64
+                    } else {
+                        scanning = false
+                    }
+                }
+            } else {
+                if expect == 0u8 {
+                    let elem_ty = frames[top].elem_type.clone()
+                    if b[i] == 93u8 {
+                        let _ = try {
+                            Vec.pop<JsonFrame>(mut frames)?
+                            true
+                        } catch {
+                            _ => false,
+                        }
+                        i += 1u64
+                    } else if b[i] == 123u8 {
+                        let nested = json_pulse_fields_for_type(elem_ty, package.clone(), pulses)
+                        frames[top].expect = 1u8
+                        frames.push(JsonFrame {
+                            is_array: false,
+                            fields: nested,
+                            used_keys: Vec.new<str>(),
+                            elem_type: "".clone(),
+                            expect: 0u8,
+                            pending_type: "".clone(),
+                        })
+                        i += 1u64
+                    } else if b[i] == 91u8 {
+                        let inner_ty = json_vec_inner(elem_ty)
+                        frames[top].expect = 1u8
+                        frames.push(JsonFrame {
+                            is_array: true,
+                            fields: Vec.new<JsonField>(),
+                            used_keys: Vec.new<str>(),
+                            elem_type: inner_ty,
+                            expect: 0u8,
+                            pending_type: "".clone(),
+                        })
+                        i += 1u64
+                    } else if b[i] == 34u8 {
+                        match json_find_string_end(b, i) {
+                            .None => return out,
+                            .Some(close) => {
+                                frames[top].expect = 1u8
+                                i = close + 1u64
+                            },
+                        }
+                    } else {
+                        let frag_start = i
+                        let j: u64 = i
+                        while j < b.len() && !json_is_ws(b[j]) && b[j] != 44u8 && b[j] != 93u8 {
+                            j += 1u64
+                        }
+                        if j >= b.len() {
+                            if elem_ty == "bool" {
+                                let partial = core[frag_start..std.text.len(core)].clone()
+                                let shell_stem = "${prefix_quote}${core[0u64..frag_start]}"
+                                json_add_value_candidates(mut out, json_bool_values(), partial, shell_stem, shell_mode)
+                            }
+                            return out
+                        }
+                        frames[top].expect = 1u8
+                        i = j
+                    }
+                } else {
+                    if b[i] == 44u8 {
+                        frames[top].expect = 0u8
+                        i += 1u64
+                    } else if b[i] == 93u8 {
+                        let _ = try {
+                            Vec.pop<JsonFrame>(mut frames)?
+                            true
+                        } catch {
+                            _ => false,
+                        }
+                        i += 1u64
+                    } else {
+                        scanning = false
+                    }
+                }
+            }
+        }
+    }
+    if frames.len() == 0u64 {
+        return out
+    }
+    let top = frames.len() - 1u64
+    if frames[top].is_array {
+        if frames[top].expect == 0u8 && frames[top].elem_type == "bool" {
+            let shell_stem = "${prefix_quote}${core}"
+            json_add_value_candidates(mut out, json_bool_values(), "".clone(), shell_stem, shell_mode)
+        }
+    } else {
+        if frames[top].expect == 0u8 {
+            let shell_stem = "${prefix_quote}${core}\""
+            json_add_key_candidates(mut out, frames[top].fields.clone(), frames[top].used_keys.clone(), "".clone(), shell_stem, shell_mode)
+        } else if frames[top].expect == 2u8 && frames[top].pending_type == "bool" {
+            let shell_stem = "${prefix_quote}${core}"
+            json_add_value_candidates(mut out, json_bool_values(), "".clone(), shell_stem, shell_mode)
+        }
+    }
+    out
+}

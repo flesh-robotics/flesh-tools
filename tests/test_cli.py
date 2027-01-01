@@ -670,6 +670,9 @@ class CliTests(unittest.TestCase):
             self.assertIn(marker, out.stdout)
             scripts[shell] = out.stdout
         self.assertIn("compopt -o nospace", scripts["bash"])
+        self.assertIn("FLESH_COMPLETE_SHELL=1", scripts["bash"])
+        self.assertIn("FLESH_COMPLETE_SHELL=1", scripts["zsh"])
+        self.assertIn("FLESH_COMPLETE_SHELL=1", scripts["fish"])
         self.assertIn("compadd -S ''", scripts["zsh"])
         self.assertNotIn("_describe", scripts["zsh"])
         bad = run_cli(["completion", "tcsh"])
@@ -2350,6 +2353,134 @@ class CliTests(unittest.TestCase):
                 )
                 self.assertEqual(timed_out.returncode, 1)
                 self.assertIn("timed out", timed_out.stderr)
+
+    def test_json_completion_for_topic_messages_and_service_requests(self):
+        demo = self.ws / "demo"
+        talker_src = demo / "src" / "talker.blood"
+        talker_src.write_text(
+            talker_src.read_text()
+            + '\nfn bindings() {\n'
+            + '    let node = flesh.Node.open("talker")\n'
+            + '    let pub = node.advertise<demo.Ping>("chatter", flesh.Lane.Critical)\n'
+            + '}\n'
+        )
+        (demo / "messages" / "Inner.pulse").write_text("u64 x\nbool flag\n")
+        (demo / "messages" / "Rich.pulse").write_text(
+            "u64 seq\n"
+            "bool enabled\n"
+            "Inner inner\n"
+            "Inner[] items\n"
+            "str label\n"
+        )
+        services = demo / "services"
+        services.mkdir()
+        (services / "AddTwoInts.srv").write_text("int64 a\nint64 b\n---\nint64 sum\n")
+        (services / "Outer.srv").write_text("Inner inner\nbool ready\n---\nint64 ok\n")
+
+        def complete(args, shell=False):
+            env = {"XDG_RUNTIME_DIR": str(self.ws / "runtime")}
+            if shell:
+                env["FLESH_COMPLETE_SHELL"] = "1"
+            out = run_cli(["__complete", *args], cwd=self.ws, env=env)
+            self.assertEqual(out.returncode, 0, (args, out.stderr))
+            return out.stdout.splitlines()
+
+        # Top-level message fields and prefix filtering.
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"']),
+            ["seq", "enabled", "inner", "items", "label"],
+        )
+        self.assertEqual(complete(["topic", "pub", "chatter", "Rich", '{"se']), ["seq"])
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"seq": 1, "']),
+            ["enabled", "inner", "items", "label"],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"seq": 1, "en']),
+            ["enabled"],
+        )
+
+        # Nested message objects and arrays of message objects.
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"inner": {"']),
+            ["x", "flag"],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"inner": {"fl']),
+            ["flag"],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"items": [{"']),
+            ["x", "flag"],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"items": [{"x": 1}, {"']),
+            ["x", "flag"],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"items": [{"x": 1, "']),
+            ["flag"],
+        )
+
+        # Boolean value completion and partial literal filtering.
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"enabled": ']),
+            ["true", "false"],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"enabled": tr']),
+            ["true"],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"label": "']),
+            [],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", '{"seq": 1']),
+            [],
+        )
+
+        # Service request fields (including nested message fields).
+        self.assertEqual(
+            complete(["service", "call", "add_two_ints", "demo.AddTwoInts", '{"']),
+            ["a", "b"],
+        )
+        self.assertEqual(
+            complete(["service", "call", "add_two_ints", "demo.AddTwoInts", '{"a": 2, "']),
+            ["b"],
+        )
+        self.assertEqual(
+            complete(["service", "call", "add_two_ints", "demo.Outer", '{"inner": {"']),
+            ["x", "flag"],
+        )
+        self.assertEqual(
+            complete(["service", "call", "add_two_ints", "demo.Outer", '{"ready": ']),
+            ["true", "false"],
+        )
+
+        # Shell mode returns full replacement tokens and preserves opening quotes.
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", "'{\"se"], shell=True),
+            ["'{\"seq\":"],
+        )
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", "'{\"seq\": 1, \""], shell=True),
+            [
+                "'{\"seq\": 1, \"enabled\":",
+                "'{\"seq\": 1, \"inner\":",
+                "'{\"seq\": 1, \"items\":",
+                "'{\"seq\": 1, \"label\":",
+            ],
+        )
+        self.assertEqual(
+            complete(["service", "call", "add_two_ints", "demo.AddTwoInts", "'{\"a\": 2, \""], shell=True),
+            ["'{\"a\": 2, \"b\":"],
+        )
+
+        # Existing positional completion still works.
+        self.assertIn("demo.AddTwoInts", complete(["service", "call", "add_two_ints", ""]))
+        self.assertIn("Rich", complete(["topic", "pub", "chatter", ""]))
+        self.assertIn("chatter", complete(["topic", "pub", ""]))
 
     def test_topic_info_completion_avoids_metadata_fallback_duplicates(self):
         runtime = self.ws / "runtime"
