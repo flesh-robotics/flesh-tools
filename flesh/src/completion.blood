@@ -178,6 +178,86 @@ priv fn add_topic_candidates(roots: Vec<str>, mut out: Vec<str>) needs { std.sys
     }
 }
 
+priv fn u64_in_list_unique(values: Vec<u64>, want: u64) -> bool {
+    let i: u64 = 0u64
+    while i < values.len() {
+        if values[i] == want {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn add_topic_message_candidates(
+    topic_name: str,
+    roots: Vec<str>,
+    mut out: Vec<str>,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    let schemas = Vec.new<u64>()
+    let cache = ensure_active_cache()
+    let ci: u64 = 0u64
+    while ci < cache.topics.len() {
+        if cache.topics[ci] == topic_name && ci < cache.topic_schemas.len() {
+            let sid = cache.topic_schemas[ci]
+            if sid != 0u64 && !u64_in_list_unique(schemas.clone(), sid) {
+                schemas.push(sid)
+            }
+        }
+        ci += 1u64
+    }
+    let pulses = match collect_pulses_roots(roots.clone()) {
+        .Some(ps) => ps,
+        .None => Vec.new<PulseInfo>(),
+    }
+    if schemas.len() == 0u64 {
+        match collect_topics_roots(roots) {
+            .Some(ts) => {
+                let ti: u64 = 0u64
+                let ps_view = pulses.clone()
+                while ti < ts.len() {
+                    let st = ts[ti]
+                    if st.name == topic_name && std.text.len(st.message) > 0u64 {
+                        let mut_name = st.message.clone()
+                        if !std.text.contains(mut_name, ".") {
+                            mut_name = "${st.package}.${mut_name}"
+                        }
+                        match json_find_pulse_index(ps_view.clone(), mut_name) {
+                            .Some(pi) => {
+                                let sid = pulses[pi].schema_id
+                                if !u64_in_list_unique(schemas.clone(), sid) {
+                                    schemas.push(sid)
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                    ti += 1u64
+                }
+            },
+            .None => {},
+        }
+    }
+    let pv = pulses.view_of()
+    let i: u64 = 0u64
+    while i < pv.len() {
+        let p = pv[i]
+        if u64_in_list_unique(schemas.clone(), p.schema_id) {
+            add_candidate(mut out, "${p.package}.${p.name}")
+            add_candidate(mut out, p.name)
+        }
+        i += 1u64
+    }
+}
+
 priv fn add_service_candidates(roots: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
     match collect_services_roots(roots) {
         .Some(ss) => {
@@ -587,7 +667,11 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                     if posargs.len() == 0u64 {
                         add_active_topic_candidates(mut candidates)
                     } else if posargs.len() == 1u64 {
-                        add_pulse_candidates(workspace_roots(find_workspace_root()), mut candidates)
+                        add_topic_message_candidates(
+                            posargs[0].clone(),
+                            workspace_roots(find_workspace_root()),
+                            mut candidates,
+                        )
                     } else if posargs.len() == 2u64 {
                         let msg_name = posargs[1].clone()
                         match collect_pulses_roots(workspace_roots(find_workspace_root())) {

@@ -66,6 +66,7 @@ pub struct ActiveCache {
     pub nodes: Vec<u64>,
     pub node_names: Vec<str>,
     pub topics: Vec<str>,
+    pub topic_schemas: Vec<u64>,
     pub param_nodes: Vec<u64>,
     pub params: Vec<str>,
     pub services: Vec<str>,
@@ -101,6 +102,7 @@ pub fn save_active_cache(nodes: Vec<NodeInfo>, topics: Vec<ActiveTopicInfo>) nee
     }
     let out = "time ${std.perf.now_ns()}\n"
     let names = Vec.new<str>()
+    let schemas = Vec.new<u64>()
     let declared_ids = Vec.new<u32>()
     let ni: u64 = 0u64
     while ni < nodes.len() {
@@ -114,6 +116,7 @@ pub fn save_active_cache(nodes: Vec<NodeInfo>, topics: Vec<ActiveTopicInfo>) nee
         while ti < n.topics.len() {
             let tn = n.topics[ti].name
             let tid = n.topics[ti].topic_id
+            let sid = n.topics[ti].schema_id
             let tid_seen = false
             let di: u64 = 0u64
             while di < declared_ids.len() {
@@ -128,14 +131,15 @@ pub fn save_active_cache(nodes: Vec<NodeInfo>, topics: Vec<ActiveTopicInfo>) nee
             let seen = false
             let k: u64 = 0u64
             while k < names.len() {
-                if names[k] == tn {
+                if names[k] == tn && schemas[k] == sid {
                     seen = true
                 }
                 k += 1u64
             }
             if !seen {
                 names.push(tn.clone())
-                out.push("topic ${tn}\n")
+                schemas.push(sid)
+                out.push("topic ${tn} ${sid}\n")
             }
             ti += 1u64
         }
@@ -165,17 +169,19 @@ pub fn save_active_cache(nodes: Vec<NodeInfo>, topics: Vec<ActiveTopicInfo>) nee
         }
         if !declared {
             let tn = topics[oi].name
+            let sid = topics[oi].schema_id
             let seen = false
             let k: u64 = 0u64
             while k < names.len() {
-                if names[k] == tn {
+                if names[k] == tn && schemas[k] == sid {
                     seen = true
                 }
                 k += 1u64
             }
             if !seen {
                 names.push(tn.clone())
-                out.push("topic ${tn}\n")
+                schemas.push(sid)
+                out.push("topic ${tn} ${sid}\n")
             }
         }
         oi += 1u64
@@ -192,6 +198,7 @@ pub fn load_active_cache(ttl_ms: u64) -> ActiveCache needs { std.sys.Env, std.sy
     let nodes = Vec.new<u64>()
     let node_names = Vec.new<str>()
     let topics = Vec.new<str>()
+    let topic_schemas = Vec.new<u64>()
     let param_nodes = Vec.new<u64>()
     let params = Vec.new<str>()
     let services = Vec.new<str>()
@@ -238,7 +245,40 @@ pub fn load_active_cache(ttl_ms: u64) -> ActiveCache needs { std.sys.Env, std.sy
                         }
                     }
                 } else if std.text.starts_with(line, "topic ") {
-                    topics.push(line[6u64..].clone())
+                    let rest = line[6u64..].clone()
+                    let sp_opt: Option<u64> = try {
+                        .Some(std.text.find_from(rest, " ", 0u64)?)
+                    } catch {
+                        _ => .None,
+                    }
+                    match sp_opt {
+                        .Some(sp) => {
+                            if sp > 0u64 && sp + 1u64 <= std.text.len(rest) {
+                                let sid_opt: Option<u64> = try {
+                                    .Some(std.num.parse_u64(rest[sp + 1u64..])?)
+                                } catch {
+                                    _ => .None,
+                                }
+                                match sid_opt {
+                                    .Some(sid) => {
+                                        topics.push(rest[0u64..sp].clone())
+                                        topic_schemas.push(sid)
+                                    },
+                                    .None => {
+                                        topics.push(rest.clone())
+                                        topic_schemas.push(0u64)
+                                    },
+                                }
+                            } else {
+                                topics.push(rest.clone())
+                                topic_schemas.push(0u64)
+                            }
+                        },
+                        .None => {
+                            topics.push(rest.clone())
+                            topic_schemas.push(0u64)
+                        },
+                    }
                 } else if std.text.starts_with(line, "param ") {
                     let rest = line[6u64..].clone()
                     let sp = try {
@@ -291,6 +331,7 @@ pub fn load_active_cache(ttl_ms: u64) -> ActiveCache needs { std.sys.Env, std.sy
         nodes,
         node_names,
         topics,
+        topic_schemas,
         param_nodes,
         params,
         services,

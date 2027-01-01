@@ -238,7 +238,9 @@ generated scripts call the hidden `__complete` command, which returns:
   `type`, `info`, `call`);
 - `run` packages/nodes and `--param`, plus `launch` packages and launch file
   names (from visible workspaces);
-- Pulse/message names;
+- Pulse/message names (including `topic pub <topic>` message types filtered
+  to the selected active topic's schema id, falling back to the static
+  source-declared topic type when no live schema is cached);
 - active node names/ids, active topic names for `topic info`/`echo`/`hz`/
   `pub` (active topics from live discovery metadata/frames only; uncreated
   source-declared topics are not offered), active parameter names for

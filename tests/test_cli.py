@@ -2362,7 +2362,7 @@ class CliTests(unittest.TestCase):
             talker_src.read_text()
             + '\nfn bindings() {\n'
             + '    let node = flesh.Node.open("talker")\n'
-            + '    let pub = node.advertise<demo.Ping>("chatter", flesh.Lane.Critical)\n'
+            + '    let pub = node.advertise<demo.Ping>("json_static_topic", flesh.Lane.Critical)\n'
             + '}\n'
         )
         (demo / "messages" / "Inner.pulse").write_text("u64 x\nbool flag\n")
@@ -2516,7 +2516,9 @@ class CliTests(unittest.TestCase):
 
         # Existing positional completion still works.
         self.assertIn("demo.AddTwoInts", complete(["service", "call", "add_two_ints", ""]))
-        self.assertIn("Rich", complete(["topic", "pub", "chatter", ""]))
+        static_types = complete(["topic", "pub", "json_static_topic", ""])
+        self.assertIn("demo.Ping", static_types)
+        self.assertNotIn("Rich", static_types)
 
     def test_topic_info_completion_avoids_metadata_fallback_duplicates(self):
         runtime = self.ws / "runtime"
@@ -2554,6 +2556,8 @@ class CliTests(unittest.TestCase):
             + '    let pub = node.advertise<demo.Ping>("inactive_static", flesh.Lane.Critical)\n'
             + '}\n'
         )
+        (self.ws / "demo" / "messages" / "Other.pulse").write_text("u64 x\n")
+        ping_schema = fnv1a64("demo.Ping{seq:u64;data:str;}")
         cmd_id = fnv1a64("cmd") & 0xFFFFFFFF
         extra_id = fnv1a64("extra") & 0xFFFFFFFF
         packets = [
@@ -2563,7 +2567,7 @@ class CliTests(unittest.TestCase):
                 "active_node",
                 version=3,
                 topics=[
-                    ("cmd", cmd_id, 2, 0x1111, True, False),
+                    ("cmd", cmd_id, 2, ping_schema, True, False),
                     ("extra", extra_id, 2, 0x2222, False, True),
                 ],
             ),
@@ -2581,6 +2585,17 @@ class CliTests(unittest.TestCase):
                 self.assertIn("extra", names, (sub, names))
                 self.assertNotIn("inactive_static", names)
                 self.assertNotIn("add_two_ints", names)
+            msg_out = run_cli(
+                ["__complete", "topic", "pub", "cmd", ""],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(msg_out.returncode, 0, msg_out.stderr)
+            msg_names = msg_out.stdout.splitlines()
+            self.assertIn("demo.Ping", msg_names)
+            self.assertIn("Ping", msg_names)
+            self.assertNotIn("demo.Other", msg_names)
+            self.assertNotIn("Other", msg_names)
 
     def test_launch_completion_keeps_current_workspace_with_active_underlay(self):
         self.runtime = self.ws / "runtime"
