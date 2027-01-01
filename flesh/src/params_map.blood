@@ -1,0 +1,218 @@
+/// Parameter-map parsing, merging, encoding and child environment helpers.
+namespace flesh
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ParamMapError {
+    MissingEquals,
+    EmptyName,
+    NullValue,
+    BadJson,
+    NotObject,
+    InvalidValue,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ParamKind {
+    Bool,
+    Number,
+    Str,
+    Other,
+}
+
+pub struct ParamEntry {
+    pub name: str,
+    pub kind: ParamKind,
+    pub text: str,
+}
+
+pub fn clone_param_entry(e: ParamEntry) -> ParamEntry {
+    ParamEntry { name: e.name.clone(), kind: e.kind, text: e.text.clone() }
+}
+
+pub fn set_param_entry(mut entries: Vec<ParamEntry>, move entry: ParamEntry) {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].name == entry.name {
+            entries[i].kind = entry.kind
+            entries[i].text = entry.text.clone()
+            return
+        }
+        i += 1u64
+    }
+    entries.push(move entry)
+}
+
+pub fn parse_param_object(text: str) -> Vec<ParamEntry> fails { ParamMapError } {
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        _ => fail ParamMapError.BadJson,
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail ParamMapError.NotObject
+    }
+    let out = Vec.new<ParamEntry>()
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        let key = field.key_str()
+        let value = field.value.to_value()
+        match value {
+            .Bool { value } => {
+                let text = if value { "true".clone() } else { "false".clone() }
+                set_param_entry(mut out, ParamEntry { name: key, kind: ParamKind.Bool, text })
+            },
+            .Number { value } => {
+                set_param_entry(mut out, ParamEntry { name: key, kind: ParamKind.Number, text: value.text.clone() })
+            },
+            .Str { value } => {
+                set_param_entry(mut out, ParamEntry { name: key, kind: ParamKind.Str, text: value.clone() })
+            },
+            .Null => fail ParamMapError.NullValue,
+            _ => {
+                set_param_entry(mut out, ParamEntry { name: key, kind: ParamKind.Other, text: field.value.encode() })
+            },
+        }
+    }
+    out
+}
+
+pub fn merge_param_maps(base: Vec<ParamEntry>, overlay: Vec<ParamEntry>) -> Vec<ParamEntry> {
+    let out = Vec.new<ParamEntry>()
+    let i: u64 = 0u64
+    while i < base.len() {
+        set_param_entry(mut out, clone_param_entry(base[i]))
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < overlay.len() {
+        set_param_entry(mut out, clone_param_entry(overlay[j]))
+        j += 1u64
+    }
+    out
+}
+
+pub fn encode_param_map(entries: Vec<ParamEntry>) -> str fails { ParamMapError } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        w.key(e.name)
+        match e.kind {
+            .Bool => {
+                if e.text == "true" {
+                    w.bool(true)
+                } else {
+                    w.bool(false)
+                }
+            },
+            .Number => {
+                try {
+                    w.raw(e.text)?
+                } catch {
+                    _ => fail ParamMapError.InvalidValue,
+                }
+            },
+            .Str => w.str(e.text),
+            .Other => {
+                try {
+                    w.raw(e.text)?
+                } catch {
+                    _ => fail ParamMapError.InvalidValue,
+                }
+            },
+        }
+        i += 1u64
+    }
+    w.end_object()
+    w.finish()
+}
+
+pub fn parse_cli_param_assignment(arg: str) -> ParamEntry fails { ParamMapError } {
+    let eq_opt: Option<u64> = try {
+        .Some(std.text.find_from(arg, "=", 0u64)?)
+    } catch {
+        _ => .None,
+    }
+    let eq = match eq_opt {
+        .Some(v) => v,
+        .None => fail ParamMapError.MissingEquals,
+    }
+    if eq == 0u64 {
+        fail ParamMapError.EmptyName
+    }
+    let name = arg[0u64..eq].clone()
+    let raw = arg[eq + 1u64..].clone()
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        _ => .None,
+    }
+    match parsed {
+        .Some(.Bool { value }) => {
+            ParamEntry { name, kind: ParamKind.Bool, text: if value { "true".clone() } else { "false".clone() } }
+        },
+        .Some(.Number { value }) => ParamEntry { name, kind: ParamKind.Number, text: value.text.clone() },
+        .Some(.Str { value }) => ParamEntry { name, kind: ParamKind.Str, text: value.clone() },
+        .Some(.Null) => fail ParamMapError.NullValue,
+        .Some(_) => ParamEntry { name, kind: ParamKind.Str, text: raw.clone() },
+        .None => ParamEntry { name, kind: ParamKind.Str, text: raw.clone() },
+    }
+}
+
+pub fn param_map_error_text(e: ParamMapError) -> str {
+    match e {
+        .MissingEquals => "expected name=value",
+        .EmptyName => "parameter name is empty",
+        .NullValue => "null values are not allowed",
+        .BadJson => "invalid JSON",
+        .NotObject => "must be a JSON object",
+        .InvalidValue => "invalid value",
+    }
+}
+
+pub fn env_with_overrides(base: Vec<(str, str)>, overrides: Vec<(str, str)>) -> Vec<str> {
+    let keys = Vec.new<str>()
+    let vals = Vec.new<str>()
+    let bi: u64 = 0u64
+    while bi < base.len() {
+        let pair = base[bi]
+        keys.push(pair.0.clone())
+        vals.push(pair.1.clone())
+        bi += 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < overrides.len() {
+        let pair = overrides[oi]
+        let key = pair.0.clone()
+        let value = pair.1.clone()
+        let found = false
+        let k: u64 = 0u64
+        while k < keys.len() {
+            if keys[k] == key {
+                vals[k] = value.clone()
+                found = true
+            }
+            k += 1u64
+        }
+        if !found {
+            keys.push(key)
+            vals.push(value)
+        }
+        oi += 1u64
+    }
+    let out = Vec.new<str>()
+    let ri: u64 = 0u64
+    while ri < keys.len() {
+        out.push("${keys[ri]}=${vals[ri]}")
+        ri += 1u64
+    }
+    out
+}
+
+pub fn env_with_flesh_params(base: Vec<(str, str)>, json: str) -> Vec<str> {
+    let overrides = Vec.new<(str, str)>()
+    overrides.push(("FLESH_PARAMS".clone(), json.clone()))
+    env_with_overrides(base, overrides)
+}

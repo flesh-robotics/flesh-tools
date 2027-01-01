@@ -489,7 +489,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         if std.text.starts_with(prefix, "-") {
             add_flags(mut candidates, [
                 "--dev".clone(), "--release".clone(), "--symbols".clone(), "--target".clone(),
-                "--offline".clone(), "--help".clone(),
+                "--offline".clone(), "--param".clone(), "--help".clone(),
             ])
         } else {
             let roots = workspace_roots(find_workspace_root())

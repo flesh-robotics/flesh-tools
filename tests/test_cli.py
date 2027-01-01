@@ -148,7 +148,7 @@ def install_fake_blood(root: Path):
         "            f.write('#!/usr/bin/env python3\\n')\n"
         "            f.write('import json, os, sys\\n')\n"
         "            f.write(\"with open(os.environ['FAKE_RUN_LOG'], 'a', encoding='utf-8') as f:\\n\")\n"
-        "            f.write('    f.write(json.dumps({\"cwd\": os.getcwd(), \"argv\": sys.argv[1:]}) + \"\\\\n\")\\n')\n"
+        "            f.write('    f.write(json.dumps({\"cwd\": os.getcwd(), \"argv\": sys.argv[1:], \"env\": dict(os.environ)}) + \"\\\\n\")\\n')\n"
         "            f.write(\"sys.exit(3 if os.environ.get('FAKE_RUN_FAIL') == '1' else 0)\\n\")\n"
         "        os.chmod(out, 0o755)\n"
         "    else:\n"
@@ -1259,6 +1259,111 @@ class CliTests(unittest.TestCase):
         self.assertEqual(len(runs), 1, runs)
         self.assertEqual(Path(runs[0]["cwd"]), target.resolve())
         self.assertEqual(runs[0]["argv"], ["hello", "world"])
+
+    def test_run_param_merges_into_flesh_params(self):
+        self.runtime = self.ws / "runtime"
+        target = self.ws / "target"
+        target.mkdir()
+        (target / "workspace.blood").write_text('Workspace { members: ["app"] }\n')
+        make_package(target, "app", deps=["core"], node="worker")
+        under = self.ws / "under"
+        under.mkdir()
+        (under / "workspace.blood").write_text('Workspace { members: ["core"] }\n')
+        make_package(under, "core")
+        bin_dir, log = install_fake_blood(self.ws)
+        run_log = self.ws / "run.log"
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} run --param rate_hz=10 --param label=new --param {q('strnum="42"')} --param flag=true --param raw=hello app worker -- arg1
+        """
+        out = self.run_shell(
+            script,
+            cwd=target,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+                "FAKE_RUN_LOG": str(run_log),
+                "FAKE_BLOOD_EXECUTABLE": "1",
+                "FLESH_PARAMS": '{"inherited":1,"rate_hz":5,"label":"old"}',
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        runs = read_blood_log(run_log)
+        self.assertEqual(len(runs), 1, runs)
+        self.assertEqual(runs[0]["argv"], ["arg1"])
+        params = json.loads(runs[0]["env"]["FLESH_PARAMS"])
+        self.assertEqual(
+            params,
+            {
+                "inherited": 1,
+                "rate_hz": 10,
+                "label": "new",
+                "strnum": "42",
+                "flag": True,
+                "raw": "hello",
+            },
+        )
+
+        # Without --param, inherited FLESH_PARAMS is passed through unchanged.
+        run_log.unlink()
+        shell_no_param = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} run app worker
+        """
+        out2 = self.run_shell(
+            shell_no_param,
+            cwd=target,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+                "FAKE_RUN_LOG": str(run_log),
+                "FAKE_BLOOD_EXECUTABLE": "1",
+                "FLESH_PARAMS": '{"inherited":1}',
+            },
+        )
+        self.assertEqual(out2.returncode, 0, out2.stderr)
+        runs2 = read_blood_log(run_log)
+        self.assertEqual(runs2[0]["env"]["FLESH_PARAMS"], '{"inherited":1}')
+
+    def test_run_param_rejects_bad_input_before_running(self):
+        self.runtime = self.ws / "runtime"
+        target = self.ws / "target"
+        target.mkdir()
+        (target / "workspace.blood").write_text('Workspace { members: ["app"] }\n')
+        make_package(target, "app", deps=["core"], node="worker")
+        under = self.ws / "under"
+        under.mkdir()
+        (under / "workspace.blood").write_text('Workspace { members: ["core"] }\n')
+        make_package(under, "core")
+        bin_dir, log = install_fake_blood(self.ws)
+        run_log = self.ws / "run.log"
+        q = shlex.quote
+        base_env = {
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "FAKE_BLOOD_LOG": str(log),
+            "FAKE_RUN_LOG": str(run_log),
+            "FAKE_BLOOD_EXECUTABLE": "1",
+        }
+        shell = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            if {q(FLESH)} run --param missing-equals app worker >/dev/null 2>err1.txt; then exit 11; fi
+            if FLESH_PARAMS='{{bad' {q(FLESH)} run --param x=1 app worker >/dev/null 2>err2.txt; then exit 12; fi
+            if FLESH_PARAMS='{{"x":null}}' {q(FLESH)} run --param y=1 app worker >/dev/null 2>err3.txt; then exit 13; fi
+            true
+        """
+        out = self.run_shell(shell, cwd=target, env=base_env)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(run_log.exists())
+        self.assertIn("--param", (target / "err1.txt").read_text())
+        self.assertIn("FLESH_PARAMS", (target / "err2.txt").read_text())
+        self.assertIn("null", (target / "err3.txt").read_text())
 
     def test_run_without_underlay_keeps_blood_run(self):
         self.runtime = self.ws / "runtime"
