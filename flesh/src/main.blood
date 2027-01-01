@@ -938,7 +938,7 @@ priv fn usage() needs { std.sys.Stdio } {
     eprint("\n${dim("DIR defaults to `.`; packages are found recursively via package.blood.")}\n")
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Threads, std.sys.Signals, std.os.Libc } {
     let argv = std.os.args()
     let command = "build"
     let base = "."
@@ -1249,7 +1249,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             packages.clone()
         }
         let pregen = package_names(packages)
-        let ctx = match prepare_underlay(target_root, target_packages, selected_vec, false, pregen) {
+        let ctx = match prepare_underlay(target_root, target_packages, selected_vec, false, pregen, false) {
             .Some(c) => c,
             .None => return 1u8,
         }
@@ -1360,7 +1360,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             packages.clone()
         }
         let pregen = package_names(packages)
-        let ctx = match prepare_underlay(target_root, target_packages, packages, include_tests, pregen) {
+        let ctx = match prepare_underlay(target_root, target_packages, packages, include_tests, pregen, false) {
             .Some(c) => c,
             .None => return 1u8,
         }
