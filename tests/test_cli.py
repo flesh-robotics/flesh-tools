@@ -2355,6 +2355,65 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(timed_out.returncode, 1)
                 self.assertIn("timed out", timed_out.stderr)
 
+    def test_topic_pub_defaults_to_continuous_publishing(self):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        self.addCleanup(sock.close)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.settimeout(1.5)
+        env = self.shell_env()
+        limited = run_cli(
+            [
+                "topic", "pub", "chatter", "demo.Ping",
+                '{"seq": 1, "data": "hi"}',
+                "--peer", f"127.0.0.1:{port}", "--rate", "100", "--count", "3",
+            ],
+            cwd=self.ws,
+            env=env,
+        )
+        self.assertEqual(limited.returncode, 0, limited.stderr)
+        received = 0
+        try:
+            while True:
+                data, _ = sock.recvfrom(4096)
+                if data.startswith(b"FLSH"):
+                    received += 1
+        except socket.timeout:
+            pass
+        self.assertEqual(received, 3)
+
+        proc = subprocess.Popen(
+            [
+                FLESH, "topic", "pub", "chatter", "demo.Ping",
+                '{"seq": 1, "data": "hi"}',
+                "--peer", f"127.0.0.1:{port}", "--rate", "50",
+            ],
+            cwd=self.ws,
+            env=env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            got = 0
+            deadline = time.monotonic() + 1.5
+            while got < 3 and time.monotonic() < deadline:
+                try:
+                    data, _ = sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                if data.startswith(b"FLSH"):
+                    got += 1
+            self.assertGreaterEqual(got, 3)
+            self.assertIsNone(proc.poll())
+        finally:
+            proc.terminate()
+            try:
+                proc.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
     def test_json_completion_for_topic_messages_and_service_requests(self):
         demo = self.ws / "demo"
         talker_src = demo / "src" / "talker.blood"

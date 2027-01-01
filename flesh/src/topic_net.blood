@@ -713,7 +713,7 @@ priv fn cmd_topic_pub(argv: Vec<str>) -> u8 needs {
     let msg_name = ""
     let json_text = ""
     let rate: f64 = 1.0f64
-    let count: u64 = 1u64
+    let count: u64 = 0u64
     let lane_opt = ""
     let discovery_ms: u64 = 1300u64
     let peers = Vec.new<std.sys.SocketAddr>()
@@ -723,6 +723,7 @@ priv fn cmd_topic_pub(argv: Vec<str>) -> u8 needs {
         let a = argv[i]
         if a == "-h" || a == "--help" {
             eprint("usage: flesh topic pub <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT] [--discovery-ms N]\n")
+        eprint("  publishes continuously at --rate until interrupted unless --count N is given\n")
             return 0u8
         } else if a == "--rate" || a == "--count" || a == "--lane" || a == "--peer" || a == "--discovery-ms" {
             if i + 1u64 >= argv.len() {
