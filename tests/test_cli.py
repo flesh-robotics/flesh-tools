@@ -2385,7 +2385,12 @@ class CliTests(unittest.TestCase):
             self.assertEqual(out.returncode, 0, (args, out.stderr))
             return out.stdout.splitlines()
 
-        # Top-level message fields and prefix filtering.
+        # Top-level message fields and prefix filtering, including TAB right
+        # after the message/type before any JSON has been typed.
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", ""]),
+            ["seq", "enabled", "inner", "items", "label"],
+        )
         self.assertEqual(
             complete(["topic", "pub", "chatter", "Rich", '{"']),
             ["seq", "enabled", "inner", "items", "label"],
@@ -2440,7 +2445,12 @@ class CliTests(unittest.TestCase):
             [],
         )
 
-        # Service request fields (including nested message fields).
+        # Service request fields (including nested message fields and an
+        # empty current word right after the service type).
+        self.assertEqual(
+            complete(["service", "call", "add_two_ints", "demo.AddTwoInts", ""]),
+            ["a", "b"],
+        )
         self.assertEqual(
             complete(["service", "call", "add_two_ints", "demo.AddTwoInts", '{"']),
             ["a", "b"],
@@ -2459,6 +2469,14 @@ class CliTests(unittest.TestCase):
         )
 
         # Shell mode returns full replacement tokens and preserves opening quotes.
+        self.assertEqual(
+            complete(["topic", "pub", "chatter", "Rich", ""], shell=True),
+            ["'{\"seq\":", "'{\"enabled\":", "'{\"inner\":", "'{\"items\":", "'{\"label\":"],
+        )
+        self.assertEqual(
+            complete(["service", "call", "add_two_ints", "demo.AddTwoInts", ""], shell=True),
+            ["'{\"a\":", "'{\"b\":"],
+        )
         self.assertEqual(
             complete(["topic", "pub", "chatter", "Rich", "'{\"se"], shell=True),
             ["'{\"seq\":"],

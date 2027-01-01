@@ -186,16 +186,34 @@ pub fn json_complete(
     let start: u64 = 0u64
     let pb = std.bytes.of_str(prefix)
     let pv = pb.view_of()
-    if pv.len() >= 2u64 && (pv[0] == 39u8 || pv[0] == 34u8)
-        && (pv[1] == 123u8 || pv[1] == 91u8)
+    if pv.len() == 1u64 && (pv[0] == 39u8 || pv[0] == 34u8) {
+        prefix_quote = prefix.clone()
+        start = 1u64
+    } else if pv.len() >= 2u64 && (pv[0] == 39u8 || pv[0] == 34u8)
+        && pv[1] == 123u8
     {
         prefix_quote = prefix[0u64..1u64].clone()
         start = 1u64
     }
     let core = prefix[start..std.text.len(prefix)].clone()
+    if std.text.len(core) == 0u64 {
+        let root_fields = json_convert_fields(fields.clone())
+        if shell_mode {
+            let q = if std.text.len(prefix_quote) > 0u64 {
+                prefix_quote.clone()
+            } else {
+                "'".clone()
+            }
+            let shell_stem = "${q}{\""
+            json_add_key_candidates(mut out, root_fields, Vec.new<str>(), "".clone(), shell_stem, true)
+        } else {
+            json_add_key_candidates(mut out, root_fields, Vec.new<str>(), "".clone(), "".clone(), false)
+        }
+        return out
+    }
     let cb = std.bytes.of_str(core)
     let b = cb.view_of()
-    if b.len() == 0u64 || b[0] != 123u8 {
+    if b[0] != 123u8 {
         return out
     }
     let frames = Vec.new<JsonFrame>()
