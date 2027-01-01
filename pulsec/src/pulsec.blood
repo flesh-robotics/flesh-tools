@@ -25,15 +25,6 @@ priv enum TypeMap {
     Unknown { tok: str },
 }
 
-priv fn say(s: str) needs { std.sys.Stdio } {
-    let _ = try {
-        std.sys.Stdio.write_out(s)?
-        true
-    } catch {
-        _ => false
-    }
-}
-
 priv fn eprint(s: str) needs { std.sys.Stdio } {
     let _ = try {
         std.sys.Stdio.write_err_bytes(s)?
@@ -386,8 +377,6 @@ priv fn run_dir(ns: str, messages_dir: str, out_dir: str) -> u8 needs { std.sys.
         return 1u8
     }
     std.sys.Fs.make_dir_all(out_dir)?
-    let generated = ""
-    let count: u64 = 0u64
     let i: u64 = 0u64
     while i < files.len() {
         let fname = files[i]
@@ -422,17 +411,11 @@ priv fn run_dir(ns: str, messages_dir: str, out_dir: str) -> u8 needs { std.sys.
                         let content = generate(ns, msg, fname)
                         let out_path = "${out_dir}/${snake_case(stem)}.blood"
                         std.sys.Fs.write(out_path, std.bytes.of_str(content))?
-                        if count > 0u64 {
-                            generated.push(", ")
-                        }
-                        generated.push(out_path)
-                        count += 1u64
                     },
                 }
             },
         }
         i += 1u64
     }
-    say("pulsec: generated ${count} file(s): ${generated}\n")
     0u8
 }
