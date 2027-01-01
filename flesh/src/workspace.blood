@@ -76,8 +76,36 @@ priv fn shell_identity() -> Option<(str, u64)> needs { std.sys.Fs } {
     let parent_name = proc_comm(ppid)
     let chosen_pid = ppid
     let chosen_name = parent_name.clone()
-    if is_shell_name(parent_name) {
-        let cur = ppid
+    let search_pid = ppid
+    let finding: bool = !is_shell_name(chosen_name)
+    let search_steps: u64 = 0u64
+    while finding && search_steps < 64u64 {
+        let fields = match proc_stat_fields("/proc/${search_pid}/stat") {
+            .Some(f) => f,
+            .None => {
+                break
+            },
+        }
+        let parent = match stat_field_u64(fields, 1u64) {
+            .Some(v) => v,
+            .None => {
+                break
+            },
+        }
+        if parent <= 1u64 || parent == search_pid {
+            break
+        }
+        search_pid = parent
+        search_steps += 1u64
+        let pname = proc_comm(parent)
+        if is_shell_name(pname) {
+            chosen_pid = parent
+            chosen_name = pname
+            finding = false
+        }
+    }
+    if is_shell_name(chosen_name) {
+        let cur = chosen_pid
         let steps: u64 = 0u64
         let going: bool = true
         while going && steps < 64u64 {
@@ -104,6 +132,7 @@ priv fn shell_identity() -> Option<(str, u64)> needs { std.sys.Fs } {
                 break
             }
             cur = parent
+            steps += 1u64
         }
     }
     let prefix = if is_shell_name(chosen_name) { "shell" } else { "proc" }

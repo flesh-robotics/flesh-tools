@@ -307,6 +307,20 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("10380311211895646692", names)
         self.assertNotIn("6497877649603093905", names)
 
+    def test_workspace_wrapped_commands_keep_shell_state(self):
+        self.runtime = self.ws / "runtime"
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(self.ws))} >/dev/null
+            timeout 10 {q(FLESH)} workspace list
+            timeout 10 env TEST_WRAP=1 {q(FLESH)} __complete run ""
+        """
+        out = self.run_shell(script, cwd="/tmp")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn(str(self.ws.resolve()), out.stdout)
+        self.assertIn("demo", out.stdout.splitlines())
+
     def test_run_searches_active_workspaces_in_priority_order(self):
         self.runtime = self.ws / "runtime"
         ws_b = Path(tempfile.mkdtemp(prefix="flesh-ws-b-"))
