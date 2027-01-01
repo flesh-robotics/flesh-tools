@@ -1,0 +1,649 @@
+/// Static topic inspection and runtime topic tools.
+namespace flesh
+
+pub struct TopicInfo {
+    pub name: str,
+    pub kind: str,
+    pub message: str,
+    pub lane: str,
+    pub package: str,
+    pub node: str,
+}
+
+priv struct SourceText {
+    path: str,
+    ns: str,
+    text: str,
+}
+
+priv struct ConstInfo {
+    key: str,
+    value: str,
+}
+
+pub fn topic_id_of_name(name: str) -> u32 {
+    (fnv1a64_str(name) & 0xFFFF_FFFF).to_u32()
+}
+
+@overflow(wrap)
+pub fn fnv1a64_str(text: str) -> u64 {
+    let bs = std.bytes.of_str(text)
+    let data = bs.view_of()
+    let h: u64 = 0xcbf29ce484222325
+    let i: u64 = 0
+    while i < data.len() {
+        h = h ^ data[i].to_u64()
+        h = h * 0x100000001b3
+        i += 1u64
+    }
+    h
+}
+
+priv fn source_clean_line(line: str) -> str {
+    let idx = try {
+        std.text.find_from(line, "//", 0u64)?
+    } catch {
+        _ => return line.clone(),
+    }
+    line[0u64..idx].clone()
+}
+
+priv fn source_namespace(text: str) -> str {
+    let ns = ""
+    let lines = std.text.lines(text)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = std.text.trim(source_clean_line(lines[i]))
+        if std.text.starts_with(line, "namespace ") {
+            ns = try {
+                std.text.strip_prefix(line, "namespace ")?
+            } catch {
+                _ => "",
+            }
+            ns = std.text.trim(ns)
+        }
+        i += 1u64
+    }
+    ns
+}
+
+priv fn source_unloaded(rel: str, unloaded: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < unloaded.len() {
+        let u = unloaded[i]
+        if rel == u || std.text.starts_with(rel, "${u}/") {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn scan_source_files(
+    cur: str,
+    rel: str,
+    pkg: PackageInfo,
+    mut out: Vec<SourceText>,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let entries = try {
+        std.sys.Fs.list(cur)?
+    } catch {
+        std.sys.IoError { .. } => {
+            eprint("flesh: cannot list ${cur}\n")
+            return false
+        },
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry = entries[i]
+        if !entry.hidden && entry.name != "build" && entry.name != "tests" && entry.name != "." && entry.name != ".." {
+            let path = join_path(cur, entry.name)
+            let child_rel = if std.text.len(rel) == 0u64 {
+                entry.name.clone()
+            } else {
+                "${rel}/${entry.name}"
+            }
+            let is_dir = match entry.kind {
+                .Dir => true,
+                _ => false,
+            }
+            if is_dir {
+                if !path_exists(join_path(path, "package.blood")) {
+                    if !scan_source_files(path, child_rel, pkg, mut out) {
+                        return false
+                    }
+                }
+            } else if std.text.ends_with(entry.name, ".blood") {
+                if !source_unloaded(child_rel, pkg.unloaded) {
+                    let text = match read_text_opt(path) {
+                        .Some(t) => t,
+                        .None => return false,
+                    }
+                    out.push(SourceText {
+                        path: path.clone(),
+                        ns: source_namespace(text),
+                        text,
+                    })
+                }
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn collect_sources(pkg: PackageInfo) -> Option<Vec<SourceText>> needs { std.sys.Fs, std.sys.Stdio } {
+    let root = if pkg.src == "." {
+        pkg.dir.clone()
+    } else {
+        join_path(pkg.dir, pkg.src)
+    }
+    let rel0 = if pkg.src == "." { "" } else { pkg.src }
+    let out = Vec.new<SourceText>()
+    if !scan_source_files(root, rel0, pkg, mut out) {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn quoted_value(expr: str) -> Option<str> {
+    let t = std.text.trim(expr)
+    if !std.text.starts_with(t, "\"") || !std.text.ends_with(t, "\"") || std.text.len(t) < 2u64 {
+        return .None
+    }
+    .Some(t[1u64..std.text.len(t) - 1u64].clone())
+}
+
+priv fn first_quoted(expr: str) -> Option<str> {
+    let q1 = try {
+        std.text.find_from(expr, "\"", 0u64)?
+    } catch {
+        _ => return .None,
+    }
+    let q2 = try {
+        std.text.find_from(expr, "\"", q1 + 1u64)?
+    } catch {
+        _ => return .None,
+    }
+    .Some(expr[q1 + 1u64..q2].clone())
+}
+
+priv fn collect_constants(files: Vec<SourceText>) -> Vec<ConstInfo> {
+    let out = Vec.new<ConstInfo>()
+    let fi: u64 = 0u64
+    while fi < files.len() {
+        let f = files[fi]
+        let lines = std.text.lines(f.text)
+        let li: u64 = 0u64
+        while li < lines.len() {
+            let line = std.text.trim(source_clean_line(lines[li]))
+            let rest = if std.text.starts_with(line, "pub const ") {
+                try {
+                    std.text.strip_prefix(line, "pub const ")?
+                } catch {
+                    _ => "",
+                }
+            } else if std.text.starts_with(line, "const ") {
+                try {
+                    std.text.strip_prefix(line, "const ")?
+                } catch {
+                    _ => "",
+                }
+            } else {
+                ""
+            }
+            if std.text.len(rest) > 0u64 && std.text.contains(rest, ": str") {
+                let colon = try {
+                    std.text.find_from(rest, ":", 0u64)?
+                } catch {
+                    _ => 0u64,
+                }
+                let cname = std.text.trim(rest[0u64..colon])
+                let eq = try {
+                    std.text.find_from(rest, "=", colon)?
+                } catch {
+                    _ => 0u64,
+                }
+                if std.text.len(cname) > 0u64 && eq > 0u64 {
+                    match first_quoted(rest[eq + 1u64..]) {
+                        .Some(value) => {
+                            if std.text.len(f.ns) > 0u64 {
+                                out.push(ConstInfo { key: "${f.ns}.${cname}", value })
+                            }
+                        },
+                        .None => {}
+                    }
+                }
+            }
+            li += 1u64
+        }
+        fi += 1u64
+    }
+    out
+}
+
+priv fn resolve_const(expr: str, consts: Vec<ConstInfo>) -> Option<str> {
+    let t = std.text.trim(expr)
+    let i: u64 = 0u64
+    while i < consts.len() {
+        if consts[i].key == t {
+            return .Some(consts[i].value.clone())
+        }
+        i += 1u64
+    }
+    if !std.text.contains(t, ".") {
+        let j: u64 = 0u64
+        while j < consts.len() {
+            if std.text.ends_with(consts[j].key, ".${t}") {
+                return .Some(consts[j].value.clone())
+            }
+            j += 1u64
+        }
+    }
+    .None
+}
+
+priv fn matches_at(text: str, at: u64, needle: str) -> bool {
+    if at + std.text.len(needle) > std.text.len(text) {
+        return false
+    }
+    text[at..at + std.text.len(needle)] == needle
+}
+
+priv fn find_paren_close(text: str, open: u64) -> Option<u64> {
+    let bs = std.bytes.of_str(text)
+    let data = bs.view_of()
+    let depth: u64 = 0u64
+    let i = open
+    while i < data.len() {
+        let c = data[i]
+        if c == 40u8 {
+            depth += 1u64
+        } else if c == 41u8 {
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+            if depth == 0u64 {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn split_first_arg(text: str, open: u64, close: u64) -> (str, str) {
+    let bs = std.bytes.of_str(text)
+    let data = bs.view_of()
+    let depth: u64 = 0u64
+    let i = open + 1u64
+    let cut = close
+    let stopping: bool = true
+    while i < close && stopping {
+        let c = data[i]
+        if c == 40u8 {
+            depth += 1u64
+        } else if c == 41u8 {
+            if depth > 0u64 {
+                depth -= 1u64
+            }
+        } else if c == 44u8 && depth == 0u64 {
+            cut = i
+            stopping = false
+        }
+        i += 1u64
+    }
+    (text[open + 1u64..cut].clone(), text[cut..close].clone())
+}
+
+priv fn next_topic_call(text: str, from: u64) -> Option<u64> {
+    let a = try {
+        std.text.find_from(text, ".advertise", from)?
+    } catch {
+        _ => std.text.len(text) + 1u64,
+    }
+    let b = try {
+        std.text.find_from(text, ".subscribe", from)?
+    } catch {
+        _ => std.text.len(text) + 1u64,
+    }
+    let m = if a < b { a } else { b }
+    if m > std.text.len(text) {
+        return .None
+    }
+    .Some(m)
+}
+
+priv fn scan_topics_text(
+    src: SourceText,
+    package: str,
+    consts: Vec<ConstInfo>,
+    mut out: Vec<TopicInfo>,
+) {
+    let lines = std.text.lines(src.text)
+    let clean = ""
+    let li: u64 = 0u64
+    while li < lines.len() {
+        clean.push(source_clean_line(lines[li]))
+        clean.push("\n")
+        li += 1u64
+    }
+    let pos: u64 = 0u64
+    let node_scan_pos: u64 = 0u64
+    let current_node = "".clone()
+    let going: bool = true
+    while going {
+        let at = match next_topic_call(clean, pos) {
+            .Some(v) => v,
+            .None => {
+                going = false
+                0u64
+            },
+        }
+        if going {
+            let look: u64 = node_scan_pos
+            let looking: bool = true
+            while looking {
+                let nopen: Option<u64> = try {
+                    .Some(std.text.find_from(clean, "Node.open(\"", look)?)
+                } catch {
+                    _ => .None,
+                }
+                match nopen {
+                    .Some(nat) => {
+                        if nat < at {
+                            let start = nat + std.text.len("Node.open(\"")
+                            let close = try {
+                                std.text.find_from(clean, "\"", start)?
+                            } catch {
+                                _ => clean.len(),
+                            }
+                            if close > start {
+                                current_node = clean[start..close].clone()
+                            }
+                            look = close + 1u64
+                        } else {
+                            looking = false
+                        }
+                    },
+                    .None => {
+                        looking = false
+                    },
+                }
+            }
+            node_scan_pos = at
+            let dot = at + 1u64
+            let kw_len: u64 = 0u64
+            let is_pub: bool = false
+            let is_tensor: bool = false
+            if matches_at(clean, dot, "advertise_tensor") {
+                kw_len = 16u64
+                is_pub = true
+                is_tensor = true
+            } else if matches_at(clean, dot, "advertise_with_schema") {
+                kw_len = 21u64
+                is_pub = true
+                is_tensor = false
+            } else if matches_at(clean, dot, "advertise") {
+                kw_len = 9u64
+                is_pub = true
+                is_tensor = false
+            } else if matches_at(clean, dot, "subscribe_tensor") {
+                kw_len = 16u64
+                is_pub = false
+                is_tensor = true
+            } else if matches_at(clean, dot, "subscribe_with_schema") {
+                kw_len = 21u64
+                is_pub = false
+                is_tensor = false
+            } else if matches_at(clean, dot, "subscribe") {
+                kw_len = 9u64
+                is_pub = false
+                is_tensor = false
+            } else {
+                kw_len = 0u64
+                is_pub = false
+                is_tensor = false
+            }
+            if kw_len == 0u64 {
+                pos = dot
+            } else {
+                let kw_end = dot + kw_len
+                let open = try {
+                    std.text.find_from(clean, "(", kw_end)?
+                } catch {
+                    _ => {
+                        going = false
+                        0u64
+                    },
+                }
+                if going {
+                    match find_paren_close(clean, open) {
+                        .None => {
+                            going = false
+                        },
+                        .Some(close) => {
+                            let args_text = clean[open..close]
+                            let (arg0, _rest) = split_first_arg(clean, open, close)
+                            let arg_expr = std.text.trim(arg0)
+                            let topic_opt: Option<str> = match quoted_value(arg_expr) {
+                                .Some(v) => .Some(v),
+                                .None => resolve_const(arg_expr, consts),
+                            }
+                            let message = if is_tensor {
+                                "Tensor".clone()
+                            } else {
+                                let lt = try {
+                                    std.text.find_from(clean, "<", kw_end)?
+                                } catch {
+                                    _ => open,
+                                }
+                                let gt = try {
+                                    std.text.find_from(clean, ">", lt)?
+                                } catch {
+                                    _ => open,
+                                }
+                                if lt < open && gt < open && gt > lt {
+                                    std.text.trim(clean[lt + 1u64..gt])
+                                } else {
+                                    ""
+                                }
+                            }
+                            let lane = if is_tensor {
+                                "Bulk".clone()
+                            } else if std.text.contains(args_text, "Lane.Critical") {
+                                "Critical".clone()
+                            } else if std.text.contains(args_text, "Lane.BestEffort") {
+                                "BestEffort".clone()
+                            } else if std.text.contains(args_text, "Lane.Bulk") {
+                                "Bulk".clone()
+                            } else {
+                                "Critical".clone()
+                            }
+                            match topic_opt {
+                                .Some(name) => {
+                                    out.push(TopicInfo {
+                                        name,
+                                        kind: if is_pub { "pub".clone() } else { "sub".clone() },
+                                        message,
+                                        lane,
+                                        package: package.clone(),
+                                        node: current_node.clone(),
+                                    })
+                                },
+                                .None => {}
+                            }
+                            pos = close + 1u64
+                        },
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn collect_topics(base: str) -> Option<Vec<TopicInfo>> needs { std.sys.Fs, std.sys.Stdio } {
+    let packages = match load_packages(base) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let files = Vec.new<SourceText>()
+    let pi: u64 = 0u64
+    while pi < packages.len() {
+        match collect_sources(packages[pi]) {
+            .Some(fs) => {
+                let fi: u64 = 0u64
+                while fi < fs.len() {
+                    files.push(fs[fi].clone())
+                    fi += 1u64
+                }
+            },
+            .None => return .None,
+        }
+        pi += 1u64
+    }
+    let consts = collect_constants(files)
+    let topics = Vec.new<TopicInfo>()
+    let pj: u64 = 0u64
+    while pj < packages.len() {
+        let pkg = packages[pj]
+        let pfs = match collect_sources(pkg) {
+            .Some(f) => f,
+            .None => return .None,
+        }
+        let fi: u64 = 0u64
+        while fi < pfs.len() {
+            scan_topics_text(pfs[fi], pkg.name, consts, mut topics)
+            fi += 1u64
+        }
+        pj += 1u64
+    }
+    .Some(topics)
+}
+
+pub struct KnownNode {
+    pub id: u64,
+    pub name: str,
+    pub package: str,
+}
+
+pub fn collect_known_nodes(base: str) -> Vec<KnownNode> needs { std.sys.Fs, std.sys.Stdio } {
+    let out = Vec.new<KnownNode>()
+    let packages = match load_packages(base) {
+        .Some(p) => p,
+        .None => return out,
+    }
+    let pi: u64 = 0u64
+    while pi < packages.len() {
+        let pkg = packages[pi]
+        let files = match collect_sources(pkg) {
+            .Some(f) => f,
+            .None => return out,
+        }
+        let fi: u64 = 0u64
+        while fi < files.len() {
+            let text = files[fi].text
+            let needle = "Node.open(\""
+            let pos: u64 = 0u64
+            let going: bool = true
+            while going {
+                let at = try {
+                    std.text.find_from(text, needle, pos)?
+                } catch {
+                    _ => {
+                        going = false
+                        0u64
+                    },
+                }
+                if going {
+                    let start = at + std.text.len(needle)
+                    let end = try {
+                        std.text.find_from(text, "\"", start)?
+                    } catch {
+                        _ => text.len()
+                    }
+                    if end > start {
+                        let nname = text[start..end].clone()
+                        let raw_id = fnv1a64_str(nname)
+                        let nid: u64 = if raw_id == 0u64 { 1u64 } else { raw_id }
+                        let seen: bool = false
+                        let j: u64 = 0u64
+                        while j < out.len() {
+                            if out[j].id == nid {
+                                seen = true
+                            }
+                            j += 1u64
+                        }
+                        if !seen {
+                            out.push(KnownNode { id: nid, name: nname, package: pkg.name.clone() })
+                        }
+                    }
+                    pos = end + 1u64
+                }
+            }
+            fi += 1u64
+        }
+        pi += 1u64
+    }
+    out
+}
+
+pub fn known_node_name(nodes: Vec<KnownNode>, id: u64) -> str {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].id == id {
+            return nodes[i].name.clone()
+        }
+        i += 1u64
+    }
+    "".clone()
+}
+
+pub fn known_node_package(nodes: Vec<KnownNode>, id: u64) -> str {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].id == id {
+            return nodes[i].package.clone()
+        }
+        i += 1u64
+    }
+    "".clone()
+}
+
+pub fn cmd_topic(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Process } {
+    if argv.len() == 0u64 {
+        eprint("usage: flesh topic list [DIR]\n")
+        eprint("       flesh topic pub <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT] [--discovery-ms N]\n")
+        eprint("       flesh topic echo <topic> [--once|--count N] [--timeout-ms N]\n")
+        eprint("       flesh topic hz <topic> [--count N] [--timeout-ms N]\n")
+        return 2u8
+    }
+    let sub = argv[0]
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        eprint("usage: flesh topic list|pub|echo|hz ...\n")
+        return 0u8
+    }
+    let rest = Vec.new<str>()
+    let i: u64 = 1u64
+    while i < argv.len() {
+        rest.push(argv[i].clone())
+        i += 1u64
+    }
+    if sub == "list" {
+        return cmd_topic_list_active(rest)
+    }
+    if sub == "info" {
+        return cmd_topic_info(rest)
+    }
+    if sub == "pub" {
+        return cmd_topic_pub(rest)
+    }
+    if sub == "echo" {
+        return cmd_topic_echo(rest)
+    }
+    if sub == "hz" {
+        return cmd_topic_hz(rest)
+    }
+    eprint("flesh: unknown topic command '${sub}'\n")
+    2u8
+}

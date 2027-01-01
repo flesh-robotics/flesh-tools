@@ -1,0 +1,438 @@
+/// pulsec -- compile .pulse message definitions into Blood source files.
+///
+/// Library used by the Flesh CLI (`pulsec.compile(ns, messages_dir,
+/// out_dir)`). Each `*.pulse` file defines one message; the file stem is the
+/// type name.
+/// Lines are `type name` (ROS 2 style) or `name: type`; `#` starts a comment.
+/// The generated struct derives bind.Pack, std.Eq and std.Show and implements
+/// `flesh.Message` with an FNV-1a 64 schema id computed from the namespace,
+/// message name and canonical field list.
+namespace pulsec
+
+pub struct Field {
+    pub name: str,
+    pub ty: str,
+}
+
+pub struct Message {
+    pub name: str,
+    pub fields: Vec<Field>,
+}
+
+priv enum TypeMap {
+    Ok { ty: str },
+    FixedArray,
+    Unknown { tok: str },
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn eprint(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_err_bytes(s)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+@overflow(wrap)
+priv fn fnv1a64(text: str) -> u64 {
+    let bs = std.bytes.of_str(text)
+    let data = bs.view_of()
+    let h: u64 = 0xcbf29ce484222325
+    let i: u64 = 0
+    while i < data.len() {
+        h = h ^ data[i].to_u64()
+        h = h * 0x100000001b3
+        i += 1u64
+    }
+    h
+}
+
+priv fn is_alpha(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn is_ident(s: str) -> bool {
+    let v = std.bytes.of_str(s)
+    let b = v.view_of()
+    if b.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if i == 0u64 {
+            if !is_alpha(c) && c != 95u8 {
+                return false
+            }
+        } else {
+            if !is_alpha(c) && !is_digit(c) && c != 95u8 {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_capitalized(s: str) -> bool {
+    if !is_ident(s) {
+        return false
+    }
+    let v = std.bytes.of_str(s)
+    let b = v.view_of()
+    let c = b[0]
+    !(c >= 97u8 && c <= 122u8)
+}
+
+priv fn valid_namespace(ns: str) -> bool {
+    let parts = std.text.split(ns, ".")
+    if parts.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if !is_ident(parts[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn without_comment(raw: str) -> str {
+    try {
+        let p = std.text.split_once(raw, "#")?
+        p.before
+    } catch {
+        _ => raw,
+    }
+}
+
+priv fn clean_line(line: str) -> str {
+    let s = std.text.trim(line)
+    let trimming: bool = true
+    while trimming {
+        if std.text.ends_with(s, ";") {
+            s = try {
+                std.text.strip_suffix(s, ";")?
+            } catch {
+                _ => s,
+            }
+            s = std.text.trim(s)
+        } else {
+            trimming = false
+        }
+    }
+    s
+}
+
+priv fn map_type(tok: str) -> TypeMap {
+    let t = std.text.trim(tok)
+    if std.text.starts_with(t, "[") && std.text.ends_with(t, "]") {
+        return .FixedArray
+    }
+    if std.text.ends_with(t, "[]") {
+        let base = try {
+            std.text.strip_suffix(t, "[]")?
+        } catch {
+            _ => "",
+        }
+        match map_type(base) {
+            .Ok { ty } => return .Ok { ty: "Vec<${ty}>" },
+            .FixedArray => return .FixedArray,
+            .Unknown { tok } => return .Unknown { tok },
+        }
+    }
+    if std.text.ends_with(t, "]") {
+        return .FixedArray
+    }
+    if t == "bool" { return .Ok { ty: "bool" } }
+    if t == "u8" { return .Ok { ty: "u8" } }
+    if t == "u16" { return .Ok { ty: "u16" } }
+    if t == "u32" { return .Ok { ty: "u32" } }
+    if t == "u64" { return .Ok { ty: "u64" } }
+    if t == "i8" { return .Ok { ty: "i8" } }
+    if t == "i16" { return .Ok { ty: "i16" } }
+    if t == "i32" { return .Ok { ty: "i32" } }
+    if t == "i64" { return .Ok { ty: "i64" } }
+    if t == "f32" { return .Ok { ty: "f32" } }
+    if t == "f64" { return .Ok { ty: "f64" } }
+    if t == "string" || t == "str" { return .Ok { ty: "str" } }
+    if t == "byte" || t == "uint8" { return .Ok { ty: "u8" } }
+    if t == "uint16" { return .Ok { ty: "u16" } }
+    if t == "uint32" { return .Ok { ty: "u32" } }
+    if t == "uint64" { return .Ok { ty: "u64" } }
+    if t == "int8" { return .Ok { ty: "i8" } }
+    if t == "int16" { return .Ok { ty: "i16" } }
+    if t == "int32" { return .Ok { ty: "i32" } }
+    if t == "int64" { return .Ok { ty: "i64" } }
+    if t == "float32" { return .Ok { ty: "f32" } }
+    if t == "float64" { return .Ok { ty: "f64" } }
+    if is_ident(t) {
+        return .Ok { ty: t }
+    }
+    .Unknown { tok: t }
+}
+
+priv fn parse_message(path: str, name: str, source: str) -> Option<Message> needs { std.sys.Stdio } {
+    let lines = std.text.lines(source)
+    let fields = Vec.new<Field>()
+    let seen = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let lineno = i + 1u64
+        let raw = lines[i]
+        let no_comment = without_comment(raw)
+        let line = clean_line(no_comment)
+        if std.text.len(line) > 0u64 {
+            let fname = ""
+            let ftype = ""
+            if std.text.contains(line, ":") {
+                let p = try {
+                    std.text.split_once(line, ":")?
+                } catch {
+                    _ => std.text.Pair { before: "", after: "" },
+                }
+                fname = std.text.trim(p.before)
+                ftype = std.text.trim(p.after)
+            } else {
+                let parts = std.text.split_whitespace(line)
+                if parts.len() != 2u64 {
+                    eprint("${path}:${lineno}: expected `type name` or `name: type`\n")
+                    return .None
+                }
+                ftype = std.text.trim(parts[0])
+                fname = std.text.trim(parts[1])
+            }
+            if !is_ident(fname) {
+                eprint("${path}:${lineno}: bad field name '$fname'\n")
+                return .None
+            }
+            let duplicate: bool = false
+            let j: u64 = 0u64
+            while j < seen.len() {
+                if seen[j] == fname {
+                    duplicate = true
+                }
+                j += 1u64
+            }
+            if duplicate {
+                eprint("${path}:${lineno}: duplicate field '$fname'\n")
+                return .None
+            }
+            match map_type(ftype) {
+                .Ok { ty } => {
+                    seen.push(fname.clone())
+                    fields.push(Field { name: fname, ty })
+                },
+                .FixedArray => {
+                    eprint("${path}:${lineno}: fixed-size arrays ([N]) are not supported; use []\n")
+                    return .None
+                },
+                .Unknown { tok } => {
+                    eprint("${path}:${lineno}: unknown field type: ${tok}\n")
+                    return .None
+                },
+            }
+        }
+        i += 1u64
+    }
+    if fields.len() == 0u64 {
+        eprint("${path}: message has no fields\n")
+        return .None
+    }
+    .Some(Message { name: name.clone(), fields })
+}
+
+priv fn canonical(ns: str, name: str, fields: Vec<Field>) -> str {
+    let out = ""
+    out.push(ns)
+    out.push(".")
+    out.push(name)
+    out.push("{")
+    let i: u64 = 0u64
+    while i < fields.len() {
+        out.push(fields[i].name)
+        out.push(":")
+        out.push(fields[i].ty)
+        out.push(";")
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+priv fn generate(ns: str, msg: Message, source: str) -> str {
+    let schema = fnv1a64(canonical(ns, msg.name, msg.fields))
+    let out = ""
+    out.push("// Generated by pulsec from ")
+    out.push(source)
+    out.push(" -- do not edit by hand.\n")
+    out.push("namespace ")
+    out.push(ns)
+    out.push("\n\n")
+    out.push("@derive(bind.Pack, std.Eq, std.Show)\n")
+    out.push("pub struct ")
+    out.push(msg.name)
+    out.push(" {\n")
+    let i: u64 = 0u64
+    while i < msg.fields.len() {
+        out.push("    pub ")
+        out.push(msg.fields[i].name)
+        out.push(": ")
+        out.push(msg.fields[i].ty)
+        out.push(",\n")
+        i += 1u64
+    }
+    out.push("}\n\n")
+    out.push("impl flesh.Message for ")
+    out.push(msg.name)
+    out.push(" {\n")
+    out.push("    fn schema_id() -> u64 {\n")
+    out.push("        0x")
+    out.push(std.text.fmt_hex_u64(schema, 16u64))
+    out.push("u64\n")
+    out.push("    }\n")
+    out.push("}\n")
+    out
+}
+
+priv fn snake_case(name: str) -> str {
+    let v = std.bytes.of_str(name)
+    let b = v.view_of()
+    let out = ""
+    let i: u64 = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if i > 0u64 && c >= 65u8 && c <= 90u8 {
+            std.text.push_byte(mut out, 95u8)
+        }
+        let low: u8 = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        std.text.push_byte(mut out, low)
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_pulse_file(name: str) -> bool {
+    std.text.ends_with(name, ".pulse")
+}
+
+pub fn load_file(path: str, name: str) -> Option<Message> needs { std.sys.Fs, std.sys.Stdio } {
+    let source_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.Malformed { .. } => {
+            eprint("${path}: invalid UTF-8\n")
+            .None
+        },
+        std.sys.IoError { .. } => {
+            eprint("pulsec: cannot read ${path}\n")
+            .None
+        },
+    }
+    match source_opt {
+        .None => .None,
+        .Some(source) => parse_message(path, name, source),
+    }
+}
+
+pub fn schema_id_of(ns: str, name: str, fields: Vec<Field>) -> u64 {
+    fnv1a64(canonical(ns, name, fields))
+}
+
+pub fn compile(ns: str, messages_dir: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let code = try {
+        run_dir(ns, messages_dir, out_dir)?
+    } catch {
+        e => {
+            eprint("pulsec: $e\n")
+            1u8
+        },
+    }
+    code
+}
+
+priv fn run_dir(ns: str, messages_dir: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(messages_dir)? {
+        eprint("pulsec: messages directory not found: ${messages_dir}\n")
+        return 1u8
+    }
+    let entries = std.sys.Fs.list(messages_dir)?
+    let files = Vec.new<str>()
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        if is_pulse_file(entries[ei].name) {
+            files.push(entries[ei].name.clone())
+        }
+        ei += 1u64
+    }
+    if files.len() == 0u64 {
+        eprint("pulsec: no .pulse files in ${messages_dir}\n")
+        return 1u8
+    }
+    std.sys.Fs.make_dir_all(out_dir)?
+    let generated = ""
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < files.len() {
+        let fname = files[i]
+        let stem = try {
+            std.text.strip_suffix(fname, ".pulse")?
+        } catch {
+            _ => "",
+        }
+        let in_path = "${messages_dir}/${fname}"
+        if !is_capitalized(stem) {
+            eprint("${in_path}: message file name must be a Capitalized identifier\n")
+            return 1u8
+        }
+        let source_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(in_path)?)
+        } catch {
+            std.Malformed { .. } => {
+                eprint("${in_path}: invalid UTF-8\n")
+                .None
+            },
+            std.sys.IoError { .. } => {
+                eprint("pulsec: cannot read ${in_path}\n")
+                .None
+            },
+        }
+        match source_opt {
+            .None => return 1u8,
+            .Some(source) => {
+                match parse_message(in_path, stem, source) {
+                    .None => return 1u8,
+                    .Some(msg) => {
+                        let content = generate(ns, msg, fname)
+                        let out_path = "${out_dir}/${snake_case(stem)}.blood"
+                        std.sys.Fs.write(out_path, std.bytes.of_str(content))?
+                        if count > 0u64 {
+                            generated.push(", ")
+                        }
+                        generated.push(out_path)
+                        count += 1u64
+                    },
+                }
+            },
+        }
+        i += 1u64
+    }
+    say("pulsec: generated ${count} file(s): ${generated}\n")
+    0u8
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "flesh"
+    src: "src"
+    caps: [.Env, .Fs, .Process, .Stdio, .Net, .Clock]
+    ffi: Ffi {}
+    deps: [Dep { name: "pulsec", caps: [.Fs, .Stdio] }]
+}

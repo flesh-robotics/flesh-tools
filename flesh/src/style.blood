@@ -1,0 +1,145 @@
+/// Terminal styling helpers for the Flesh CLI.
+namespace flesh
+
+priv fn esc() -> str {
+    std.text.from_scalar(27u32)
+}
+
+pub fn color_enabled() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(1)
+}
+
+pub fn paint(text: str, code: str) -> str needs { std.sys.Stdio } {
+    if color_enabled() {
+        "${esc()}[${code}m${text}${esc()}[0m"
+    } else {
+        text.clone()
+    }
+}
+
+pub fn bold(text: str) -> str needs { std.sys.Stdio } {
+    paint(text, "1")
+}
+
+pub fn dim(text: str) -> str needs { std.sys.Stdio } {
+    paint(text, "2")
+}
+
+pub fn cyan(text: str) -> str needs { std.sys.Stdio } {
+    paint(text, "36")
+}
+
+pub fn green(text: str) -> str needs { std.sys.Stdio } {
+    paint(text, "32")
+}
+
+pub fn yellow(text: str) -> str needs { std.sys.Stdio } {
+    paint(text, "33")
+}
+
+pub fn red(text: str) -> str needs { std.sys.Stdio } {
+    paint(text, "31")
+}
+
+pub fn magenta(text: str) -> str needs { std.sys.Stdio } {
+    paint(text, "35")
+}
+
+pub fn pad_right(text: str, width: u64) -> str {
+    let out = text.clone()
+    let n = std.text.len(out)
+    if n < width {
+        let i = n
+        while i < width {
+            out.push(" ")
+            i += 1u64
+        }
+    }
+    out
+}
+
+pub fn section(title: str) -> str needs { std.sys.Stdio } {
+    "${bold(cyan(title))}\n"
+}
+
+pub fn kv(label: str, value: str) -> str needs { std.sys.Stdio } {
+    let l = pad_right("${label}:", 14u64)
+    "  ${bold(cyan(l))} ${value}\n"
+}
+
+pub fn bullet(text: str) -> str needs { std.sys.Stdio } {
+    "    ${dim("-")} ${text}\n"
+}
+
+pub fn table(headers: Vec<str>, rows: Vec<Vec<str>>) -> str needs { std.sys.Stdio } {
+    let ncols = headers.len()
+    let widths = Vec.with_capacity<u64>(ncols)
+    let h: u64 = 0u64
+    while h < ncols {
+        widths.push(std.text.len(headers[h]))
+        h += 1u64
+    }
+    let rv = rows.view_of()
+    let r: u64 = 0u64
+    while r < rv.len() {
+        let row = rv[r]
+        let cv = row.view_of()
+        let c: u64 = 0u64
+        while c < cv.len() && c < ncols {
+            let n = std.text.len(cv[c])
+            if n > widths[c] {
+                widths[c] = n
+            }
+            c += 1u64
+        }
+        r += 1u64
+    }
+    let out = "  "
+    let c: u64 = 0u64
+    while c < ncols {
+        if c > 0u64 {
+            out.push("  ")
+        }
+        let hcell = if c + 1u64 == ncols {
+            headers[c].clone()
+        } else {
+            pad_right(headers[c], widths[c])
+        }
+        out.push(bold(cyan(hcell)))
+        c += 1u64
+    }
+    out.push("\n")
+    let sep = "  "
+    let s: u64 = 0u64
+    while s < ncols {
+        if s > 0u64 {
+            sep.push("  ")
+        }
+        sep.push(std.text.repeat("-", widths[s]))
+        s += 1u64
+    }
+    out.push(dim(sep))
+    out.push("\n")
+    let r2: u64 = 0u64
+    while r2 < rv.len() {
+        let row = rv[r2]
+        let cv = row.view_of()
+        out.push("  ")
+        let c2: u64 = 0u64
+        while c2 < ncols {
+            if c2 > 0u64 {
+                out.push("  ")
+            }
+            let cell = if c2 < cv.len() { cv[c2] } else { "" }
+            if c2 + 1u64 == ncols {
+                out.push(cell.clone())
+            } else {
+                out.push(pad_right(cell, widths[c2]))
+            }
+            c2 += 1u64
+        }
+        out.push("\n")
+        r2 += 1u64
+    }
+    out
+}

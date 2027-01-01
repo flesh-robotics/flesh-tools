@@ -1,0 +1,961 @@
+/// flesh -- workspace CLI for Flesh: discover, build, check, test, run and inspect.
+///
+/// Usage:
+///   flesh build [DIR] [blood build flags...]
+///   flesh check [DIR] [blood check flags...]
+///   flesh test  [DIR] [blood test flags...]
+///   flesh run   [blood run args...]
+///   flesh list  [DIR]
+///   flesh pulse list [DIR]
+///   flesh pulse show <Message> [DIR]
+///   flesh topic list|pub|echo|hz ...
+///
+/// DIR defaults to `.` and is searched recursively for `package.blood` files.
+/// Every package's `.pulse` messages are regenerated into
+/// `<package>/build/generated` before building. Packages are ordered from the
+/// `deps` declared in `package.blood`; all `pub fn main` entries in a package
+/// are built to `<package>/build/<entry>`.
+namespace flesh
+
+pub struct PackageInfo {
+    pub name: str,
+    pub dir: str,
+    pub src: str,
+    pub deps: Vec<str>,
+    pub unloaded: Vec<str>,
+}
+
+pub struct RunTarget {
+    pub package: str,
+    pub name: str,
+    pub symbol: str,
+}
+
+priv struct EntryInfo {
+    symbol: str,
+    out_name: str,
+}
+
+priv struct QuotedHit {
+    next: u64,
+    value: str,
+}
+
+pub fn say(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn eprint(s: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_err_bytes(s)?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+pub fn join_path(a: str, b: str) -> str {
+    if std.text.len(a) == 0u64 {
+        return b.clone()
+    }
+    if std.text.ends_with(a, "/") {
+        return "${a}${b}"
+    }
+    "${a}/${b}"
+}
+
+pub fn parent_dir(path: str) -> Option<str> {
+    if path == "/" || path == "." || std.text.len(path) == 0u64 {
+        return .None
+    }
+    let idx = try {
+        std.text.rfind(path, "/")?
+    } catch {
+        _ => return .None,
+    }
+    if idx == 0u64 {
+        return .Some("/")
+    }
+    .Some(path[0u64..idx].clone())
+}
+
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.Malformed { .. } => {
+            eprint("flesh: invalid UTF-8 in ${path}\n")
+            .None
+        },
+        std.sys.IoError { .. } => {
+            eprint("flesh: cannot read ${path}\n")
+            .None
+        },
+    }
+}
+
+priv fn clean_manifest(text: str) -> str {
+    let out = ""
+    let lines = std.text.lines(text)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let t = std.text.trim(lines[i])
+        if !std.text.starts_with(t, "//") {
+            out.push(lines[i])
+            out.push("\n")
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn find_quoted_value(text: str, key: str, from: u64) -> Option<QuotedHit> {
+    let key_at = try {
+        std.text.find_from(text, key, from)?
+    } catch {
+        _ => return .None,
+    }
+    let after_key = key_at + std.text.len(key)
+    let open = try {
+        std.text.find_from(text, "\"", after_key)?
+    } catch {
+        _ => return .None,
+    }
+    let close = try {
+        std.text.find_from(text, "\"", open + 1u64)?
+    } catch {
+        _ => return .None,
+    }
+    .Some(QuotedHit {
+        next: close + 1u64,
+        value: text[open + 1u64..close].clone(),
+    })
+}
+
+priv fn parse_string_array(text: str, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let key_at = try {
+        std.text.find_from(text, key, 0u64)?
+    } catch {
+        _ => return out,
+    }
+    let open = try {
+        std.text.find_from(text, "[", key_at + std.text.len(key))?
+    } catch {
+        _ => return out,
+    }
+    let close_arr = try {
+        std.text.find_from(text, "]", open + 1u64)?
+    } catch {
+        _ => return out,
+    }
+    let i = open + 1u64
+    let going: bool = true
+    while going && i < close_arr {
+        let open_q = try {
+            std.text.find_from(text, "\"", i)?
+        } catch {
+            _ => {
+                going = false
+                0u64
+            },
+        }
+        if going && open_q < close_arr {
+            let close_q = try {
+                std.text.find_from(text, "\"", open_q + 1u64)?
+            } catch {
+                _ => close_arr,
+            }
+            if close_q <= close_arr {
+                out.push(text[open_q + 1u64..close_q].clone())
+                i = close_q + 1u64
+            } else {
+                going = false
+            }
+        } else {
+            going = false
+        }
+    }
+    out
+}
+
+priv fn parse_deps(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let pos: u64 = 0u64
+    let going: bool = true
+    while going {
+        let dep_at = try {
+            std.text.find_from(text, "Dep", pos)?
+        } catch {
+            _ => {
+                going = false
+                0u64
+            },
+        }
+        if going {
+            match find_quoted_value(text, "name:", dep_at) {
+                .Some(hit) => {
+                    out.push(hit.value)
+                    pos = hit.next
+                },
+                .None => {
+                    going = false
+                },
+            }
+        }
+    }
+    out
+}
+
+priv fn load_package(dir: str) -> Option<PackageInfo> needs { std.sys.Fs, std.sys.Stdio } {
+    let path = join_path(dir, "package.blood")
+    let text = match read_text_opt(path) {
+        .Some(t) => t,
+        .None => return .None,
+    }
+    let clean = clean_manifest(text)
+    let name = match find_quoted_value(clean, "name:", 0u64) {
+        .Some(hit) => hit.value,
+        .None => {
+            eprint("flesh: ${path}: missing package name\n")
+            return .None
+        },
+    }
+    let src = match find_quoted_value(clean, "src:", 0u64) {
+        .Some(hit) => hit.value,
+        .None => "src".clone(),
+    }
+    let deps = parse_deps(clean)
+    let unloaded = parse_string_array(clean, "unloaded:")
+    .Some(PackageInfo { name, dir: dir.clone(), src, deps, unloaded })
+}
+
+priv fn row_is_readable(entry: std.sys.DirEntry) -> bool {
+    !entry.hidden && entry.name != "." && entry.name != ".." && entry.name != "build"
+}
+
+priv fn scan_package_dirs(dir: str, mut out: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            eprint("flesh: cannot list ${dir}\n")
+            return false
+        },
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry = entries[i]
+        if row_is_readable(entry) {
+            let path = join_path(dir, entry.name)
+            if entry.name == "package.blood" {
+                out.push(dir.clone())
+            }
+            let is_dir = match entry.kind {
+                .Dir => true,
+                _ => false,
+            }
+            if is_dir {
+                let nested_ws = join_path(path, "workspace.blood")
+                if !path_exists(nested_ws) {
+                    if !scan_package_dirs(path, mut out) {
+                        return false
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn strip_source_comment(line: str) -> str {
+    let idx = try {
+        std.text.find_from(line, "//", 0u64)?
+    } catch {
+        _ => return line.clone(),
+    }
+    line[0u64..idx].clone()
+}
+
+priv fn is_unloaded(rel: str, unloaded: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < unloaded.len() {
+        let u = unloaded[i]
+        if rel == u || std.text.starts_with(rel, "${u}/") {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn last_segment(name: str) -> str {
+    try {
+        let pair = std.text.rsplit_once(name, ".")?
+        pair.after
+    } catch {
+        _ => name.clone(),
+    }
+}
+
+priv fn entry_from_source(text: str) -> Option<EntryInfo> {
+    let ns = ""
+    let has_main = false
+    let lines = std.text.lines(text)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line = strip_source_comment(std.text.trim(lines[i]))
+        if std.text.starts_with(line, "namespace ") {
+            ns = try {
+                std.text.strip_prefix(line, "namespace ")?
+            } catch {
+                _ => "",
+            }
+            ns = std.text.trim(ns)
+        }
+        if std.text.contains(line, "pub fn main(") {
+            has_main = true
+        }
+        i += 1u64
+    }
+    if !has_main || std.text.len(ns) == 0u64 {
+        return .None
+    }
+    .Some(EntryInfo {
+        symbol: "${ns}.main",
+        out_name: last_segment(ns),
+    })
+}
+
+priv fn scan_entries_dir(
+    cur: str,
+    rel: str,
+    pkg: PackageInfo,
+    mut out: Vec<EntryInfo>,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let entries = try {
+        std.sys.Fs.list(cur)?
+    } catch {
+        std.sys.IoError { .. } => {
+            eprint("flesh: cannot list ${cur}\n")
+            return false
+        },
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry = entries[i]
+        if row_is_readable(entry) {
+            let path = join_path(cur, entry.name)
+            let child_rel = if std.text.len(rel) == 0u64 {
+                entry.name.clone()
+            } else {
+                "${rel}/${entry.name}"
+            }
+            let is_dir = match entry.kind {
+                .Dir => true,
+                _ => false,
+            }
+            if is_dir {
+                let nested_pkg = join_path(path, "package.blood")
+                if !path_exists(nested_pkg) {
+                    if !scan_entries_dir(path, child_rel, pkg, mut out) {
+                        return false
+                    }
+                }
+            } else if std.text.ends_with(entry.name, ".blood") {
+                if !is_unloaded(child_rel, pkg.unloaded) {
+                    match read_text_opt(path) {
+                        .Some(text) => {
+                            match entry_from_source(text) {
+                                .Some(entry_info) => out.push(entry_info),
+                                .None => {}
+                            }
+                        },
+                        .None => return false,
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn discover_entries(pkg: PackageInfo) -> Option<Vec<EntryInfo>> needs { std.sys.Fs, std.sys.Stdio } {
+    let root = if pkg.src == "." {
+        pkg.dir.clone()
+    } else {
+        join_path(pkg.dir, pkg.src)
+    }
+    let start_rel = if pkg.src == "." { "" } else { pkg.src };
+    let out = Vec.new<EntryInfo>()
+    if !scan_entries_dir(root, start_rel, pkg, mut out) {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn package_index(packages: Vec<PackageInfo>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < packages.len() {
+        if packages[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn name_in_list(names: Vec<str>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn topo_order(packages: Vec<PackageInfo>) -> Option<Vec<u64>> needs { std.sys.Stdio } {
+    let n = packages.len()
+    let order = Vec.new<u64>()
+    let done = Vec.new<str>()
+    let progressing: bool = true
+    while progressing && order.len() < n {
+        progressing = false
+        let i: u64 = 0u64
+        while i < n {
+            if !name_in_list(done, packages[i].name) {
+                let ready = true
+                let d: u64 = 0u64
+                while d < packages[i].deps.len() {
+                    let dep = packages[i].deps[d]
+                    if package_index(packages, dep) is .Some(_) && !name_in_list(done, dep) {
+                        ready = false
+                    }
+                    d += 1u64
+                }
+                if ready {
+                    done.push(packages[i].name.clone())
+                    order.push(i)
+                    progressing = true
+                }
+            }
+            i += 1u64
+        }
+    }
+    if order.len() != n {
+        eprint("flesh: dependency cycle among workspace packages\n")
+        return .None
+    }
+    .Some(order)
+}
+
+pub fn load_packages(base: str) -> Option<Vec<PackageInfo>> needs { std.sys.Fs, std.sys.Stdio } {
+    if !path_exists(base) {
+        eprint("flesh: directory not found: ${base}\n")
+        return .None
+    }
+    let dirs = Vec.new<str>()
+    if !scan_package_dirs(base, mut dirs) {
+        return .None
+    }
+    if dirs.len() == 0u64 {
+        eprint("flesh: no package.blood found under ${base}\n")
+        return .None
+    }
+    let packages = Vec.new<PackageInfo>()
+    let di: u64 = 0u64
+    while di < dirs.len() {
+        match load_package(dirs[di]) {
+            .Some(p) => packages.push(p),
+            .None => return .None,
+        }
+        di += 1u64
+    }
+    .Some(packages)
+}
+
+pub fn collect_run_targets(base: str) -> Vec<RunTarget> needs { std.sys.Fs, std.sys.Stdio } {
+    let out = Vec.new<RunTarget>()
+    let packages = match load_packages(base) {
+        .Some(p) => p,
+        .None => return out,
+    }
+    let i: u64 = 0u64
+    while i < packages.len() {
+        let pkg = packages[i]
+        match discover_entries(pkg) {
+            .Some(entries) => {
+                let j: u64 = 0u64
+                while j < entries.len() {
+                    out.push(RunTarget {
+                        package: pkg.name.clone(),
+                        name: entries[j].out_name.clone(),
+                        symbol: entries[j].symbol.clone(),
+                    })
+                    j += 1u64
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn find_workspace_root() -> str needs { std.sys.Fs } {
+    let cwd = try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        _ => return ".".clone(),
+    }
+    let cur = cwd
+    let going: bool = true
+    while going {
+        if path_exists(join_path(cur, "workspace.blood")) {
+            return cur
+        }
+        match parent_dir(cur) {
+            .Some(p) => cur = p,
+            .None => going = false,
+        }
+    }
+    ".".clone()
+}
+
+priv fn run_blood(args: Vec<str>, cwd: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.Command {
+        program: "blood",
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: std.Option.None,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: 0u64,
+        raw_win_args: std.Option.None,
+    }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.Nonzero { .. } => false,
+        std.sys.IoError { .. } => {
+            eprint("flesh: failed to execute `blood` (is it on PATH?)\n")
+            false
+        },
+    }
+}
+
+priv fn generate_all(packages: Vec<PackageInfo>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let i: u64 = 0u64
+    while i < packages.len() {
+        let pkg = packages[i]
+        let messages = join_path(pkg.dir, "messages")
+        if path_exists(messages) {
+            let out = join_path(pkg.dir, "build/generated")
+            if path_exists(out) {
+                let removed = try {
+                    std.sys.Fs.remove_tree(out)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => {
+                        eprint("flesh: cannot clear ${out}\n")
+                        false
+                    },
+                }
+                if !removed {
+                    return false
+                }
+            }
+            if pulsec.compile(pkg.name, messages, out) != 0u8 {
+                eprint("flesh: message generation failed for package ${pkg.name}\n")
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn build_packages(
+    packages: Vec<PackageInfo>,
+    order: Vec<u64>,
+    base: str,
+    extra: Vec<str>,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let idx = order[oi]
+        let pkg = packages[idx]
+        let entries = match discover_entries(pkg) {
+            .Some(e) => e,
+            .None => return false,
+        }
+        if entries.len() == 0u64 {
+            let args: Vec<str> = ["check".clone()]
+            if !run_blood(args, pkg.dir) {
+                return false
+            }
+            say("${green("OK")} checked ${bold(pkg.name)} ${dim("(no executable entries)")}\n")
+        } else {
+            let out_dir = join_path(pkg.dir, "build")
+            let made = try {
+                std.sys.Fs.make_dir_all(out_dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => {
+                    eprint("flesh: cannot create ${out_dir}\n")
+                    false
+                },
+            }
+            if !made {
+                return false
+            }
+            let ei: u64 = 0u64
+            while ei < entries.len() {
+                let e = entries[ei]
+                let target = join_path("build", e.out_name)
+                let args = Vec.new<str>()
+                args.push("build".clone())
+                args.push(e.symbol.clone())
+                args.push("-o".clone())
+                args.push(target.clone())
+                let x: u64 = 0u64
+                while x < extra.len() {
+                    args.push(extra[x].clone())
+                    x += 1u64
+                }
+                if !run_blood(args, pkg.dir) {
+                    eprint("${red("ERROR")} build failed for ${e.symbol}\n")
+                    return false
+                }
+                say("${green("OK")} built ${bold(e.symbol)} ${dim("->")} ${pkg.dir}/${target}\n")
+                ei += 1u64
+            }
+        }
+        oi += 1u64
+    }
+    true
+}
+
+priv fn check_or_test(
+    packages: Vec<PackageInfo>,
+    order: Vec<u64>,
+    base: str,
+    command: str,
+    extra: Vec<str>,
+) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let workspace_file = join_path(base, "workspace.blood")
+    if path_exists(workspace_file) {
+        let args = Vec.new<str>()
+        args.push(command.clone())
+        let x: u64 = 0u64
+        while x < extra.len() {
+            args.push(extra[x].clone())
+            x += 1u64
+        }
+        return run_blood(args, base)
+    }
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        let idx = order[oi]
+        let pkg = packages[idx]
+        let args = Vec.new<str>()
+        args.push(command.clone())
+        let x: u64 = 0u64
+        while x < extra.len() {
+            args.push(extra[x].clone())
+            x += 1u64
+        }
+        if !run_blood(args, pkg.dir) {
+            return false
+        }
+        oi += 1u64
+    }
+    true
+}
+
+priv fn usage() needs { std.sys.Stdio } {
+    eprint("${bold(cyan("flesh"))} ${dim("- Flesh workspace CLI")}\n")
+    eprint("\n${bold("Build")}\n")
+    eprint("  ${cyan("flesh build")} [DIR] [blood build flags...]\n")
+    eprint("  ${cyan("flesh check")} [DIR] [blood check flags...]\n")
+    eprint("  ${cyan("flesh test")}  [DIR] [blood test flags...]\n")
+    eprint("  ${cyan("flesh run")}   [blood run flags...] <package> <node> [-- args...]\n")
+    eprint("\n${bold("Inspect")}\n")
+    eprint("  ${cyan("flesh list")}  [DIR]              Flesh packages under DIR\n")
+    eprint("  ${cyan("flesh pulse list")} [DIR]        Pulse messages in packages\n")
+    eprint("  ${cyan("flesh pulse show")} <Message>    show one Pulse definition/schema\n")
+    eprint("  ${cyan("flesh node list")} [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh node info")} <name|id> [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh topic list")} [DIR] [--timeout-ms N]  active topics only\n")
+    eprint("  ${cyan("flesh topic info")} <topic> [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh topic pub")} <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT]\n")
+    eprint("  ${cyan("flesh topic echo")} <topic> [--once|--count N] [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh topic hz")} <topic> [--count N] [--timeout-ms N]\n")
+    eprint("\n${bold("Other")}\n")
+    eprint("  ${cyan("flesh help")}\n")
+    eprint("\n${dim("DIR defaults to `.`; packages are found recursively via package.blood.")}\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let argv = std.os.args()
+    let command = "build"
+    let base = "."
+    let extra = Vec.new<str>()
+    if argv.len() > 0u64 {
+        command = argv[0].clone()
+    }
+    if command == "help" || command == "--help" || command == "-h" {
+        usage()
+        return 0u8
+    }
+    if command != "build" && command != "check" && command != "test" && command != "run"
+        && command != "list" && command != "pulse" && command != "topic" && command != "node"
+        && command != "completion" && command != "__complete"
+    {
+        eprint("flesh: unknown command '${command}'\n")
+        usage()
+        return 2u8
+    }
+    if command == "list" || command == "pulse" || command == "topic" || command == "node"
+        || command == "completion" || command == "__complete"
+    {
+        let sub_argv = Vec.new<str>()
+        let si: u64 = 1u64
+        while si < argv.len() {
+            sub_argv.push(argv[si].clone())
+            si += 1u64
+        }
+        if command == "list" {
+            return cmd_list(sub_argv)
+        }
+        if command == "pulse" {
+            return cmd_pulse(sub_argv)
+        }
+        if command == "topic" {
+            return cmd_topic(sub_argv)
+        }
+        if command == "node" {
+            return cmd_node(sub_argv)
+        }
+        if command == "completion" {
+            return cmd_completion(sub_argv)
+        }
+        return cmd_complete(sub_argv)
+    }
+    if command == "run" {
+        if argv.len() < 2u64 {
+            eprint("${red("error:")} usage: flesh run [blood run flags...] <package> <node> [-- args...]\n")
+            return 2u8
+        }
+        let blood_opts = Vec.new<str>()
+        let prog_args = Vec.new<str>()
+        let pkg_arg = ""
+        let node_arg = ""
+        let legacy_entry = ""
+        let collecting: bool = false
+        let ri: u64 = 1u64
+        while ri < argv.len() {
+            let a = argv[ri]
+            if collecting {
+                if a == "--" && prog_args.len() == 0u64 {
+                    // optional separator between node and its arguments
+                } else {
+                    prog_args.push(a.clone())
+                }
+                ri += 1u64
+            } else if a == "-h" || a == "--help" {
+                eprint("usage: flesh run [blood run flags...] <package> <node> [-- args...]\n")
+                eprint("  e.g. flesh run talker_listener listener\n")
+                eprint("       flesh run talker_listener talker --count 5\n")
+                return 0u8
+            } else if a == "--dev" || a == "--release" || a == "--symbols" || a == "--offline" {
+                blood_opts.push(a.clone())
+                ri += 1u64
+            } else if a == "--target" {
+                if ri + 1u64 >= argv.len() {
+                    eprint("${red("error:")} --target requires a value\n")
+                    return 2u8
+                }
+                blood_opts.push(a.clone())
+                blood_opts.push(argv[ri + 1u64].clone())
+                ri += 2u64
+            } else if std.text.starts_with(a, "-") {
+                eprint("${red("error:")} unknown run option '${a}'\n")
+                return 2u8
+            } else if std.text.len(pkg_arg) == 0u64 {
+                if std.text.contains(a, ".") {
+                    legacy_entry = a.clone()
+                    collecting = true
+                    ri += 1u64
+                } else {
+                    pkg_arg = a.clone()
+                    ri += 1u64
+                }
+            } else if std.text.len(node_arg) == 0u64 {
+                node_arg = a.clone()
+                collecting = true
+                ri += 1u64
+            } else {
+                ri += 1u64
+            }
+        }
+        if std.text.len(legacy_entry) == 0u64 && (std.text.len(pkg_arg) == 0u64 || std.text.len(node_arg) == 0u64) {
+            eprint("${red("error:")} usage: flesh run [blood run flags...] <package> <node> [-- args...]\n")
+            return 2u8
+        }
+        let ws = find_workspace_root()
+        let dirs = Vec.new<str>()
+        if !scan_package_dirs(ws, mut dirs) {
+            return 1u8
+        }
+        let packages = Vec.new<PackageInfo>()
+        let di: u64 = 0u64
+        while di < dirs.len() {
+            match load_package(dirs[di]) {
+                .Some(p) => packages.push(p),
+                .None => return 1u8,
+            }
+            di += 1u64
+        }
+        let entry_symbol = legacy_entry.clone()
+        if std.text.len(entry_symbol) == 0u64 {
+            let pkg_found: bool = false
+            let pi: u64 = 0u64
+            while pi < packages.len() {
+                let pkg = packages[pi]
+                if pkg.name == pkg_arg {
+                    pkg_found = true
+                    match discover_entries(pkg) {
+                        .Some(entries) => {
+                            let single = entries.len() == 1u64
+                            let ei: u64 = 0u64
+                            while ei < entries.len() {
+                                let e = entries[ei]
+                                if e.out_name == node_arg || e.symbol == node_arg
+                                    || e.symbol == "${pkg_arg}.${node_arg}.main"
+                                    || (node_arg == "main" && single)
+                                {
+                                    entry_symbol = e.symbol.clone()
+                                }
+                                ei += 1u64
+                            }
+                        },
+                        .None => return 1u8,
+                    }
+                }
+                pi += 1u64
+            }
+            if !pkg_found {
+                eprint("${red("error:")} package not found: ${pkg_arg}\n")
+                eprint("  run `${cyan("flesh list")}` to see available packages\n")
+                return 1u8
+            }
+            if std.text.len(entry_symbol) == 0u64 {
+                eprint("${red("error:")} node '${node_arg}' not found in package '${pkg_arg}'\n")
+                let targets = collect_run_targets(ws)
+                let ti: u64 = 0u64
+                while ti < targets.len() {
+                    if targets[ti].package == pkg_arg {
+                        eprint("  available: ${targets[ti].name}\n")
+                    }
+                    ti += 1u64
+                }
+                return 1u8
+            }
+        }
+        if !generate_all(packages) {
+            return 1u8
+        }
+        let run_args = Vec.new<str>()
+        run_args.push("run".clone())
+        let oi: u64 = 0u64
+        while oi < blood_opts.len() {
+            run_args.push(blood_opts[oi].clone())
+            oi += 1u64
+        }
+        run_args.push(entry_symbol)
+        if prog_args.len() > 0u64 {
+            run_args.push("--".clone())
+            let ai: u64 = 0u64
+            while ai < prog_args.len() {
+                run_args.push(prog_args[ai].clone())
+                ai += 1u64
+            }
+        }
+        if run_blood(run_args, ".") {
+            0u8
+        } else {
+            1u8
+        }
+    } else {
+        let i: u64 = 1u64
+        while i < argv.len() {
+            let a = argv[i]
+            if i == 1u64 && !std.text.starts_with(a, "-") {
+                base = a.clone()
+            } else if a == "-h" || a == "--help" {
+                usage()
+                return 0u8
+            } else {
+                extra.push(a.clone())
+            }
+            i += 1u64
+        }
+        if !path_exists(base) {
+            eprint("flesh: directory not found: ${base}\n")
+            return 1u8
+        }
+        let dirs = Vec.new<str>()
+        if !scan_package_dirs(base, mut dirs) {
+            return 1u8
+        }
+        if dirs.len() == 0u64 {
+            eprint("flesh: no package.blood found under ${base}\n")
+            return 1u8
+        }
+        let packages = Vec.new<PackageInfo>()
+        let di: u64 = 0u64
+        while di < dirs.len() {
+            match load_package(dirs[di]) {
+                .Some(p) => packages.push(p),
+                .None => return 1u8,
+            }
+            di += 1u64
+        }
+        let order = match topo_order(packages) {
+            .Some(o) => o,
+            .None => return 1u8,
+        }
+        if !generate_all(packages) {
+            return 1u8
+        }
+        let ok = if command == "build" {
+            build_packages(packages, order, base, extra)
+        } else {
+            check_or_test(packages, order, base, command, extra)
+        }
+        if ok {
+            0u8
+        } else {
+            1u8
+        }
+    }
+}

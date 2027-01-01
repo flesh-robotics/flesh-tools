@@ -1,0 +1,1235 @@
+/// Runtime topic tools: wire framing, pub, echo and hz.
+namespace flesh
+
+priv const CLIENT_ROBOT_ID: u64 = 0xF1E5_0000_0000_0001u64;
+priv const DEV_DISCOVERY_PORT: u16 = 7401u16;
+priv const HEADER_BYTES: u64 = 52u64;
+priv const MAX_CONTROL_PAYLOAD: u64 = 1024u64;
+
+priv fn client_id() -> u64 needs { std.sys.Process } {
+    0xF1E5_0000_0000_0000u64 | std.sys.Process.pid().to_u64()
+}
+
+priv struct FrameMeta {
+    lane_tag: u8,
+    sender_id: u64,
+    topic_id: u32,
+    schema_id: u64,
+    seq: u64,
+    payload_len: u64,
+}
+
+priv fn push_varint(mut out: Vec<u8>, value: u64) {
+    let x = value
+    let going: bool = true
+    while going {
+        let b = (x & 0x7Fu64).to_u8()
+        x = x >> 7u64
+        if x == 0u64 {
+            out.push_byte(b)
+            going = false
+        } else {
+            out.push_byte(b | 0x80u8)
+        }
+    }
+}
+
+priv fn push_zigzag(mut out: Vec<u8>, value: i64) {
+    let z: u64 = if value >= 0i64 {
+        value.to_u64() << 1u64
+    } else {
+        ((0i64 - value).to_u64() << 1u64) - 1u64
+    }
+    push_varint(mut out, z)
+}
+
+priv fn read_varint(data: [u8], pos: u64) -> Option<(u64, u64)> {
+    let i = pos
+    let shift: u64 = 0u64
+    let value: u64 = 0u64
+    let steps: u64 = 0u64
+    while i < data.len() && steps < 10u64 {
+        let b = data[i]
+        let low = (b & 0x7Fu8).to_u64()
+        if shift >= 64u64 {
+            return .None
+        }
+        if shift == 63u64 && low > 1u64 {
+            return .None
+        }
+        value = value | (low << shift)
+        i += 1u64
+        steps += 1u64
+        if (b & 0x80u8) == 0u8 {
+            return .Some((value, i))
+        }
+        shift += 7u64
+    }
+    .None
+}
+
+priv fn frame_checksum(prefix: [u8], payload: [u8]) -> u32 {
+    let acc = std.hash.crc32_from(0u32, prefix)
+    std.hash.crc32_from(acc, payload)
+}
+
+priv fn encode_control_frame(
+    lane_tag: u8,
+    sender_id: u64,
+    topic_id: u32,
+    schema_id: u64,
+    seq: u64,
+    send_ts_ns: u64,
+    payload: [u8],
+) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(64u64 + payload.len())
+    out.push_byte(0x46u8)
+    out.push_byte(0x4Cu8)
+    out.push_byte(0x53u8)
+    out.push_byte(0x48u8)
+    out.push_byte(1u8)
+    out.push_byte(1u8)
+    out.push_byte(lane_tag)
+    out.push_byte(0u8)
+    out.push_u64_le(sender_id)
+    out.push_u32_le(topic_id)
+    out.push_u64_le(schema_id)
+    out.push_u64_le(seq)
+    out.push_u64_le(send_ts_ns)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_u32_le(0u32)
+    out.push_bytes(payload)
+    let view = out.view_of()
+    let crc = frame_checksum(view[5u64..48u64], view[52u64..])
+    out.put_u32_le(48u64, crc)
+    out
+}
+
+priv fn decode_control_frame(data: [u8]) -> Option<FrameMeta> {
+    if data.len() < HEADER_BYTES {
+        return .None
+    }
+    if data[0] != 0x46u8 || data[1] != 0x4Cu8 || data[2] != 0x53u8 || data[3] != 0x48u8 {
+        return .None
+    }
+    if data[4] != 1u8 || data[5] != 1u8 {
+        return .None
+    }
+    let lane_tag = data[6]
+    if lane_tag != 1u8 && lane_tag != 2u8 {
+        return .None
+    }
+    let sender_id = std.bytes.load_u64_le(data, 8u64)
+    let topic_id = std.bytes.load_u32_le(data, 16u64)
+    let schema_id = std.bytes.load_u64_le(data, 20u64)
+    let seq = std.bytes.load_u64_le(data, 28u64)
+    let send_ts = std.bytes.load_u64_le(data, 36u64)
+    let payload_len = std.bytes.load_u32_le(data, 44u64).to_u64()
+    let checksum = std.bytes.load_u32_le(data, 48u64)
+    if payload_len > MAX_CONTROL_PAYLOAD {
+        return .None
+    }
+    if data.len() != HEADER_BYTES + payload_len {
+        return .None
+    }
+    let payload = data[HEADER_BYTES..]
+    let crc = frame_checksum(data[5u64..48u64], payload)
+    if crc != checksum {
+        return .None
+    }
+    let _ = send_ts
+    .Some(FrameMeta {
+        lane_tag,
+        sender_id,
+        topic_id,
+        schema_id,
+        seq,
+        payload_len,
+    })
+}
+
+priv fn multicast_addr() -> std.sys.SocketAddr {
+    let group = std.sys.Ipv4Addr.from_octets([239u8, 255u8, 77u8, 77u8])
+    std.sys.SocketAddr.v4(group, DEV_DISCOVERY_PORT)
+}
+
+priv fn encode_beacon(kind: u8, robot_id: u64, control_port: u16, bulk_port: u16) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(18u64)
+    out.push_byte(0x46u8)
+    out.push_byte(0x4Cu8)
+    out.push_byte(0x42u8)
+    out.push_byte(0x45u8)
+    out.push_byte(1u8)
+    out.push_byte(kind)
+    out.push_u64_le(robot_id)
+    out.push_u16_le(control_port)
+    out.push_u16_le(bulk_port)
+    out
+}
+
+priv fn send_beacon(fd: std.os.Fd, kind: u8, control_port: u16) -> bool needs { std.sys.Net, std.sys.Process } {
+    let packet = encode_beacon(kind, client_id(), control_port, 0u16)
+    try {
+        let _ = std.sys.Net.send_to(fd, multicast_addr(), packet.view_of())?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn bind_reusable_udp(port: u16) -> Option<std.os.Fd> needs { std.sys.Net, std.os.Libc } {
+    let sock = try {
+        std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?
+    } catch {
+        _ => return .None,
+    }
+    let raw = std.os.into_raw(move sock)
+    let fd = std.os.from_raw(raw)
+    let one = std.os.SockOpt { value: 1 }
+    let opt_ok = try {
+        std.os.Libc.setsockopt(raw, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, one, 4u32)?
+        0i32
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        },
+    }
+    let _ = opt_ok
+    let opt_ok2 = try {
+        std.os.Libc.setsockopt(raw, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, one, 4u32)?
+        0i32
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        },
+    }
+    let _ = opt_ok2
+    let bound = try {
+        std.sys.Net.bind(fd, std.sys.SocketAddr.unspecified(port))?
+        true
+    } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        },
+    }
+    if !bound {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    .Some(fd)
+}
+
+priv fn parse_peer_spec(spec: str) -> Option<std.sys.SocketAddr> {
+    let parts = std.text.split(spec, ":")
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let host = std.text.trim(parts[0])
+    let port_u = try {
+        std.num.parse_u64(std.text.trim(parts[1]))?
+    } catch {
+        _ => return .None,
+    }
+    if port_u > 65535u64 {
+        return .None
+    }
+    let port = port_u.to_u16()
+    if host == "localhost" {
+        return .Some(std.sys.SocketAddr.localhost(port))
+    }
+    try {
+        .Some(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn add_peer_unique(mut peers: Vec<std.sys.SocketAddr>, addr: std.sys.SocketAddr) {
+    let text = addr.text()
+    let i: u64 = 0u64
+    while i < peers.len() {
+        if peers[i].text() == text {
+            return
+        }
+        i += 1u64
+    }
+    peers.push(addr)
+}
+
+priv fn collect_env_peers(mut peers: Vec<std.sys.SocketAddr>) needs { std.sys.Env } {
+    let raw = match std.sys.Env.var_non_empty("FLESH_PEERS") {
+        .Some(s) => s,
+        .None => return,
+    }
+    let entries = std.text.split(raw, ";")
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry = std.text.trim(entries[i])
+        if std.text.len(entry) > 0u64 {
+            match parse_peer_spec(entry) {
+                .Some(a) => add_peer_unique(mut peers, a),
+                .None => {},
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn discover_peers(timeout_ms: u64) -> Vec<std.sys.SocketAddr> needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.os.Libc,
+    std.sys.Stdio,
+} {
+    let out = Vec.new<std.sys.SocketAddr>()
+    let sock_opt = bind_reusable_udp(DEV_DISCOVERY_PORT)
+    let fd = match sock_opt {
+        .Some(f) => f,
+        .None => {
+            eprint("flesh: could not open discovery socket on UDP ${DEV_DISCOVERY_PORT}\n")
+            return out
+        },
+    }
+    let group = std.sys.Ipv4Addr.from_octets([239u8, 255u8, 77u8, 77u8])
+    let joined = try {
+        std.sys.Net.join_multicast_v4(fd, group, std.sys.Ipv4Addr.UNSPECIFIED)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !joined {
+        std.sys.Net.close_quiet(move fd)
+        eprint("flesh: could not join discovery multicast group\n")
+        return out
+    }
+    let nb = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !nb {
+        std.sys.Net.close_quiet(move fd)
+        return out
+    }
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    let going: bool = true
+    while going && std.perf.now_ns() < deadline {
+        buf.clear()
+        let got: Option<std.sys.DatagramInfo> = try {
+            .Some(std.sys.Net.recv_from(fd, mut buf, 64u64)?)
+        } catch {
+            _ => .None,
+        }
+        match got {
+            .Some(info) => {
+                let data = buf.view_of()
+                if info.len >= 18u64 && data[0] == 0x46u8 && data[1] == 0x4Cu8
+                    && data[2] == 0x42u8 && data[3] == 0x45u8 && data[4] == 1u8 && data[5] == 1u8
+                {
+                    let control_port = std.bytes.load_u16_le(data, 14u64)
+                    if control_port != 0u16 {
+                        match info.addr {
+                            .V4 { ip, .. } => {
+                                add_peer_unique(mut out, std.sys.SocketAddr.v4(ip, control_port))
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            },
+            .None => {
+                std.time.sleep(std.time.millis(5))
+            },
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    out
+}
+
+priv fn find_pulse_by_schema(pulses: Vec<PulseInfo>, schema_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < pulses.len() {
+        if pulses[i].schema_id == schema_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_pulse_by_full(pulses: Vec<PulseInfo>, full: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < pulses.len() {
+        if "${pulses[i].package}.${pulses[i].name}" == full {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn encode_value_into(
+    ty: str,
+    cur: std.json.Cursor,
+    ns: str,
+    pulses: Vec<PulseInfo>,
+    mut out: Vec<u8>,
+) -> bool fails { std.json.Bad } {
+    if ty == "bool" {
+        let v = cur.as_bool()?
+        out.push_byte(if v { 1u8 } else { 0u8 })
+        return true
+    }
+    if ty == "u8" {
+        let v = cur.as_u64()?
+        if v > 255u64 {
+            return false
+        }
+        out.push_byte(v.to_u8())
+        return true
+    }
+    if ty == "u16" {
+        let v = cur.as_u64()?
+        if v > 65535u64 {
+            return false
+        }
+        push_varint(mut out, v)
+        return true
+    }
+    if ty == "u32" {
+        let v = cur.as_u64()?
+        if v > 4_294_967_295u64 {
+            return false
+        }
+        push_varint(mut out, v)
+        return true
+    }
+    if ty == "u64" {
+        let v = cur.as_u64()?
+        push_varint(mut out, v)
+        return true
+    }
+    if ty == "i8" {
+        let v = cur.as_i64()?
+        if v < -128i64 || v > 127i64 {
+            return false
+        }
+        push_zigzag(mut out, v)
+        return true
+    }
+    if ty == "i16" {
+        let v = cur.as_i64()?
+        if v < -32768i64 || v > 32767i64 {
+            return false
+        }
+        push_zigzag(mut out, v)
+        return true
+    }
+    if ty == "i32" {
+        let v = cur.as_i64()?
+        if v < -2_147_483_648i64 || v > 2_147_483_647i64 {
+            return false
+        }
+        push_zigzag(mut out, v)
+        return true
+    }
+    if ty == "i64" {
+        let v = cur.as_i64()?
+        push_zigzag(mut out, v)
+        return true
+    }
+    if ty == "f32" {
+        let v = cur.as_f64()?.to_f32()
+        out.push_u32_le(std.f32.to_bits(v))
+        return true
+    }
+    if ty == "f64" {
+        let v = cur.as_f64()?
+        out.push_u64_le(std.f64.to_bits(v))
+        return true
+    }
+    if ty == "str" {
+        let s = cur.as_str()?
+        let bs = std.bytes.of_str(s)
+        let data = bs.view_of()
+        push_varint(mut out, data.len())
+        out.push_bytes(data)
+        return true
+    }
+    if std.text.starts_with(ty, "Vec<") && std.text.ends_with(ty, ">") {
+        let inner = ty[4u64..std.text.len(ty) - 1u64].clone()
+        let tmp = Vec.with_capacity_u8(64u64)
+        let count: u64 = 0u64
+        let scanner = cur
+        let scanning: bool = true
+        while scanning {
+            match scanner.next_elem()? {
+                .Some(elem) => {
+                    if !encode_value_into(inner, elem, ns, pulses, mut tmp)? {
+                        return false
+                    }
+                    count += 1u64
+                },
+                .None => {
+                    scanning = false
+                },
+            }
+        }
+        push_varint(mut out, count)
+        out.push_bytes(tmp.view_of())
+        return true
+    }
+    let idx = match find_pulse_by_full(pulses, "${ns}.${ty}") {
+        .Some(i) => i,
+        .None => return false,
+    }
+    let nested = pulses[idx]
+    encode_message_into(nested, cur, pulses, mut out)?
+}
+
+priv fn encode_message_into(
+    spec: PulseInfo,
+    cur: std.json.Cursor,
+    pulses: Vec<PulseInfo>,
+    mut out: Vec<u8>,
+) -> bool fails { std.json.Bad } {
+    let i: u64 = 0u64
+    while i < spec.fields.len() {
+        let f = spec.fields[i]
+        let fc = cur.field(f.name)?
+        if !encode_value_into(f.ty, fc, spec.package, pulses, mut out)? {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn encode_json_message(
+    spec: PulseInfo,
+    json_text: str,
+    pulses: Vec<PulseInfo>,
+) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    let json_bytes = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(json_bytes.view_of())
+    let out = Vec.with_capacity_u8(128u64)
+    let ok = try {
+        encode_message_into(spec, cur, pulses, mut out)?
+    } catch {
+        std.json.Bad { .. } => {
+            eprint("flesh: invalid JSON message value\n")
+            false
+        },
+    }
+    if ok {
+        .Some(out)
+    } else {
+        eprint("flesh: message JSON does not match ${spec.name}\n")
+        .None
+    }
+}
+
+priv fn decode_value(
+    ty: str,
+    data: [u8],
+    pos: u64,
+    ns: str,
+    pulses: Vec<PulseInfo>,
+) -> Option<(str, u64)> needs { std.sys.Stdio } {
+    if ty == "bool" {
+        if pos >= data.len() {
+            return .None
+        }
+        let b = data[pos]
+        if b == 0u8 {
+            return .Some(("false".clone(), pos + 1u64))
+        }
+        if b == 1u8 {
+            return .Some(("true".clone(), pos + 1u64))
+        }
+        return .None
+    }
+    if ty == "u8" {
+        if pos >= data.len() {
+            return .None
+        }
+        let v = data[pos]
+        return .Some(("$v", pos + 1u64))
+    }
+    if ty == "u16" || ty == "u32" || ty == "u64" {
+        match read_varint(data, pos) {
+            .Some((v, next)) => return .Some(("$v", next)),
+            .None => return .None,
+        }
+    }
+    if ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" {
+        match read_varint(data, pos) {
+            .Some((z, next)) => {
+                let v: i64 = if z % 2u64 == 0u64 {
+                    (z / 2u64).to_i64()
+                } else {
+                    -(((z / 2u64) + 1u64).to_i64())
+                }
+                return .Some(("$v", next))
+            },
+            .None => return .None,
+        }
+    }
+    if ty == "f32" {
+        if pos + 4u64 > data.len() {
+            return .None
+        }
+        let bits = std.bytes.load_u32_le(data, pos)
+        let v = std.f32.from_bits(bits)
+        return .Some(("$v", pos + 4u64))
+    }
+    if ty == "f64" {
+        if pos + 8u64 > data.len() {
+            return .None
+        }
+        let bits = std.bytes.load_u64_le(data, pos)
+        let v = std.f64.from_bits(bits)
+        return .Some(("$v", pos + 8u64))
+    }
+    if ty == "str" {
+        match read_varint(data, pos) {
+            .None => return .None,
+            .Some((n, next)) => {
+                if n > data.len() || next + n > data.len() {
+                    return .None
+                }
+                let slice = data[next..next + n]
+                let s = try {
+                    std.bytes.to_str(slice)?
+                } catch {
+                    _ => return .None,
+                }
+                return .Some((std.json.encode(s), next + n))
+            },
+        }
+    }
+    if std.text.starts_with(ty, "Vec<") && std.text.ends_with(ty, ">") {
+        let inner = ty[4u64..std.text.len(ty) - 1u64].clone()
+        match read_varint(data, pos) {
+            .None => return .None,
+            .Some((count, next)) => {
+                if count > 1_000_000u64 {
+                    return .None
+                }
+                let out = "["
+                let cursor = next
+                let i: u64 = 0u64
+                while i < count {
+                    let item = match decode_value(inner, data, cursor, ns, pulses) {
+                        .Some(v) => v,
+                        .None => return .None,
+                    }
+                    if i > 0u64 {
+                        out.push(", ")
+                    }
+                    out.push(item.0)
+                    cursor = item.1
+                    i += 1u64
+                }
+                out.push("]")
+                return .Some((out, cursor))
+            },
+        }
+    }
+    let idx = match find_pulse_by_full(pulses, "${ns}.${ty}") {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let nested = pulses[idx]
+    decode_message_value(nested, data, pos, pulses)
+}
+
+priv fn decode_message_value(
+    spec: PulseInfo,
+    data: [u8],
+    pos: u64,
+    pulses: Vec<PulseInfo>,
+) -> Option<(str, u64)> needs { std.sys.Stdio } {
+    let out = "{ "
+    let cursor = pos
+    let i: u64 = 0u64
+    while i < spec.fields.len() {
+        let f = spec.fields[i]
+        let item = match decode_value(f.ty, data, cursor, spec.package, pulses) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(bold(cyan(f.name)))
+        out.push(": ")
+        out.push(item.0)
+        cursor = item.1
+        i += 1u64
+    }
+    out.push(" }")
+    .Some((out, cursor))
+}
+
+priv fn decode_message_lines(
+    spec: PulseInfo,
+    data: [u8],
+    pulses: Vec<PulseInfo>,
+) -> Option<str> needs { std.sys.Stdio } {
+    let out = ""
+    let cursor: u64 = 0u64
+    let i: u64 = 0u64
+    while i < spec.fields.len() {
+        let f = spec.fields[i]
+        let item = match decode_value(f.ty, data, cursor, spec.package, pulses) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        out.push(bold(cyan(f.name)))
+        out.push(": ")
+        out.push(item.0)
+        out.push("\n")
+        cursor = item.1
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn cmd_topic_pub(argv: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.os.Libc,
+} {
+    let topic = ""
+    let msg_name = ""
+    let json_text = ""
+    let rate: f64 = 1.0f64
+    let count: u64 = 1u64
+    let lane_opt = ""
+    let discovery_ms: u64 = 1300u64
+    let peers = Vec.new<std.sys.SocketAddr>()
+    let positionals: u64 = 0u64
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" {
+            eprint("usage: flesh topic pub <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT] [--discovery-ms N]\n")
+            return 0u8
+        } else if a == "--rate" || a == "--count" || a == "--lane" || a == "--peer" || a == "--discovery-ms" {
+            if i + 1u64 >= argv.len() {
+                eprint("flesh: ${a} requires a value\n")
+                return 2u8
+            }
+            let value = argv[i + 1u64]
+            if a == "--rate" {
+                let parsed = try {
+                    std.num.parse_f64(value)?
+                } catch {
+                    _ => {
+                        eprint("flesh: bad rate '${value}'\n")
+                        return 2u8
+                    },
+                }
+                rate = parsed
+            } else if a == "--count" {
+                let parsed = try {
+                    std.num.parse_u64(value)?
+                } catch {
+                    _ => {
+                        eprint("flesh: bad count '${value}'\n")
+                        return 2u8
+                    },
+                }
+                count = parsed
+            } else if a == "--lane" {
+                lane_opt = value.clone()
+            } else if a == "--peer" {
+                match parse_peer_spec(value) {
+                    .Some(addr) => add_peer_unique(mut peers, addr),
+                    .None => {
+                        eprint("flesh: bad peer '${value}' (use HOST:PORT)\n")
+                        return 2u8
+                    },
+                }
+            } else if a == "--discovery-ms" {
+                let parsed = try {
+                    std.num.parse_u64(value)?
+                } catch {
+                    _ => {
+                        eprint("flesh: bad discovery timeout '${value}'\n")
+                        return 2u8
+                    },
+                }
+                discovery_ms = parsed
+            }
+            i += 2u64
+        } else if std.text.starts_with(a, "-") {
+            eprint("flesh: unknown option '${a}'\n")
+            return 2u8
+        } else {
+            if positionals == 0u64 {
+                topic = a.clone()
+            } else if positionals == 1u64 {
+                msg_name = a.clone()
+            } else if positionals == 2u64 {
+                json_text = a.clone()
+            } else {
+                eprint("flesh: too many arguments for topic pub\n")
+                return 2u8
+            }
+            positionals += 1u64
+            i += 1u64
+        }
+    }
+    if positionals != 3u64 {
+        eprint("usage: flesh topic pub <topic> <Message> <json> [options]\n")
+        return 2u8
+    }
+    if rate <= 0.0f64 {
+        eprint("flesh: rate must be positive\n")
+        return 2u8
+    }
+    let base = find_workspace_root()
+    let pulses = match collect_pulses(base) {
+        .Some(p) => p,
+        .None => return 1u8,
+    }
+    let topics = match collect_topics(base) {
+        .Some(t) => t,
+        .None => return 1u8,
+    }
+    let matches = Vec.new<u64>()
+    let pi: u64 = 0u64
+    while pi < pulses.len() {
+        let p = pulses[pi]
+        if msg_name == "${p.package}.${p.name}" || msg_name == p.name {
+            matches.push(pi)
+        }
+        pi += 1u64
+    }
+    if matches.len() == 0u64 {
+        eprint("flesh: pulse not found: ${msg_name}\n")
+        return 1u8
+    }
+    if matches.len() > 1u64 {
+        eprint("flesh: ambiguous pulse '${msg_name}', use Package.Message:\n")
+        let mj: u64 = 0u64
+        while mj < matches.len() {
+            let p = pulses[matches[mj]]
+            eprint("  ${p.package}.${p.name}\n")
+            mj += 1u64
+        }
+        return 1u8
+    }
+    let spec = pulses[matches[0]]
+    let lane_name = if std.text.len(lane_opt) > 0u64 {
+        lane_opt.clone()
+    } else {
+        let found = ""
+        let ti: u64 = 0u64
+        while ti < topics.len() {
+            let t = topics[ti]
+            if t.name == topic && t.kind == "pub" && std.text.len(found) == 0u64 {
+                found = t.lane.clone()
+            }
+            ti += 1u64
+        }
+        if std.text.len(found) == 0u64 { "Critical".clone() } else { found }
+    }
+    let lane_tag: u8 = 0u8
+    if std.text.eq_ignore_ascii_case(lane_name, "critical") {
+        lane_tag = 1u8
+    } else if std.text.eq_ignore_ascii_case(lane_name, "best-effort")
+        || std.text.eq_ignore_ascii_case(lane_name, "besteffort")
+        || std.text.eq_ignore_ascii_case(lane_name, "best_effort")
+    {
+        lane_tag = 2u8
+    } else if std.text.eq_ignore_ascii_case(lane_name, "bulk") {
+        eprint("flesh: topic pub supports control lanes only (critical/best-effort)\n")
+        return 2u8
+    } else {
+        eprint("flesh: unknown lane '${lane_name}'\n")
+        return 2u8
+    }
+    let payload = match encode_json_message(spec, json_text, pulses) {
+        .Some(b) => b,
+        .None => return 1u8,
+    }
+    if payload.view_of().len() > MAX_CONTROL_PAYLOAD {
+        eprint("flesh: message is larger than the 1024-byte control limit\n")
+        return 1u8
+    }
+    collect_env_peers(mut peers)
+    if peers.len() == 0u64 {
+        let discovered = discover_peers(discovery_ms)
+        let di: u64 = 0u64
+        while di < discovered.len() {
+            add_peer_unique(mut peers, discovered[di])
+            di += 1u64
+        }
+    }
+    if peers.len() == 0u64 {
+        eprint("flesh: no peers found (run a node with discovery, set FLESH_PEERS, or pass --peer HOST:PORT)\n")
+        return 1u8
+    }
+    let fd = try {
+        std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+    } catch {
+        _ => {
+            eprint("flesh: could not open UDP socket\n")
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let tid = topic_id_of_name(topic)
+    let sent: u64 = 0u64
+    let seq: u64 = 1u64
+    let running: bool = true
+    while running {
+        let ts = std.time.wall_ns().to_u64()
+        let frame = encode_control_frame(
+            lane_tag,
+            CLIENT_ROBOT_ID,
+            tid,
+            spec.schema_id,
+            seq,
+            ts,
+            payload.view_of(),
+        )
+        let fi: u64 = 0u64
+        while fi < peers.len() {
+            let sent_ok = try {
+                let _ = std.sys.Net.send_to(fd, peers[fi], frame.view_of())?
+                true
+            } catch {
+                _ => false,
+            }
+            if !sent_ok {
+                eprint("flesh: send failed to ${peers[fi].text()}\n")
+            }
+            fi += 1u64
+        }
+        sent += 1u64
+        seq += 1u64
+        if count != 0u64 && sent >= count {
+            running = false
+        } else {
+            let period_ns = (1_000_000_000.0f64 / rate).to_u64()
+            std.time.sleep(std.time.nanos(period_ns))
+        }
+    }
+    say("${green("OK")} published ${bold("${sent}")} message(s) on ${cyan(topic)}\n")
+    0u8
+}
+
+priv fn cmd_topic_echo(argv: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    let topic = ""
+    let count: u64 = 0u64
+    let timeout_ms: u64 = 0u64
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" {
+            eprint("usage: flesh topic echo <topic> [--once] [--count N] [--timeout-ms N]\n")
+            return 0u8
+        } else if a == "--once" {
+            count = 1u64
+            i += 1u64
+        } else if a == "--count" || a == "--timeout-ms" {
+            if i + 1u64 >= argv.len() {
+                eprint("flesh: ${a} requires a value\n")
+                return 2u8
+            }
+            let parsed = try {
+                std.num.parse_u64(argv[i + 1u64])?
+            } catch {
+                _ => {
+                    eprint("flesh: bad value for ${a}\n")
+                    return 2u8
+                },
+            }
+            if a == "--count" { count = parsed } else { timeout_ms = parsed }
+            i += 2u64
+        } else if std.text.starts_with(a, "-") {
+            eprint("flesh: unknown option '${a}'\n")
+            return 2u8
+        } else if std.text.len(topic) == 0u64 {
+            topic = a.clone()
+            i += 1u64
+        } else {
+            eprint("flesh: too many arguments for topic echo\n")
+            return 2u8
+        }
+    }
+    if std.text.len(topic) == 0u64 {
+        eprint("usage: flesh topic echo <topic> [--once] [--count N] [--timeout-ms N]\n")
+        return 2u8
+    }
+    let base = find_workspace_root()
+    let pulses = match collect_pulses(base) {
+        .Some(p) => p,
+        .None => return 1u8,
+    }
+    let fd = try {
+        std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+    } catch {
+        _ => {
+            eprint("flesh: could not open UDP socket\n")
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let nb = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !nb {
+        eprint("flesh: could not configure UDP socket\n")
+        return 1u8
+    }
+    let port = try {
+        std.sys.Net.local_port(fd)?
+    } catch {
+        _ => {
+            eprint("flesh: could not read local UDP port\n")
+            return 1u8
+        },
+    }
+    let tid = topic_id_of_name(topic)
+    let start = std.perf.now_ns()
+    let last_beacon: u64 = 0u64
+    let received: u64 = 0u64
+    let running: bool = true
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    while running {
+        let now = std.perf.now_ns()
+        if last_beacon == 0u64 || now >= last_beacon + 300_000_000u64 {
+            let _ = send_beacon(fd, 1u8, port)
+            last_beacon = now
+        }
+        if timeout_ms > 0u64 && now >= start + timeout_ms * 1_000_000u64 {
+            let _ = send_beacon(fd, 2u8, port)
+            eprint("flesh: timeout waiting for ${topic}\n")
+            return 1u8
+        }
+        let draining: bool = true
+        let done: bool = false
+        while draining && !done {
+            buf.clear()
+            let got: Option<std.sys.DatagramInfo> = try {
+                .Some(std.sys.Net.recv_from(fd, mut buf, 2048u64)?)
+            } catch {
+                _ => .None,
+            }
+            match got {
+                .None => {
+                    draining = false
+                },
+                .Some(info) => {
+                    let n = info.len
+                    let data = buf.view_of()
+                    if n >= HEADER_BYTES && n <= data.len() {
+                        let frame = data[0u64..n]
+                        match decode_control_frame(frame) {
+                            .Some(meta) => {
+                                if meta.topic_id == tid {
+                                    let payload = frame[HEADER_BYTES..HEADER_BYTES + meta.payload_len]
+                                    match find_pulse_by_schema(pulses, meta.schema_id) {
+                                        .Some(pidx) => {
+                                            let spec = pulses[pidx]
+                                            match decode_message_lines(spec, payload, pulses) {
+                                                .Some(text) => say(text),
+                                                .None => {
+                                                    let hex = std.text.to_hex(payload.to_vec())
+                                                    say("${yellow("raw")}: ${hex}\n")
+                                                },
+                                            }
+                                        },
+                                        .None => {
+                                            let hex = std.text.to_hex(payload.to_vec())
+                                            say("${yellow("schema")} 0x${std.text.fmt_hex_u64(meta.schema_id, 16u64)} ${yellow("raw")}: ${hex}\n")
+                                        },
+                                    }
+                                    say("${dim("---")}\n")
+                                    received += 1u64
+                                    if count > 0u64 && received >= count {
+                                        done = true
+                                        running = false
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+            }
+        }
+        if running {
+            std.time.sleep(std.time.millis(5))
+        }
+    }
+    let _ = send_beacon(fd, 2u8, port)
+    0u8
+}
+
+priv fn cmd_topic_hz(argv: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    let topic = ""
+    let count: u64 = 0u64
+    let timeout_ms: u64 = 0u64
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" {
+            eprint("usage: flesh topic hz <topic> [--count N] [--timeout-ms N]\n")
+            return 0u8
+        } else if a == "--count" || a == "--timeout-ms" {
+            if i + 1u64 >= argv.len() {
+                eprint("flesh: ${a} requires a value\n")
+                return 2u8
+            }
+            let parsed = try {
+                std.num.parse_u64(argv[i + 1u64])?
+            } catch {
+                _ => {
+                    eprint("flesh: bad value for ${a}\n")
+                    return 2u8
+                },
+            }
+            if a == "--count" { count = parsed } else { timeout_ms = parsed }
+            i += 2u64
+        } else if std.text.starts_with(a, "-") {
+            eprint("flesh: unknown option '${a}'\n")
+            return 2u8
+        } else if std.text.len(topic) == 0u64 {
+            topic = a.clone()
+            i += 1u64
+        } else {
+            eprint("flesh: too many arguments for topic hz\n")
+            return 2u8
+        }
+    }
+    if std.text.len(topic) == 0u64 {
+        eprint("usage: flesh topic hz <topic> [--count N] [--timeout-ms N]\n")
+        return 2u8
+    }
+    let fd = try {
+        std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+    } catch {
+        _ => {
+            eprint("flesh: could not open UDP socket\n")
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let nb = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !nb {
+        eprint("flesh: could not configure UDP socket\n")
+        return 1u8
+    }
+    let port = try {
+        std.sys.Net.local_port(fd)?
+    } catch {
+        _ => {
+            eprint("flesh: could not read local UDP port\n")
+            return 1u8
+        },
+    }
+    let tid = topic_id_of_name(topic)
+    let start = std.perf.now_ns()
+    let first_ns: u64 = 0u64
+    let last_beacon: u64 = 0u64
+    let received: u64 = 0u64
+    let running: bool = true
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    while running {
+        let now = std.perf.now_ns()
+        if last_beacon == 0u64 || now >= last_beacon + 300_000_000u64 {
+            let _ = send_beacon(fd, 1u8, port)
+            last_beacon = now
+        }
+        if timeout_ms > 0u64 && now >= start + timeout_ms * 1_000_000u64 {
+            let _ = send_beacon(fd, 2u8, port)
+            eprint("flesh: timeout waiting for ${topic}\n")
+            return 1u8
+        }
+        let draining: bool = true
+        while draining && running {
+            buf.clear()
+            let got: Option<std.sys.DatagramInfo> = try {
+                .Some(std.sys.Net.recv_from(fd, mut buf, 2048u64)?)
+            } catch {
+                _ => .None,
+            }
+            match got {
+                .None => {
+                    draining = false
+                },
+                .Some(info) => {
+                    let n = info.len
+                    let data = buf.view_of()
+                    if n >= HEADER_BYTES && n <= data.len() {
+                        let frame = data[0u64..n]
+                        match decode_control_frame(frame) {
+                            .Some(meta) => {
+                                if meta.topic_id == tid {
+                                    let t = std.perf.now_ns()
+                                    if received == 0u64 {
+                                        first_ns = t
+                                    }
+                                    received += 1u64
+                                    if received >= 2u64 && t > first_ns {
+                                        let elapsed = t - first_ns
+                                        let rate = ((received - 1u64).to_f64() * 1_000_000_000.0f64) / elapsed.to_f64()
+                                        let rate_s = std.text.fmt_f64_fixed(rate, 3u64)
+                                        say("average rate: ${bold(green(rate_s))} Hz ${dim("(${received} messages)")}\n")
+                                    }
+                                    if count > 0u64 && received >= count {
+                                        running = false
+                                    }
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+            }
+        }
+        if running {
+            std.time.sleep(std.time.millis(5))
+        }
+    }
+    let _ = send_beacon(fd, 2u8, port)
+    0u8
+}

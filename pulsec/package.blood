@@ -1,0 +1,5 @@
+Package {
+    name: "pulsec"
+    src: "src"
+    caps: [.Fs, .Stdio]
+}
