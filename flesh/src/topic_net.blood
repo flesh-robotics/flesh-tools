@@ -919,6 +919,7 @@ priv fn cmd_topic_pub(argv: Vec<str>) -> u8 needs {
             }
             fi += 1u64
         }
+        say("${dim("pub")} ${cyan(topic)} seq=${seq} peers=${peers.len()} bytes=${payload.view_of().len()}\n")
         sent += 1u64
         seq += 1u64
         if count != 0u64 && sent >= count {

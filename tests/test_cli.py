@@ -2372,6 +2372,9 @@ class CliTests(unittest.TestCase):
             env=env,
         )
         self.assertEqual(limited.returncode, 0, limited.stderr)
+        self.assertIn("pub chatter seq=1", limited.stdout)
+        self.assertIn("pub chatter seq=3", limited.stdout)
+        self.assertIn("peers=1", limited.stdout)
         received = 0
         try:
             while True:

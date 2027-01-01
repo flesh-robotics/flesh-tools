@@ -215,7 +215,9 @@ flesh topic hz <topic> [--count N] [--timeout-ms N]
 - `pub` encodes a Pulse JSON object using the message schema and sends
   control-plane UDP frames continuously at `--rate` (default 1 Hz) until
   interrupted, unless `--count N` limits the number of messages (`--count 1`
-  publishes once). `--lane` defaults to the lane inferred from source
+  publishes once). Each publish prints a trace line
+  `pub <topic> seq=<n> peers=<count> bytes=<payload>` and send failures are
+  reported per peer. `--lane` defaults to the lane inferred from source
   `advertise`/`subscribe` calls (or `critical`). Peers come from `--peer`,
   `FLESH_PEERS`, or discovery.
 - `echo` listens for matching topic frames, decodes known Pulse schemas, and
