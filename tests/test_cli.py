@@ -274,6 +274,7 @@ def metadata_packet(
     actions=(),
     action_activity=(),
     client_activity=(),
+    action_clients=(),
 ) -> bytes:
     out = b"FLMD" + bytes([version, 0]) + struct.pack("<Q", robot_id)
     out += _discovery_str(name)
@@ -283,21 +284,21 @@ def metadata_packet(
         out += bytes([flags, lane_tag])
         out += struct.pack("<IQ", topic_id, schema_id)
         out += _discovery_str(topic_name)
-    if version in (2, 3, 4, 5):
+    if version in (2, 3, 4, 5, 6):
         out += struct.pack("<H", len(params))
         for param_name, type_tag, value in params:
             nb = param_name.encode("utf-8")
             vb = value.encode("utf-8")
             out += struct.pack("<H", len(nb)) + bytes([type_tag]) + struct.pack("<H", len(vb))
             out += nb + vb
-    if version in (3, 4, 5):
+    if version in (3, 4, 5, 6):
         out += struct.pack("<H", len(services))
         for service_name, service_id, schema_id, type_name in services:
             nb = service_name.encode("utf-8")
             tb = type_name.encode("utf-8")
             out += struct.pack("<IQHH", service_id, schema_id, len(nb), len(tb))
             out += nb + tb
-    if version in (4, 5):
+    if version in (4, 5, 6):
         out += struct.pack("<H", len(clients))
         for client_name, service_id, schema_id, type_name in clients:
             nb = client_name.encode("utf-8")
@@ -335,7 +336,7 @@ def metadata_packet(
                 out += struct.pack(
                     "<IQQQQ", service_id, schema_id, calls, retries, last_client_id
                 )
-    if version == 5:
+    if version in (5, 6):
         out += struct.pack("<H", len(actions))
         for action_name, action_id, schema_id, type_name in actions:
             nb = action_name.encode("utf-8")
@@ -367,6 +368,13 @@ def metadata_packet(
                 timeouts,
                 inflight,
             )
+    if version == 6:
+        out += struct.pack("<H", len(action_clients))
+        for action_name, action_id, schema_id, type_name in action_clients:
+            nb = action_name.encode("utf-8")
+            tb = type_name.encode("utf-8")
+            out += struct.pack("<IQHH", action_id, schema_id, len(nb), len(tb))
+            out += nb + tb
     return out
 
 
@@ -3122,9 +3130,16 @@ class CliTests(unittest.TestCase):
                 metadata_packet(
                     501,
                     "action_server",
-                    version=5,
+                    version=6,
                     actions=[("countdown", action_id, action_schema, "demo.Countdown")],
                     action_activity=[(action_id, action_schema, 4, 6, 2, 502)],
+                ),
+                beacon_packet(502, 18411, 18412),
+                metadata_packet(
+                    502,
+                    "action_client",
+                    version=6,
+                    action_clients=[("countdown", action_id, action_schema, "demo.Countdown")],
                 ),
             ]
             with FakeDiscovery(packets):
@@ -3135,11 +3150,12 @@ class CliTests(unittest.TestCase):
                 )
                 self.assertEqual(listed.returncode, 0, listed.stderr)
                 self.assertIn("ACTION", listed.stdout)
+                self.assertIn("CLIENTS", listed.stdout)
                 self.assertIn("GOALS", listed.stdout)
                 self.assertIn("FEEDBACKS", listed.stdout)
                 self.assertRegex(
                     listed.stdout,
-                    r"countdown\s+demo\.Countdown\s+0x[0-9a-f]+\s+1\s+4\s+6\s+2",
+                    r"countdown\s+demo\.Countdown\s+0x[0-9a-f]+\s+1\s+1\s+4\s+6\s+2",
                 )
 
                 info = run_cli(
@@ -3151,7 +3167,9 @@ class CliTests(unittest.TestCase):
                 self.assertIn("goals=4", info.stdout)
                 self.assertIn("feedbacks=6", info.stdout)
                 self.assertIn("cancels=2", info.stdout)
-                self.assertIn("last_client=id=502", info.stdout)
+                self.assertIn("last_client=action_client (id=502)", info.stdout)
+                self.assertIn("Clients:", info.stdout)
+                self.assertIn("action_client", info.stdout)
 
                 called = run_cli(
                     [
@@ -3256,6 +3274,40 @@ class CliTests(unittest.TestCase):
                 self.assertIn("status: Canceled", cancelled.stdout)
                 self.assertIn("final: 0", cancelled.stdout)
                 self.assertTrue(server.saw_cancel)
+
+    def test_node_info_shows_services_and_actions_with_clients(self):
+        runtime = self.ws / "runtime"
+        runtime.mkdir()
+        service_id = fnv1a64("add_two_ints") & 0xFFFFFFFF
+        action_id = fnv1a64("fibonacci") & 0xFFFFFFFF
+        packets = [
+            beacon_packet(701, 18501, 18502),
+            metadata_packet(
+                701,
+                "combo_node",
+                version=6,
+                services=[("add_two_ints", service_id, 0x1111, "demo.AddTwoInts")],
+                clients=[("add_two_ints", service_id, 0x1111, "demo.AddTwoInts")],
+                actions=[("fibonacci", action_id, 0x2222, "demo.Fibonacci")],
+                action_clients=[("fibonacci", action_id, 0x2222, "demo.Fibonacci")],
+            ),
+        ]
+        with FakeDiscovery(packets):
+            info = run_cli(
+                ["node", "info", "combo_node", "--timeout-ms", "500"],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(info.returncode, 0, info.stderr)
+            for heading in (
+                "Service servers:",
+                "Service clients:",
+                "Action servers:",
+                "Action clients:",
+            ):
+                self.assertIn(heading, info.stdout)
+            self.assertIn("add_two_ints (demo.AddTwoInts)", info.stdout)
+            self.assertIn("fibonacci (demo.Fibonacci)", info.stdout)
 
     def test_metadata_v5_shows_service_client_counters_and_latency(self):
         runtime = self.ws / "runtime"
@@ -3994,6 +4046,34 @@ class CliTests(unittest.TestCase):
         self.assertEqual(out2.returncode, 0, out2.stderr)
         runs2 = read_blood_log(run_log)
         self.assertEqual(runs2[0]["env"]["FLESH_PARAMS"], '{"inherited":1}')
+
+        # --param is also accepted after the package/node; args after "--"
+        # are passed through literally, including literal --param tokens.
+        run_log.unlink()
+        shell_trailing = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} run app worker --childarg --param tail=9 -- --param literal
+        """
+        out3 = self.run_shell(
+            shell_trailing,
+            cwd=target,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+                "FAKE_RUN_LOG": str(run_log),
+                "FAKE_BLOOD_EXECUTABLE": "1",
+                "FLESH_PARAMS": '{"inherited":1}',
+            },
+        )
+        self.assertEqual(out3.returncode, 0, out3.stderr)
+        runs3 = read_blood_log(run_log)
+        self.assertEqual(runs3[0]["argv"], ["--childarg", "--param", "literal"])
+        self.assertEqual(
+            json.loads(runs3[0]["env"]["FLESH_PARAMS"]),
+            {"inherited": 1, "tail": 9},
+        )
 
     def test_run_param_rejects_bad_input_before_running(self):
         self.runtime = self.ws / "runtime"

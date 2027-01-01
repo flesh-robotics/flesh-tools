@@ -44,8 +44,8 @@ completion; it only generates the scripts above. Active `node info`,
 `topic info`, `param`, `service`, and `action` completion comes from live
 discovery metadata, including client-only services and actions (with a short
 local cache). `flesh param watch` observes runtime parameter changes, `flesh
-action` drives streaming actions, and live metadata v5 adds service latency/
-client counters plus action activity.
+action` drives streaming actions, and live metadata v6 adds service latency/
+client counters, action activity and active action clients.
 `flesh topic pub --quiet` suppresses per-publish trace lines. Directory
 arguments (`build`/`check`/`test`/`list`, `workspace add`, `message list`/
 `show`, and `topic list`) complete directories and keep completing into

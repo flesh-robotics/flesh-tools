@@ -1040,16 +1040,37 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         let node_arg = ""
         let legacy_entry = ""
         let collecting: bool = false
+        let pass_through: bool = false
         let ri: u64 = 1u64
         while ri < argv.len() {
             let a = argv[ri]
             if collecting {
-                if a == "--" && prog_args.len() == 0u64 {
-                    // optional separator between node and its arguments
+                if pass_through {
+                    prog_args.push(a.clone())
+                    ri += 1u64
+                } else if a == "--" {
+                    pass_through = true
+                    ri += 1u64
+                } else if a == "--param" {
+                    if ri + 1u64 >= argv.len() {
+                        eprint("${red("error:")} --param requires name=value\n")
+                        return 2u8
+                    }
+                    let assignment = argv[ri + 1u64]
+                    let parsed: ParamEntry = try {
+                        parse_cli_param_assignment(assignment)?
+                    } catch {
+                        e => {
+                            eprint("${red("error:")} invalid --param '${assignment}': ${param_map_error_text(e)}\n")
+                            return 2u8
+                        },
+                    }
+                    param_overrides.push(parsed)
+                    ri += 2u64
                 } else {
                     prog_args.push(a.clone())
+                    ri += 1u64
                 }
-                ri += 1u64
             } else if a == "-h" || a == "--help" {
                 eprint("usage: flesh run [blood run flags...] [--param name=value...] <package> <node> [-- args...]\n")
                 eprint("  e.g. flesh run talker_listener listener\n")

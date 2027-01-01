@@ -32,7 +32,7 @@ package with the same name.
 flesh build [DIR] [blood build flags...]
 flesh check [DIR] [blood check flags...]
 flesh test  [DIR] [blood test flags...]
-flesh run   [blood build flags...] [--param name=value...] <package> <node> [-- args...]
+flesh run   [blood build flags...] [--param name=value...] <package> <node> [--param name=value...] [-- args...]
 flesh list  [DIR]
 ```
 
@@ -46,13 +46,15 @@ flesh list  [DIR]
 - `run` resolves `<package> <node>` from active workspaces (or the current
   workspace when none are loaded), runs run-flag parsing, stages underlays when
   needed, and launches the entry with the remaining arguments.
-- `run --param name=value` is repeatable and recognized before the node
-  (arguments after the node go to the program). Values split at the first `=`
-  and are parsed as JSON booleans, numbers, or quoted strings when valid,
-  otherwise as raw strings; `null` is rejected and repeated names use the last
-  value. Overrides merge per key over inherited `FLESH_PARAMS`; without
-  `--param`, inherited `FLESH_PARAMS` is passed through unchanged. Invalid JSON,
-  non-object values, or `null` fail before starting the entry.
+- `run --param name=value` is repeatable and recognized before or after the
+  package/node (before an explicit `--` separator). Arguments after `--` are
+  passed literally to the program, including literal `--param` tokens. Values
+  split at the first `=` and are parsed as JSON booleans, numbers, or quoted
+  strings when valid, otherwise as raw strings; `null` is rejected and
+  repeated names use the last value. Overrides merge per key over inherited
+  `FLESH_PARAMS`; without `--param`, inherited `FLESH_PARAMS` is passed through
+  unchanged. Invalid JSON, non-object values, or `null` fail before starting
+  the entry.
 - The legacy `flesh run <entry-symbol>` form is also accepted.
 - `list` prints discovered packages and their paths.
 
@@ -150,8 +152,9 @@ flesh param dump <node-name|id> [--timeout-ms N]
 ```
 
 - `node list` and `node info` report the node name, robot id, host, UDP
-  control/TCP bulk ports, freshness, and published/subscribed topics from the
-  node's live discovery metadata. IDs may be decimal or `0x` hex.
+  control/TCP bulk ports, freshness, published/subscribed topics, service
+  servers/clients, and action servers/clients from the node's live discovery
+  metadata. IDs may be decimal or `0x` hex.
 - `param get` prints only the canonical parameter value; missing nodes or
   parameters exit 1. `param list` prints declared names and types, and `param
   dump` prints names, types and values in declaration order. If several active
@@ -190,10 +193,10 @@ flesh service info <service> [--timeout-ms N]
 flesh service call <service> <Package.Service> <json> [--timeout-ms N]
 ```
 
-All four read live discovery metadata v5 (default timeout 1300 ms). Version
+All four read live discovery metadata v6 (default timeout 1300 ms). Version
 1/2 nodes are still observed for nodes/topics/params and v3/v4 nodes for their
-services, but only v4+ nodes advertise clients/activity and only v5 nodes add
-latency, client-side counters and actions.
+services; v4+ nodes advertise clients/activity, v5 adds latency, client-side
+counters and actions, and v6 adds advertised action clients.
 
 - `list` groups active servers and clients by `(service name, type name,
   schema id)` and prints SERVICE, TYPE, SCHEMA (16-digit hex), SERVERS,
@@ -228,16 +231,19 @@ flesh action info <action> [--timeout-ms N]
 flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N]
 ```
 
-- All three read live discovery metadata v5 (default timeout 1300 ms; action
+- All three read live discovery metadata v6 (default timeout 1300 ms; action
   call default timeout 3000 ms). Action definitions live in
   `<package>/actions/*.action` with Goal/Result/Feedback sections separated by
   `---`.
-- `list` groups active action servers by `(action name, type, schema id)` and
-  prints ACTION, TYPE, SCHEMA, SERVERS, GOALS, FEEDBACKS and CANCELS columns.
-  With no active actions it prints `No active actions found` and exits 0.
+- `list` groups active action servers and clients by `(action name, type,
+  schema id)` and prints ACTION, TYPE, SCHEMA, SERVERS, CLIENTS, GOALS,
+  FEEDBACKS and CANCELS columns; client-only actions appear with zero servers.
+  With no active actions or clients it prints `No active actions found` and
+  exits 0.
 - `info` prints action id, group count and one section per distinct
   `(type, schema)` with active servers (node name/id, host, control port,
-  goals, feedbacks, cancels and last caller).
+  goals, feedbacks, cancels and last caller) plus active clients (node
+  name/id, host and control port).
 - `call` finds the local `.action` definition, encodes `<goal-json>` using the
   same JSON field rules as `topic pub`/`service call`, waits for a matching
   action schema server within the timeout, sends the goal with 100 ms retries,
@@ -345,7 +351,8 @@ flesh completion fish > ~/.config/fish/completions/flesh.fish
   `$XDG_RUNTIME_DIR/flesh-active-cache` (fallback `$HOME/.cache/flesh/active-cache`)
   and expires after 2000 ms; it stores nodes, topics, parameters, live
   services from both servers and clients (`service <node-id> <name> <type>`
-  lines), and live actions (`action <node-id> <name> <type>` lines).
+  lines), and live actions from both servers and clients
+  (`action <node-id> <name> <type>` lines).
 - Node runtime configuration is read by the core package from `FLESH_*`
   environment variables (`FLESH_ROBOT_ID`, `FLESH_CONTROL_PORT`,
   `FLESH_BULK_PORT`, `FLESH_DISCOVERY_PORT`, `FLESH_PEERS`, `FLESH_PARAMS`).

@@ -59,6 +59,13 @@ pub struct MetaAction {
     pub type_name: str,
 }
 
+pub struct MetaActionClient {
+    pub name: str,
+    pub action_id: u32,
+    pub schema_id: u64,
+    pub type_name: str,
+}
+
 pub struct MetaActionActivity {
     pub action_id: u32,
     pub schema_id: u64,
@@ -78,6 +85,7 @@ pub struct NodeMetaInfo {
     pub service_activity: Vec<MetaServiceActivity>,
     pub service_client_activity: Vec<MetaServiceClientActivity>,
     pub actions: Vec<MetaAction>,
+    pub action_clients: Vec<MetaActionClient>,
     pub action_activity: Vec<MetaActionActivity>,
 }
 
@@ -95,6 +103,7 @@ pub struct NodeInfo {
     pub service_activity: Vec<MetaServiceActivity>,
     pub service_client_activity: Vec<MetaServiceClientActivity>,
     pub actions: Vec<MetaAction>,
+    pub action_clients: Vec<MetaActionClient>,
     pub action_activity: Vec<MetaActionActivity>,
 }
 
@@ -221,6 +230,12 @@ pub fn save_active_cache(nodes: Vec<NodeInfo>, topics: Vec<ActiveTopicInfo>) nee
             let a = n.actions[act]
             out.push("action ${n.robot_id} ${a.name} ${a.type_name}\n")
             act += 1u64
+        }
+        let acli: u64 = 0u64
+        while acli < n.action_clients.len() {
+            let a = n.action_clients[acli]
+            out.push("action ${n.robot_id} ${a.name} ${a.type_name}\n")
+            acli += 1u64
         }
         ni += 1u64
     }
@@ -468,7 +483,7 @@ priv fn parse_metadata(data: [u8], n: u64) -> Option<NodeMetaInfo> {
         return .None
     }
     let version = data[4]
-    if version != 1u8 && version != 2u8 && version != 3u8 && version != 4u8 && version != 5u8 {
+    if version != 1u8 && version != 2u8 && version != 3u8 && version != 4u8 && version != 5u8 && version != 6u8 {
         return .None
     }
     let rid = std.bytes.load_u64_le(data, 6u64)
@@ -825,6 +840,56 @@ priv fn parse_metadata(data: [u8], n: u64) -> Option<NodeMetaInfo> {
             ca += 1u64
         }
     }
+    let action_clients = Vec.new<MetaActionClient>()
+    if version >= 6u8 {
+        if mut_pos + 2u64 > n {
+            return .None
+        }
+        let accl_count = std.bytes.load_u16_le(data, mut_pos).to_u64()
+        mut_pos += 2u64
+        if accl_count > 32u64 {
+            return .None
+        }
+        let mut_acl_section: u64 = 2u64
+        let acli: u64 = 0u64
+        while acli < accl_count {
+            if mut_pos + 16u64 > n {
+                return .None
+            }
+            let action_id = std.bytes.load_u32_le(data, mut_pos)
+            let schema_id = std.bytes.load_u64_le(data, mut_pos + 4u64)
+            let nlen = std.bytes.load_u16_le(data, mut_pos + 12u64).to_u64()
+            let tlen = std.bytes.load_u16_le(data, mut_pos + 14u64).to_u64()
+            mut_pos += 16u64
+            if nlen == 0u64 || nlen > 64u64 || tlen == 0u64 || tlen > 128u64 {
+                return .None
+            }
+            if mut_pos + nlen + tlen > n {
+                return .None
+            }
+            let cname = match meta_str(data, mut_pos, nlen) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            mut_pos += nlen
+            let ctype = match meta_str(data, mut_pos, tlen) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            mut_pos += tlen
+            mut_acl_section += 16u64 + nlen + tlen
+            if mut_acl_section > 4096u64 {
+                return .None
+            }
+            action_clients.push(MetaActionClient {
+                name: cname,
+                action_id,
+                schema_id,
+                type_name: ctype,
+            })
+            acli += 1u64
+        }
+    }
     if mut_pos != n {
         return .None
     }
@@ -838,6 +903,7 @@ priv fn parse_metadata(data: [u8], n: u64) -> Option<NodeMetaInfo> {
         service_activity,
         service_client_activity,
         actions,
+        action_clients,
         action_activity,
     })
 }
@@ -879,6 +945,7 @@ priv fn update_nodes(
                     service_activity: n.service_activity.clone(),
                     service_client_activity: n.service_client_activity.clone(),
                     actions: n.actions.clone(),
+                    action_clients: n.action_clients.clone(),
                     action_activity: n.action_activity.clone(),
                 })
                 found = true
@@ -898,6 +965,7 @@ priv fn update_nodes(
                 service_activity: n.service_activity.clone(),
                 service_client_activity: n.service_client_activity.clone(),
                 actions: n.actions.clone(),
+                action_clients: n.action_clients.clone(),
                 action_activity: n.action_activity.clone(),
             })
         }
@@ -918,6 +986,7 @@ priv fn update_nodes(
             service_activity: Vec.new<MetaServiceActivity>(),
             service_client_activity: Vec.new<MetaServiceClientActivity>(),
             actions: Vec.new<MetaAction>(),
+            action_clients: Vec.new<MetaActionClient>(),
             action_activity: Vec.new<MetaActionActivity>(),
         })
     }
@@ -949,6 +1018,7 @@ priv fn update_node_meta(
                 service_activity: meta.service_activity.clone(),
                 service_client_activity: meta.service_client_activity.clone(),
                 actions: meta.actions.clone(),
+                action_clients: meta.action_clients.clone(),
                 action_activity: meta.action_activity.clone(),
             })
         } else {
@@ -966,6 +1036,7 @@ priv fn update_node_meta(
                 service_activity: n.service_activity.clone(),
                 service_client_activity: n.service_client_activity.clone(),
                 actions: n.actions.clone(),
+                action_clients: n.action_clients.clone(),
                 action_activity: n.action_activity.clone(),
             })
         }
@@ -2050,6 +2121,54 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
                     si += 1u64
                 }
                 if sub_count == 0u64 {
+                    say("    ${dim("(none)")}\n")
+                }
+                say("  ${bold(cyan("Service servers:"))}\n")
+                let srv_count: u64 = 0u64
+                let svi: u64 = 0u64
+                while svi < n.services.len() {
+                    let svc = n.services[svi]
+                    say(bullet("${svc.name} ${dim("(${svc.type_name})")}"))
+                    srv_count += 1u64
+                    svi += 1u64
+                }
+                if srv_count == 0u64 {
+                    say("    ${dim("(none)")}\n")
+                }
+                say("  ${bold(cyan("Service clients:"))}\n")
+                let scli_count: u64 = 0u64
+                let scli: u64 = 0u64
+                while scli < n.service_clients.len() {
+                    let svc = n.service_clients[scli]
+                    say(bullet("${svc.name} ${dim("(${svc.type_name})")}"))
+                    scli_count += 1u64
+                    scli += 1u64
+                }
+                if scli_count == 0u64 {
+                    say("    ${dim("(none)")}\n")
+                }
+                say("  ${bold(cyan("Action servers:"))}\n")
+                let asrv_count: u64 = 0u64
+                let asrv: u64 = 0u64
+                while asrv < n.actions.len() {
+                    let a = n.actions[asrv]
+                    say(bullet("${a.name} ${dim("(${a.type_name})")}"))
+                    asrv_count += 1u64
+                    asrv += 1u64
+                }
+                if asrv_count == 0u64 {
+                    say("    ${dim("(none)")}\n")
+                }
+                say("  ${bold(cyan("Action clients:"))}\n")
+                let acli_count: u64 = 0u64
+                let acli: u64 = 0u64
+                while acli < n.action_clients.len() {
+                    let a = n.action_clients[acli]
+                    say(bullet("${a.name} ${dim("(${a.type_name})")}"))
+                    acli_count += 1u64
+                    acli += 1u64
+                }
+                if acli_count == 0u64 {
                     say("    ${dim("(none)")}\n")
                 }
             },

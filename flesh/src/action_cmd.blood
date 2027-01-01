@@ -12,12 +12,20 @@ priv struct ActionServerView {
     last_client_id: u64,
 }
 
+priv struct ActionClientView {
+    robot_id: u64,
+    node_name: str,
+    host: str,
+    control_port: u16,
+}
+
 priv struct ActionGroup {
     name: str,
     action_id: u32,
     type_name: str,
     schema_id: u64,
     servers: Vec<ActionServerView>,
+    clients: Vec<ActionClientView>,
 }
 
 priv struct ActionEndpoint {
@@ -112,6 +120,7 @@ priv fn collect_action_groups(nodes: Vec<NodeInfo>) -> Vec<ActionGroup> {
                         type_name: act.type_name.clone(),
                         schema_id: act.schema_id,
                         servers: Vec.new<ActionServerView>(),
+                        clients: Vec.new<ActionClientView>(),
                     })
                     groups.len() - 1u64
                 },
@@ -152,6 +161,42 @@ priv fn collect_action_groups(nodes: Vec<NodeInfo>) -> Vec<ActionGroup> {
                 })
             }
             si += 1u64
+        }
+        let ci: u64 = 0u64
+        while ci < n.action_clients.len() {
+            let cli = n.action_clients[ci]
+            let found = action_find_group(groups, cli.name, cli.type_name, cli.schema_id)
+            let gi: u64 = match found {
+                .Some(v) => v,
+                .None => {
+                    groups.push(ActionGroup {
+                        name: cli.name.clone(),
+                        action_id: cli.action_id,
+                        type_name: cli.type_name.clone(),
+                        schema_id: cli.schema_id,
+                        servers: Vec.new<ActionServerView>(),
+                        clients: Vec.new<ActionClientView>(),
+                    })
+                    groups.len() - 1u64
+                },
+            }
+            let exists: bool = false
+            let cj: u64 = 0u64
+            while cj < groups[gi].clients.len() {
+                if groups[gi].clients[cj].robot_id == n.robot_id {
+                    exists = true
+                }
+                cj += 1u64
+            }
+            if !exists {
+                groups[gi].clients.push(ActionClientView {
+                    robot_id: n.robot_id,
+                    node_name: n.name.clone(),
+                    host: n.host.clone(),
+                    control_port: n.control_port,
+                })
+            }
+            ci += 1u64
         }
         ni += 1u64
     }
@@ -240,6 +285,7 @@ pub fn cmd_action_list(argv: Vec<str>) -> u8 needs {
         row.push(g.type_name.clone())
         row.push("0x${std.text.fmt_hex_u64(g.schema_id, 16u64)}")
         row.push("${g.servers.len()}")
+        row.push("${g.clients.len()}")
         row.push("${goals}")
         row.push("${feedbacks}")
         row.push("${cancels}")
@@ -251,6 +297,7 @@ pub fn cmd_action_list(argv: Vec<str>) -> u8 needs {
         "TYPE".clone(),
         "SCHEMA".clone(),
         "SERVERS".clone(),
+        "CLIENTS".clone(),
         "GOALS".clone(),
         "FEEDBACKS".clone(),
         "CANCELS".clone(),
@@ -352,6 +399,18 @@ pub fn cmd_action_info(argv: Vec<str>) -> u8 needs {
             }
             say(bullet("${label} ${dim(activity)}${extra}"))
             si += 1u64
+        }
+        say(kv("Clients", "${g.clients.len()}"))
+        let ci: u64 = 0u64
+        while ci < g.clients.len() {
+            let c = g.clients[ci]
+            let label = if std.text.len(c.node_name) > 0u64 {
+                "${green(c.node_name)} ${dim("(id=${c.robot_id})")} ${c.host}:${c.control_port}"
+            } else {
+                "id=${c.robot_id} ${c.host}:${c.control_port}".clone()
+            }
+            say(bullet(label))
+            ci += 1u64
         }
         mi += 1u64
     }
