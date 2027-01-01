@@ -3,6 +3,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -20,10 +21,14 @@ def find_flesh():
 FLESH = find_flesh()
 
 
-def run_cli(args, cwd=None):
+def run_cli(args, cwd=None, env=None):
+    full_env = os.environ.copy()
+    if env:
+        full_env.update(env)
     return subprocess.run(
         [FLESH, *args],
         cwd=cwd,
+        env=full_env,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -95,6 +100,29 @@ class CliTests(unittest.TestCase):
         node = run_cli(["__complete", "run", "demo", ""], cwd=self.ws)
         self.assertEqual(node.returncode, 0, node.stderr)
         self.assertIn("talker", node.stdout.splitlines())
+
+    def test_node_info_completion_offers_one_entry_per_node(self):
+        runtime = self.ws / "runtime"
+        runtime.mkdir()
+        cache = runtime / "flesh-active-cache"
+        cache.write_text(
+            f"time {time.monotonic_ns()}\n"
+            "node 10380311211895646692 talker\n"
+            "node 6497877649603093905 listener\n"
+            "node 123456\n"
+        )
+        out = run_cli(
+            ["__complete", "node", "info", ""],
+            cwd=self.ws,
+            env={"XDG_RUNTIME_DIR": str(runtime)},
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        names = out.stdout.splitlines()
+        self.assertIn("talker", names)
+        self.assertIn("listener", names)
+        self.assertIn("123456", names)
+        self.assertNotIn("10380311211895646692", names)
+        self.assertNotIn("6497877649603093905", names)
 
     def test_list_and_pulse_commands(self):
         listed = run_cli(["list", str(self.ws)])

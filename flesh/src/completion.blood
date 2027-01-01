@@ -116,11 +116,17 @@ priv fn add_active_node_candidates(mut out: Vec<str>) needs {
     let cache = ensure_active_cache()
     let j: u64 = 0u64
     while j < cache.nodes.len() {
-        let id = cache.nodes[j]
-        if j < cache.node_names.len() && std.text.len(cache.node_names[j]) > 0u64 {
-            add_candidate(mut out, cache.node_names[j].clone())
+        let known_name = if j < cache.node_names.len() {
+            cache.node_names[j].clone()
+        } else {
+            "".clone()
         }
-        add_candidate(mut out, "${id}")
+        if std.text.len(known_name) > 0u64 {
+            add_candidate(mut out, known_name)
+        } else {
+            let id = cache.nodes[j]
+            add_candidate(mut out, "${id}")
+        }
         j += 1u64
     }
 }
