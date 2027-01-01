@@ -76,6 +76,96 @@ priv fn find_candidate(candidates: Vec<Candidate>, name: str) -> Option<Candidat
     .None
 }
 
+priv fn build_active_candidates(active: Vec<str>, target_abs: str) -> Vec<Candidate> needs { std.sys.Fs, std.sys.Stdio } {
+    let out = Vec.new<Candidate>()
+    let active_count: u64 = 0u64
+    let ai: u64 = 0u64
+    while ai < active.len() {
+        let root = match resolve_abs(active[ai]) {
+            .Some(v) => v,
+            .None => active[ai].clone(),
+        }
+        let same_target = std.text.len(target_abs) > 0u64 && root == target_abs
+        if !same_target {
+            match load_packages(root) {
+                .Some(pkgs) => {
+                    let pj: u64 = 0u64
+                    while pj < pkgs.len() {
+                        let pkg = pkgs[pj]
+                        let original_dir = match resolve_abs(pkg.dir) {
+                            .Some(v) => v,
+                            .None => {
+                                eprint("flesh: cannot resolve package directory: ${pkg.dir}\n")
+                                return out
+                            },
+                        }
+                        out.push(Candidate {
+                            pkg: PackageInfo {
+                                name: pkg.name.clone(),
+                                dir: pkg.dir.clone(),
+                                src: pkg.src.clone(),
+                                deps: pkg.deps.clone(),
+                                test_deps: pkg.test_deps.clone(),
+                                unloaded: pkg.unloaded.clone(),
+                            },
+                            from_underlay: true,
+                            workspace_root: root.clone(),
+                            underlay_index: active_count,
+                            original_dir,
+                        })
+                        pj += 1u64
+                    }
+                    active_count += 1u64
+                },
+                .None => {},
+            }
+        }
+        ai += 1u64
+    }
+    out
+}
+
+priv fn enqueue_dependency(
+    mut candidates: Vec<Candidate>,
+    active: Vec<str>,
+    target_abs: str,
+    active_loaded_in: bool,
+    mut seen: Vec<str>,
+    mut queue: Vec<Candidate>,
+    dep: str,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let active_loaded = active_loaded_in
+    match find_candidate(candidates, dep) {
+        .Some(cc) => {
+            if !underlay_name_in(seen, cc.pkg.name) {
+                seen.push(cc.pkg.name.clone())
+                queue.push(cc)
+            }
+        },
+        .None => {
+            if !active_loaded {
+                let extra = build_active_candidates(active, target_abs)
+                let ei: u64 = 0u64
+                while ei < extra.len() {
+                    candidates.push(extra[ei].clone())
+                    ei += 1u64
+                }
+                active_loaded = true
+                match find_candidate(candidates, dep) {
+                    .Some(cc) => {
+                        if !underlay_name_in(seen, cc.pkg.name) {
+                            seen.push(cc.pkg.name.clone())
+                            queue.push(cc)
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+    }
+    active_loaded
+}
+
 priv fn stage_fail(stage_root: str, msg: str) -> Option<UnderlayContext> needs { std.sys.Fs, std.sys.Stdio } {
     if std.text.len(msg) > 0u64 {
         eprint("flesh: ${msg}\n")
@@ -268,6 +358,19 @@ pub fn prepare_underlay(
     if active.len() == 0u64 {
         return .Some(UnderlayContext { staged: false, stage_root: "", packages: Vec.new() })
     }
+    let selected_has_deps: bool = false
+    let sdi: u64 = 0u64
+    while sdi < selected.len() {
+        if selected[sdi].deps.len() > 0u64
+            || (include_test_deps && selected[sdi].test_deps.len() > 0u64)
+        {
+            selected_has_deps = true
+        }
+        sdi += 1u64
+    }
+    if !selected_has_deps {
+        return .Some(UnderlayContext { staged: false, stage_root: "", packages: Vec.new() })
+    }
     let target_abs = match target_root {
         .Some(r) => match resolve_abs(r) {
             .Some(v) => v,
@@ -302,49 +405,6 @@ pub fn prepare_underlay(
         })
         ti += 1u64
     }
-    let active_count: u64 = 0u64
-    let ai: u64 = 0u64
-    while ai < active.len() {
-        let root = match resolve_abs(active[ai]) {
-            .Some(v) => v,
-            .None => active[ai].clone(),
-        }
-        let same_target = std.text.len(target_abs) > 0u64 && root == target_abs
-        if !same_target {
-            let pkgs = match load_packages(root) {
-                .Some(p) => p,
-                .None => return .None,
-            }
-            let pj: u64 = 0u64
-            while pj < pkgs.len() {
-                let pkg = pkgs[pj]
-                let original_dir = match resolve_abs(pkg.dir) {
-                    .Some(v) => v,
-                    .None => {
-                        eprint("flesh: cannot resolve package directory: ${pkg.dir}\n")
-                        return .None
-                    },
-                }
-                candidates.push(Candidate {
-                    pkg: PackageInfo {
-                        name: pkg.name.clone(),
-                        dir: pkg.dir.clone(),
-                        src: pkg.src.clone(),
-                        deps: pkg.deps.clone(),
-                        test_deps: pkg.test_deps.clone(),
-                        unloaded: pkg.unloaded.clone(),
-                    },
-                    from_underlay: true,
-                    workspace_root: root.clone(),
-                    underlay_index: active_count,
-                    original_dir,
-                })
-                pj += 1u64
-            }
-            active_count += 1u64
-        }
-        ai += 1u64
-    }
     let selected_names = Vec.new<str>()
     let si: u64 = 0u64
     while si < selected.len() {
@@ -366,36 +426,37 @@ pub fn prepare_underlay(
         }
         sel_i += 1u64
     }
+    let active_loaded: bool = false
     let head: u64 = 0u64
     while head < queue.len() {
         let c = queue[head].clone()
         let d: u64 = 0u64
         while d < c.pkg.deps.len() {
             let dep = c.pkg.deps[d]
-            match find_candidate(candidates, dep) {
-                .Some(cc) => {
-                    if !underlay_name_in(seen, cc.pkg.name) {
-                        seen.push(cc.pkg.name.clone())
-                        queue.push(cc)
-                    }
-                },
-                .None => {},
-            }
+            active_loaded = enqueue_dependency(
+                mut candidates,
+                active,
+                target_abs,
+                active_loaded,
+                mut seen,
+                mut queue,
+                dep,
+            )
             d += 1u64
         }
         if include_test_deps && underlay_name_in(selected_names, c.pkg.name) {
             let t: u64 = 0u64
             while t < c.pkg.test_deps.len() {
                 let dep = c.pkg.test_deps[t]
-                match find_candidate(candidates, dep) {
-                    .Some(cc) => {
-                        if !underlay_name_in(seen, cc.pkg.name) {
-                            seen.push(cc.pkg.name.clone())
-                            queue.push(cc)
-                        }
-                    },
-                    .None => {},
-                }
+                active_loaded = enqueue_dependency(
+                    mut candidates,
+                    active,
+                    target_abs,
+                    active_loaded,
+                    mut seen,
+                    mut queue,
+                    dep,
+                )
                 t += 1u64
             }
         }

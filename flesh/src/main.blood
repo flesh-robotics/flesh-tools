@@ -483,6 +483,19 @@ priv fn discover_entries(pkg: PackageInfo) -> Option<Vec<EntryInfo>> needs { std
     .Some(out)
 }
 
+priv fn packages_have_deps(packages: Vec<PackageInfo>, include_test_deps: bool) -> bool {
+    let i: u64 = 0u64
+    while i < packages.len() {
+        if packages[i].deps.len() > 0u64
+            || (include_test_deps && packages[i].test_deps.len() > 0u64)
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn package_names(packages: Vec<PackageInfo>) -> Vec<str> {
     let out = Vec.new<str>()
     let i: u64 = 0u64
@@ -1027,7 +1040,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         let current_root = find_workspace_root()
         let listed_roots = workspace_roots(current_root.clone())
         let roots = Vec.new<str>()
-        if path_exists(join_path(current_root.clone(), "workspace.blood")) {
+        if path_exists(join_path(current_root.clone(), "workspace.blood"))
+            || path_exists(join_path(current_root.clone(), "package.blood"))
+        {
             roots.push(current_root.clone())
         }
         let lri: u64 = 0u64
@@ -1144,15 +1159,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             },
         }
         let target_root = resolve_workspace_root(selected_root)
-        let target_packages = match target_root {
-            .Some(root) => match load_packages(root) {
-                .Some(p) => p,
-                .None => return 1u8,
-            },
-            .None => packages.clone(),
-        }
         let selected_vec = Vec.new<PackageInfo>()
         selected_vec.push(selected_pkg.clone())
+        let want_underlay = active_workspaces().len() > 0u64
+            && packages_have_deps(selected_vec, false)
+        let target_packages = if want_underlay {
+            match target_root {
+                .Some(root) => match load_packages(root) {
+                    .Some(p) => p,
+                    .None => return 1u8,
+                },
+                .None => packages.clone(),
+            }
+        } else {
+            packages.clone()
+        }
         let pregen = package_names(packages)
         let ctx = match prepare_underlay(target_root, target_packages, selected_vec, false, pregen) {
             .Some(c) => c,
@@ -1249,16 +1270,23 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         if !generate_all(packages) {
             return 1u8
         }
+        let include_tests = command != "build"
         let target_root = resolve_workspace_root(base)
-        let target_packages = match target_root {
-            .Some(root) => match load_packages(root) {
-                .Some(p) => p,
-                .None => return 1u8,
-            },
-            .None => packages.clone(),
+        let want_underlay = active_workspaces().len() > 0u64
+            && packages_have_deps(packages, include_tests)
+        let target_packages = if want_underlay {
+            match target_root {
+                .Some(root) => match load_packages(root) {
+                    .Some(p) => p,
+                    .None => return 1u8,
+                },
+                .None => packages.clone(),
+            }
+        } else {
+            packages.clone()
         }
         let pregen = package_names(packages)
-        let ctx = match prepare_underlay(target_root, target_packages, packages, command != "build", pregen) {
+        let ctx = match prepare_underlay(target_root, target_packages, packages, include_tests, pregen) {
             .Some(c) => c,
             .None => return 1u8,
         }

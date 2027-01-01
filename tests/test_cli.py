@@ -118,6 +118,9 @@ def install_fake_blood(root: Path):
         "            tree.append(rel)\n"
         "            if name == 'marker.txt':\n"
         "                markers[rel] = pathlib.Path(full).read_text()\n"
+        "package_lock = ''\n"
+        "if ws is not None and (ws / 'package.lock').exists():\n"
+        "    package_lock = (ws / 'package.lock').read_text()\n"
         "entry = {\n"
         "    'cwd': cwd,\n"
         "    'args': args,\n"
@@ -126,9 +129,12 @@ def install_fake_blood(root: Path):
         "    'files': sorted(files),\n"
         "    'tree': sorted(tree),\n"
         "    'markers': markers,\n"
+        "    'package_lock': package_lock,\n"
         "}\n"
         "with open(os.environ['FAKE_BLOOD_LOG'], 'a', encoding='utf-8') as f:\n"
         "    f.write(json.dumps(entry) + '\\n')\n"
+        "if args and args[0] == 'build' and os.environ.get('FAKE_BLOOD_FAIL_BUILD') == '1':\n"
+        "    sys.exit(1)\n"
         "if args and args[0] == 'build' and '-o' in args:\n"
         "    out = args[args.index('-o') + 1]\n"
         "    if not os.path.isabs(out):\n"
@@ -140,6 +146,7 @@ def install_fake_blood(root: Path):
         "            f.write('import json, os, sys\\n')\n"
         "            f.write(\"with open(os.environ['FAKE_RUN_LOG'], 'a', encoding='utf-8') as f:\\n\")\n"
         "            f.write('    f.write(json.dumps({\"cwd\": os.getcwd(), \"argv\": sys.argv[1:]}) + \"\\\\n\")\\n')\n"
+        "            f.write(\"sys.exit(3 if os.environ.get('FAKE_RUN_FAIL') == '1' else 0)\\n\")\n"
         "        os.chmod(out, 0o755)\n"
         "    else:\n"
         "        with open(out, 'w', encoding='utf-8') as f:\n"
@@ -1091,6 +1098,323 @@ class CliTests(unittest.TestCase):
         self.assertEqual(
             calls[0]["args"], ["run", "app.worker.main", "--", "hello"]
         )
+
+    def test_stale_or_empty_active_workspace_does_not_block_build(self):
+        self.runtime = self.ws / "runtime"
+        target = self.ws / "target"
+        target.mkdir()
+        (target / "workspace.blood").write_text('Workspace { members: ["app"] }\n')
+        make_package(target, "app")
+        target_dep = self.ws / "target_dep"
+        target_dep.mkdir()
+        (target_dep / "workspace.blood").write_text(
+            'Workspace { members: ["app", "lib"] }\n'
+        )
+        make_package(target_dep, "app", deps=["lib"])
+        make_package(target_dep, "lib")
+        stale = self.ws / "stale"
+        stale.mkdir()
+        (stale / "workspace.blood").write_text('Workspace { members: ["gone"] }\n')
+        make_package(stale, "gone")
+        empty = self.ws / "empty"
+        empty.mkdir()
+        (empty / "workspace.blood").write_text('Workspace { members: ["none"] }\n')
+        bin_dir, log = install_fake_blood(self.ws)
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(stale))} >/dev/null
+            rm -rf {q(str(stale))}
+            cd {q(str(target))}
+            {q(FLESH)} build
+            cd {q(str(target_dep))}
+            {q(FLESH)} build app
+            {q(FLESH)} workspace clear >/dev/null
+            {q(FLESH)} workspace add {q(str(empty))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} build
+        """
+        out = self.run_shell(
+            script,
+            cwd=target,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        calls = read_blood_log(log)
+        self.assertEqual(len(calls), 3, calls)
+        self.assertEqual(Path(calls[0]["cwd"]), (target / "app").resolve())
+        self.assertEqual(Path(calls[1]["cwd"]), (target_dep / "app").resolve())
+        self.assertEqual(Path(calls[1]["workspace_root"]), target_dep.resolve())
+        self.assertEqual(Path(calls[2]["cwd"]), (target / "app").resolve())
+
+    def test_subdirectory_build_ignores_malformed_sibling_without_active_workspaces(self):
+        self.runtime = self.ws / "runtime"
+        target = self.ws / "target"
+        target.mkdir()
+        (target / "workspace.blood").write_text(
+            'Workspace { members: ["app", "bad"] }\n'
+        )
+        make_package(target, "app")
+        bad = target / "bad"
+        bad.mkdir()
+        (bad / "package.blood").write_text('Package {\n    src: "."\n}\n')
+        bin_dir, log = install_fake_blood(self.ws)
+        q = shlex.quote
+        script = f"""
+            set -eu
+            cd {q(str(target))}
+            {q(FLESH)} build app
+        """
+        out = self.run_shell(
+            script,
+            cwd=target,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        calls = read_blood_log(log)
+        self.assertEqual(len(calls), 1, calls)
+        self.assertEqual(Path(calls[0]["cwd"]), (target / "app").resolve())
+        self.assertEqual(Path(calls[0]["workspace_root"]), target.resolve())
+
+    def test_standalone_package_run_with_underlay(self):
+        self.runtime = self.ws / "runtime"
+        base = Path(tempfile.mkdtemp(prefix="flesh-standalone-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        standalone = base / "standalone"
+        standalone.mkdir()
+        (standalone / "package.blood").write_text(
+            'Package {\n    name: "app"\n    src: "."\n'
+            '    deps: [Dep { name: "core" }]\n}\n'
+        )
+        (standalone / "src").mkdir()
+        (standalone / "src" / "worker.blood").write_text(
+            "namespace app.worker\n\npub fn main() -> i32 {\n    0\n}\n"
+        )
+        under = base / "under"
+        under.mkdir()
+        (under / "workspace.blood").write_text('Workspace { members: ["core"] }\n')
+        make_package(under, "core")
+        bin_dir, log = install_fake_blood(self.ws)
+        run_log = self.ws / "run.log"
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(standalone))}
+            {q(FLESH)} run app worker -- hi
+        """
+        out = self.run_shell(
+            script,
+            cwd=standalone,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+                "FAKE_RUN_LOG": str(run_log),
+                "FAKE_BLOOD_EXECUTABLE": "1",
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        calls = read_blood_log(log)
+        self.assertEqual(len(calls), 1, calls)
+        self.assertEqual(calls[0]["args"][0], "build")
+        cwd = Path(calls[0]["cwd"])
+        self.assertEqual(cwd.name, "app")
+        self.assertNotEqual(cwd, standalone.resolve())
+        runs = read_blood_log(run_log)
+        self.assertEqual(Path(runs[0]["cwd"]), standalone.resolve())
+        self.assertEqual(runs[0]["argv"], ["hi"])
+
+    def test_target_root_package_manifest_preservation_and_lock(self):
+        self.runtime = self.ws / "runtime"
+        target = self.ws / "target_root"
+        (target / "src").mkdir(parents=True)
+        manifest = (
+            'Workspace {\n'
+            '    members: ["."]\n'
+            '    toolchain: "0.0.28"\n'
+            '    grants: [Grant { via: ["flesh"], source: .Blood, caps: [.Fs] }]\n'
+            '}\n'
+        )
+        (target / "workspace.blood").write_text(manifest)
+        (target / "package.blood").write_text(
+            'Package {\n    name: "app"\n    src: "."\n'
+            '    deps: [Dep { name: "core" }]\n}\n'
+        )
+        (target / "src" / "main.blood").write_text(
+            "namespace app\n\npub fn main() -> i32 {\n    0\n}\n"
+        )
+        lock_text = "Lock {\n  deps: []\n}\n"
+        (target / "package.lock").write_text(lock_text)
+        under = self.ws / "under_root"
+        under.mkdir()
+        (under / "workspace.blood").write_text('Workspace { members: ["core"] }\n')
+        make_package(under, "core")
+        bin_dir, log = install_fake_blood(self.ws)
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} build
+        """
+        out = self.run_shell(
+            script,
+            cwd=target,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        calls = read_blood_log(log)
+        self.assertEqual(len(calls), 1, calls)
+        call = calls[0]
+        stage_root = Path(call["workspace_root"])
+        self.assertEqual(Path(call["cwd"]), stage_root)
+        self.assertIn('"."', call["workspace"])
+        self.assertIn('"_underlay/0/core"', call["workspace"])
+        self.assertIn('toolchain: "0.0.28"', call["workspace"])
+        self.assertIn('Grant { via: ["flesh"]', call["workspace"])
+        self.assertIn("package.blood", call["files"])
+        self.assertIn("src/main.blood", call["files"])
+        self.assertIn("workspace.blood", call["files"])
+        self.assertIn("package.lock", call["files"])
+        self.assertEqual(call["package_lock"], lock_text)
+        args = call["args"]
+        self.assertEqual(
+            args[args.index("-o") + 1],
+            str((target / "build" / "app").resolve()),
+        )
+        self.assertTrue((target / "build" / "app").exists())
+
+    def test_target_workspace_shadows_underlay_package(self):
+        self.runtime = self.ws / "runtime"
+        target = self.ws / "target"
+        target.mkdir()
+        (target / "workspace.blood").write_text(
+            'Workspace { members: ["app", "core"] }\n'
+        )
+        make_package(target, "app", deps=["core"])
+        make_package(target, "core", marker="TARGET")
+        under = self.ws / "under"
+        under.mkdir()
+        (under / "workspace.blood").write_text('Workspace { members: ["core"] }\n')
+        make_package(under, "core", marker="UNDER")
+        bin_dir, log = install_fake_blood(self.ws)
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} build app
+        """
+        out = self.run_shell(
+            script,
+            cwd=target,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        calls = read_blood_log(log)
+        self.assertEqual(len(calls), 1, calls)
+        self.assertEqual(Path(calls[0]["cwd"]), (target / "app").resolve())
+        self.assertEqual(Path(calls[0]["workspace_root"]), target.resolve())
+        self.assertNotIn("_underlay", calls[0]["workspace"])
+        self.assertEqual(
+            calls[0]["markers"].get("core/marker.txt"), "TARGET"
+        )
+
+    def test_underlay_messages_generated_in_staging_only(self):
+        self.runtime = self.ws / "runtime"
+        target = self.ws / "target"
+        target.mkdir()
+        (target / "workspace.blood").write_text('Workspace { members: ["app"] }\n')
+        make_package(target, "app", deps=["core"])
+        under = self.ws / "under"
+        under.mkdir()
+        (under / "workspace.blood").write_text('Workspace { members: ["core"] }\n')
+        core = make_package(under, "core", messages=True)
+        bin_dir, log = install_fake_blood(self.ws)
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} build
+        """
+        out = self.run_shell(
+            script,
+            cwd=target,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        calls = read_blood_log(log)
+        self.assertEqual(len(calls), 1)
+        self.assertIn(
+            "_underlay/0/core/build/generated/ping.blood", calls[0]["tree"]
+        )
+        self.assertFalse((core / "build").exists())
+
+    def test_staged_run_cleans_up_on_build_or_program_failure(self):
+        self.runtime = self.ws / "runtime"
+        target = self.ws / "target"
+        target.mkdir()
+        (target / "workspace.blood").write_text('Workspace { members: ["app"] }\n')
+        make_package(target, "app", deps=["core"], node="worker")
+        under = self.ws / "under"
+        under.mkdir()
+        (under / "workspace.blood").write_text('Workspace { members: ["core"] }\n')
+        make_package(under, "core")
+        bin_dir, log = install_fake_blood(self.ws)
+        q = shlex.quote
+        base_script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            if {q(FLESH)} run app worker -- hi; then exit 99; fi
+        """
+        out = self.run_shell(
+            base_script,
+            cwd=target,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+                "FAKE_BLOOD_FAIL_BUILD": "1",
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        calls = read_blood_log(log)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(Path(calls[0]["workspace_root"]).exists())
+        log.unlink()
+        run_log = self.ws / "run.log"
+        out = self.run_shell(
+            base_script,
+            cwd=target,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+                "FAKE_RUN_LOG": str(run_log),
+                "FAKE_BLOOD_EXECUTABLE": "1",
+                "FAKE_RUN_FAIL": "1",
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        calls = read_blood_log(log)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(Path(calls[0]["workspace_root"]).exists())
+        self.assertEqual(len(read_blood_log(run_log)), 1)
 
     def test_unknown_command_and_usage_errors(self):
         bad = run_cli(["not-a-command"])
