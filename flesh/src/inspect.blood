@@ -12,10 +12,17 @@ pub struct MetaTopic {
     pub subscribed: bool,
 }
 
+pub struct MetaParam {
+    pub name: str,
+    pub type_tag: u8,
+    pub value: str,
+}
+
 pub struct NodeMetaInfo {
     pub robot_id: u64,
     pub name: str,
     pub topics: Vec<MetaTopic>,
+    pub params: Vec<MetaParam>,
 }
 
 pub struct NodeInfo {
@@ -26,6 +33,7 @@ pub struct NodeInfo {
     pub bulk_port: u16,
     pub last_seen_ns: u64,
     pub topics: Vec<MetaTopic>,
+    pub params: Vec<MetaParam>,
 }
 
 pub struct ActiveTopicInfo {
@@ -49,6 +57,8 @@ pub struct ActiveCache {
     pub nodes: Vec<u64>,
     pub node_names: Vec<str>,
     pub topics: Vec<str>,
+    pub param_nodes: Vec<u64>,
+    pub params: Vec<str>,
 }
 
 priv fn cache_file() -> str needs { std.sys.Env } {
@@ -104,6 +114,11 @@ pub fn save_active_cache(nodes: Vec<NodeInfo>, topics: Vec<ActiveTopicInfo>) nee
             }
             ti += 1u64
         }
+        let pi: u64 = 0u64
+        while pi < n.params.len() {
+            out.push("param ${n.robot_id} ${n.params[pi].name}\n")
+            pi += 1u64
+        }
         ni += 1u64
     }
     let oi: u64 = 0u64
@@ -135,6 +150,8 @@ pub fn load_active_cache(ttl_ms: u64) -> ActiveCache needs { std.sys.Env, std.sy
     let nodes = Vec.new<u64>()
     let node_names = Vec.new<str>()
     let topics = Vec.new<str>()
+    let param_nodes = Vec.new<u64>()
+    let params = Vec.new<str>()
     let mut_time: u64 = 0u64
     let text_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text(cache_file())?)
@@ -177,6 +194,27 @@ pub fn load_active_cache(ttl_ms: u64) -> ActiveCache needs { std.sys.Env, std.sy
                     }
                 } else if std.text.starts_with(line, "topic ") {
                     topics.push(line[6u64..].clone())
+                } else if std.text.starts_with(line, "param ") {
+                    let rest = line[6u64..].clone()
+                    let sp = try {
+                        std.text.find_from(rest, " ", 0u64)?
+                    } catch {
+                        _ => 0u64,
+                    }
+                    if sp > 0u64 && sp + 1u64 <= std.text.len(rest) {
+                        let id_opt: Option<u64> = try {
+                            .Some(std.num.parse_u64(rest[0u64..sp])?)
+                        } catch {
+                            _ => .None,
+                        }
+                        match id_opt {
+                            .Some(pid) => {
+                                param_nodes.push(pid)
+                                params.push(rest[sp + 1u64..].clone())
+                            },
+                            .None => {},
+                        }
+                    }
                 }
                 i += 1u64
             }
@@ -185,7 +223,7 @@ pub fn load_active_cache(ttl_ms: u64) -> ActiveCache needs { std.sys.Env, std.sy
     }
     let now = std.perf.now_ns()
     let fresh = mut_time > 0u64 && now >= mut_time && now - mut_time <= ttl_ms * 1_000_000u64
-    ActiveCache { fresh, nodes, node_names, topics }
+    ActiveCache { fresh, nodes, node_names, topics, param_nodes, params }
 }
 
 priv fn beacon_fields(data: [u8], n: u64) -> Option<(u8, u64, u16, u16)> {
@@ -218,9 +256,13 @@ priv fn meta_str(data: [u8], pos: u64, len: u64) -> Option<str> {
 }
 
 priv fn parse_metadata(data: [u8], n: u64) -> Option<NodeMetaInfo> {
-    if n < 16u64 || data[0] != 0x46u8 || data[1] != 0x4Cu8 || data[2] != 0x4Du8
-        || data[3] != 0x44u8 || data[4] != 1u8
+    if n > 8192u64 || n < 16u64 || data[0] != 0x46u8 || data[1] != 0x4Cu8 || data[2] != 0x4Du8
+        || data[3] != 0x44u8
     {
+        return .None
+    }
+    let version = data[4]
+    if version != 1u8 && version != 2u8 {
         return .None
     }
     let rid = std.bytes.load_u64_le(data, 6u64)
@@ -266,10 +308,61 @@ priv fn parse_metadata(data: [u8], n: u64) -> Option<NodeMetaInfo> {
         })
         i += 1u64
     }
+    let params = Vec.new<MetaParam>()
+    if version == 2u8 {
+        if mut_pos + 2u64 > n {
+            return .None
+        }
+        let pcount = std.bytes.load_u16_le(data, mut_pos).to_u64()
+        mut_pos += 2u64
+        if pcount > 32u64 {
+            return .None
+        }
+        let mut_section: u64 = 2u64
+        let p: u64 = 0u64
+        while p < pcount {
+            if mut_pos + 5u64 > n {
+                return .None
+            }
+            let plen = std.bytes.load_u16_le(data, mut_pos).to_u64()
+            let type_tag = data[mut_pos + 2u64]
+            let vlen = std.bytes.load_u16_le(data, mut_pos + 3u64).to_u64()
+            mut_pos += 5u64
+            if plen == 0u64 || plen > 64u64 || vlen > 256u64 || type_tag < 1u8 || type_tag > 5u8 {
+                return .None
+            }
+            if mut_pos + plen + vlen > n {
+                return .None
+            }
+            let pname = match meta_str(data, mut_pos, plen) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            mut_pos += plen
+            let pvalue = match meta_str(data, mut_pos, vlen) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            mut_pos += vlen
+            mut_section += 5u64 + plen + vlen
+            if mut_section > 4096u64 {
+                return .None
+            }
+            let q: u64 = 0u64
+            while q < params.len() {
+                if params[q].name == pname {
+                    return .None
+                }
+                q += 1u64
+            }
+            params.push(MetaParam { name: pname, type_tag, value: pvalue })
+            p += 1u64
+        }
+    }
     if mut_pos != n {
         return .None
     }
-    .Some(NodeMetaInfo { robot_id: rid, name, topics })
+    .Some(NodeMetaInfo { robot_id: rid, name, topics, params })
 }
 
 priv fn socket_host(addr: std.sys.SocketAddr) -> str {
@@ -303,6 +396,7 @@ priv fn update_nodes(
                     bulk_port,
                     last_seen_ns: now,
                     topics: n.topics.clone(),
+                    params: n.params.clone(),
                 })
                 found = true
             }
@@ -315,6 +409,7 @@ priv fn update_nodes(
                 bulk_port: n.bulk_port,
                 last_seen_ns: n.last_seen_ns,
                 topics: n.topics.clone(),
+                params: n.params.clone(),
             })
         }
         i += 1u64
@@ -328,6 +423,7 @@ priv fn update_nodes(
             bulk_port,
             last_seen_ns: now,
             topics: Vec.new<MetaTopic>(),
+            params: Vec.new<MetaParam>(),
         })
     }
     out
@@ -352,6 +448,7 @@ priv fn update_node_meta(
                 bulk_port: n.bulk_port,
                 last_seen_ns: now,
                 topics: meta.topics.clone(),
+                params: meta.params.clone(),
             })
         } else {
             out.push(NodeInfo {
@@ -362,6 +459,7 @@ priv fn update_node_meta(
                 bulk_port: n.bulk_port,
                 last_seen_ns: n.last_seen_ns,
                 topics: n.topics.clone(),
+                params: n.params.clone(),
             })
         }
         i += 1u64
@@ -406,11 +504,11 @@ pub fn discover_nodes(timeout_ms: u64) -> Vec<NodeInfo> needs {
         return nodes
     }
     let deadline = std.perf.now_ns() + timeout_ms * 1_000_000u64
-    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let buf = std.bytes.Bytes.with_capacity(8192u64)
     while std.perf.now_ns() < deadline {
         buf.clear()
         let got: Option<std.sys.DatagramInfo> = try {
-            .Some(std.sys.Net.recv_from(fd, mut buf, 4096u64)?)
+            .Some(std.sys.Net.recv_from(fd, mut buf, 8192u64)?)
         } catch {
             _ => .None,
         }
@@ -659,7 +757,7 @@ pub fn observe_session_roots(
     let self_id = client_id()
     let nodes = Vec.new<NodeInfo>()
     let active = Vec.new<ActiveTopicInfo>()
-    let dbuf = std.bytes.Bytes.with_capacity(4096u64)
+    let dbuf = std.bytes.Bytes.with_capacity(8192u64)
     let cbuf = std.bytes.Bytes.with_capacity(2048u64)
     let start = std.perf.now_ns()
     let deadline = start + timeout_ms * 1_000_000u64
@@ -674,7 +772,7 @@ pub fn observe_session_roots(
         while draining_d {
             dbuf.clear()
             let got: Option<std.sys.DatagramInfo> = try {
-                .Some(std.sys.Net.recv_from(dfd, mut dbuf, 4096u64)?)
+                .Some(std.sys.Net.recv_from(dfd, mut dbuf, 8192u64)?)
             } catch {
                 _ => .None,
             }

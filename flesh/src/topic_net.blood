@@ -316,12 +316,12 @@ priv fn discover_peers(timeout_ms: u64) -> Vec<std.sys.SocketAddr> needs {
         return out
     }
     let deadline = std.perf.now_ns() + timeout_ms * 1_000_000u64
-    let buf = std.bytes.Bytes.with_capacity(64u64)
+    let buf = std.bytes.Bytes.with_capacity(8192u64)
     let going: bool = true
     while going && std.perf.now_ns() < deadline {
         buf.clear()
         let got: Option<std.sys.DatagramInfo> = try {
-            .Some(std.sys.Net.recv_from(fd, mut buf, 64u64)?)
+            .Some(std.sys.Net.recv_from(fd, mut buf, 8192u64)?)
         } catch {
             _ => .None,
         }

@@ -917,6 +917,9 @@ priv fn usage() needs { std.sys.Stdio } {
     eprint("  ${cyan("flesh topic pub")} <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT]\n")
     eprint("  ${cyan("flesh topic echo")} <topic> [--once|--count N] [--timeout-ms N]\n")
     eprint("  ${cyan("flesh topic hz")} <topic> [--count N] [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh param get")} <node-name|id> <param-name> [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh param list")} <node-name|id> [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh param dump")} <node-name|id> [--timeout-ms N]\n")
     eprint("\n${bold("Other")}\n")
     eprint("  ${cyan("flesh --version")}\n")
     eprint("  ${cyan("flesh help")}\n")
@@ -941,14 +944,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     }
     if command != "build" && command != "check" && command != "test" && command != "run"
         && command != "list" && command != "pulse" && command != "topic" && command != "node"
-        && command != "workspace" && command != "completion" && command != "__complete"
+        && command != "param" && command != "workspace" && command != "completion" && command != "__complete"
     {
         eprint("flesh: unknown command '${command}'\n")
         usage()
         return 2u8
     }
     if command == "list" || command == "pulse" || command == "topic" || command == "node"
-        || command == "workspace" || command == "completion" || command == "__complete"
+        || command == "param" || command == "workspace" || command == "completion" || command == "__complete"
     {
         let sub_argv = Vec.new<str>()
         let si: u64 = 1u64
@@ -967,6 +970,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         }
         if command == "node" {
             return cmd_node(sub_argv)
+        }
+        if command == "param" {
+            return cmd_param(sub_argv)
         }
         if command == "workspace" {
             return cmd_workspace(sub_argv)

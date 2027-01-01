@@ -3,8 +3,11 @@ import os
 import re
 import shlex
 import shutil
+import socket
+import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -160,6 +163,59 @@ def read_blood_log(path: Path):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
+def _discovery_str(value: str) -> bytes:
+    raw = value.encode("utf-8")
+    return struct.pack("<H", len(raw)) + raw
+
+
+def beacon_packet(robot_id: int, control_port: int = 17000, bulk_port: int = 17001) -> bytes:
+    return b"FLBE" + bytes([1, 1]) + struct.pack("<QHH", robot_id, control_port, bulk_port)
+
+
+def metadata_packet(robot_id: int, name: str, params=(), version: int = 2) -> bytes:
+    out = b"FLMD" + bytes([version, 0]) + struct.pack("<Q", robot_id)
+    out += _discovery_str(name)
+    out += struct.pack("<H", 0)
+    if version == 2:
+        out += struct.pack("<H", len(params))
+        for param_name, type_tag, value in params:
+            nb = param_name.encode("utf-8")
+            vb = value.encode("utf-8")
+            out += struct.pack("<H", len(nb)) + bytes([type_tag]) + struct.pack("<H", len(vb))
+            out += nb + vb
+    return out
+
+
+class FakeDiscovery:
+    def __init__(self, packets, interval=0.03):
+        self.packets = packets
+        self.interval = interval
+        self.stop = threading.Event()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+        self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        target = ("239.255.77.77", 7401)
+        while not self.stop.is_set():
+            for packet in self.packets:
+                try:
+                    self.sock.sendto(packet, target)
+                except OSError:
+                    pass
+            self.stop.wait(self.interval)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop.set()
+        self.thread.join(timeout=2)
+        self.sock.close()
+
+
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -272,9 +328,136 @@ class CliTests(unittest.TestCase):
         out = run_cli(["__complete", ""], cwd=self.ws)
         self.assertEqual(out.returncode, 0, out.stderr)
         names = out.stdout.splitlines()
-        for expected in ("build", "check", "test", "run", "topic", "node", "version"):
+        for expected in ("build", "check", "test", "run", "topic", "node", "param", "version"):
             self.assertIn(expected, names)
         self.assertNotIn("completion", names)
+
+    def test_param_commands_read_live_metadata(self):
+        robot_id = 4242
+        packets = [
+            beacon_packet(robot_id),
+            metadata_packet(
+                robot_id,
+                "param_node",
+                [("rate_hz", 2, "10"), ("label", 5, "arm"), ("enabled", 1, "false")],
+            ),
+        ]
+        with FakeDiscovery(packets):
+            got = run_cli(
+                ["param", "get", "param_node", "rate_hz", "--timeout-ms", "400"],
+                cwd=self.ws,
+            )
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertEqual(got.stdout, "10\n")
+
+            got_id = run_cli(
+                ["param", "get", str(robot_id), "label", "--timeout-ms", "400"],
+                cwd=self.ws,
+            )
+            self.assertEqual(got_id.returncode, 0, got_id.stderr)
+            self.assertEqual(got_id.stdout, "arm\n")
+
+            listed = run_cli(
+                ["param", "list", "param_node", "--timeout-ms", "400"],
+                cwd=self.ws,
+            )
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+            for expected in ("rate_hz", "u64", "label", "str", "enabled", "bool"):
+                self.assertIn(expected, listed.stdout)
+
+            dumped = run_cli(
+                ["param", "dump", "param_node", "--timeout-ms", "400"],
+                cwd=self.ws,
+            )
+            self.assertEqual(dumped.returncode, 0, dumped.stderr)
+            for expected in ("rate_hz", "10", "label", "arm", "enabled", "false"):
+                self.assertIn(expected, dumped.stdout)
+
+            missing_param = run_cli(
+                ["param", "get", "param_node", "missing", "--timeout-ms", "400"],
+                cwd=self.ws,
+            )
+            self.assertEqual(missing_param.returncode, 1)
+            self.assertIn("parameter", missing_param.stderr)
+
+        missing_node = run_cli(
+            ["param", "get", "no_such_node", "x", "--timeout-ms", "60"],
+            cwd=self.ws,
+        )
+        self.assertEqual(missing_node.returncode, 1)
+        self.assertIn("node", missing_node.stderr)
+
+    def test_param_commands_accept_v1_metadata_without_params(self):
+        packets = [
+            beacon_packet(4343, 17110, 17111),
+            metadata_packet(4343, "legacy_node", version=1),
+        ]
+        with FakeDiscovery(packets):
+            out = run_cli(
+                ["param", "list", "legacy_node", "--timeout-ms", "400"],
+                cwd=self.ws,
+            )
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("0 parameter(s)", out.stdout)
+            missing = run_cli(
+                ["param", "get", "legacy_node", "x", "--timeout-ms", "400"],
+                cwd=self.ws,
+            )
+            self.assertEqual(missing.returncode, 1)
+
+    def test_param_commands_report_ambiguous_names(self):
+        packets = [
+            beacon_packet(101, 17101, 17102),
+            beacon_packet(102, 17103, 17104),
+            metadata_packet(101, "dup_node", [("x", 2, "1")]),
+            metadata_packet(102, "dup_node", [("x", 2, "2")]),
+        ]
+        with FakeDiscovery(packets):
+            out = run_cli(
+                ["param", "get", "dup_node", "x", "--timeout-ms", "400"],
+                cwd=self.ws,
+            )
+            self.assertEqual(out.returncode, 1)
+            self.assertIn("ambiguous", out.stderr)
+            self.assertIn("101", out.stderr)
+            self.assertIn("102", out.stderr)
+
+    def test_param_completion_uses_cache_and_params(self):
+        runtime = self.ws / "runtime"
+        runtime.mkdir()
+        cache = runtime / "flesh-active-cache"
+        cache.write_text(
+            f"time {time.monotonic_ns()}\n"
+            "node 10 talker\n"
+            "node 20 listener\n"
+            "param 10 rate_hz\n"
+            "param 10 label\n"
+            "param 20 mode\n"
+        )
+
+        def complete(*args):
+            out = run_cli(
+                ["__complete", *args],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return out.stdout.splitlines()
+
+        self.assertIn("param", complete(""))
+        for sub in ("get", "list", "dump", "help"):
+            self.assertIn(sub, complete("param", ""))
+        nodes = complete("param", "get", "")
+        self.assertIn("talker", nodes)
+        self.assertIn("listener", nodes)
+        talker_params = complete("param", "get", "talker", "")
+        self.assertIn("rate_hz", talker_params)
+        self.assertIn("label", talker_params)
+        self.assertNotIn("mode", talker_params)
+        id_params = complete("param", "get", "10", "")
+        self.assertIn("rate_hz", id_params)
+        self.assertIn("label", id_params)
+        self.assertNotIn("mode", id_params)
 
     def test_run_completion(self):
         pkg = run_cli(["__complete", "run", ""], cwd=self.ws)

@@ -158,6 +158,67 @@ priv fn add_active_topic_candidates(mut out: Vec<str>) needs {
     }
 }
 
+priv fn add_active_param_candidates(target: str, mut out: Vec<str>) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    let cache = ensure_active_cache()
+    let ids = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < cache.nodes.len() {
+        let known_name = if i < cache.node_names.len() {
+            cache.node_names[i].clone()
+        } else {
+            "".clone()
+        }
+        let id = cache.nodes[i]
+        let matches = (std.text.len(known_name) > 0u64 && known_name == target)
+            || "${id}" == target
+        if matches && !u64_in_list(ids, id) {
+            ids.push(id)
+        }
+        i += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < cache.param_nodes.len() {
+        if pi < cache.params.len() && u64_in_list(ids, cache.param_nodes[pi]) {
+            add_candidate(mut out, cache.params[pi].clone())
+        }
+        pi += 1u64
+    }
+}
+
+priv fn u64_in_list(values: Vec<u64>, want: u64) -> bool {
+    let i: u64 = 0u64
+    while i < values.len() {
+        if values[i] == want {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn first_param_target(words: Vec<str>) -> str {
+    let i: u64 = 2u64
+    while i < words.len() {
+        let w = words[i]
+        if w == "--timeout-ms" {
+            i += 2u64
+        } else if std.text.starts_with(w, "-") {
+            i += 1u64
+        } else {
+            return w.clone()
+        }
+    }
+    "".clone()
+}
+
 priv fn add_active_workspace_candidates(mut out: Vec<str>) needs { std.sys.Env, std.sys.Fs } {
     let active = active_workspaces()
     let i: u64 = 0u64
@@ -185,6 +246,7 @@ priv fn count_positionals(words: Vec<str>, start: u64) -> u64 {
         } else if w == "--rate" || w == "--count" || w == "--lane" || w == "--peer"
             || w == "--discovery-ms" || w == "--timeout-ms" || w == "--opt" || w == "--lto"
             || w == "--pgo" || w == "--target" || w == "--seed" || w == "--seeds"
+            || w == "--arg" || w == "--param"
             || w == "--fuzz" || w == "--replay" || w == "--engine" || w == "--trace"
             || w == "--slowest" || w == "--timeout" || w == "--tag" || w == "--skip-tag"
         {
@@ -283,7 +345,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         let last_word = words[words.len() - 1u64]
         last_word == "--lane" || last_word == "--rate" || last_word == "--count"
             || last_word == "--peer" || last_word == "--discovery-ms" || last_word == "--timeout-ms"
-            || last_word == "--target"
+            || last_word == "--target" || last_word == "--arg" || last_word == "--param"
     } else {
         false
     }
@@ -306,6 +368,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         add_candidate(mut candidates, "pulse")
         add_candidate(mut candidates, "topic")
         add_candidate(mut candidates, "node")
+        add_candidate(mut candidates, "param")
         add_candidate(mut candidates, "workspace")
         add_candidate(mut candidates, "version")
         add_candidate(mut candidates, "help")
@@ -318,6 +381,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         add_candidate(mut candidates, "pulse")
         add_candidate(mut candidates, "topic")
         add_candidate(mut candidates, "node")
+        add_candidate(mut candidates, "param")
         add_candidate(mut candidates, "workspace")
         add_candidate(mut candidates, "version")
     } else if words[0] == "pulse" {
@@ -437,6 +501,36 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                 if std.text.len(pkg) > 0u64 {
                     add_run_node_candidates(roots, pkg, mut candidates)
                 }
+            }
+        }
+    } else if words[0] == "param" {
+        if words.len() == 1u64 {
+            add_candidate(mut candidates, "get")
+            add_candidate(mut candidates, "list")
+            add_candidate(mut candidates, "dump")
+            add_candidate(mut candidates, "help")
+        } else {
+            let sub = words[1]
+            if sub == "get" || sub == "list" || sub == "dump" {
+                if std.text.starts_with(prefix, "-") {
+                    add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
+                } else {
+                    let pos = count_positionals(words, 2u64)
+                    if sub == "get" {
+                        if pos == 0u64 {
+                            add_active_node_candidates(mut candidates)
+                        } else if pos == 1u64 {
+                            let target = first_param_target(words)
+                            if std.text.len(target) > 0u64 {
+                                add_active_param_candidates(target, mut candidates)
+                            }
+                        }
+                    } else if pos == 0u64 {
+                        add_active_node_candidates(mut candidates)
+                    }
+                }
+            } else {
+                add_flags(mut candidates, ["--help".clone()])
             }
         }
     } else if words[0] == "workspace" {

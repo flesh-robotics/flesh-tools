@@ -1,0 +1,201 @@
+/// Read-only live node parameter inspection.
+namespace flesh
+
+priv fn param_usage() needs { std.sys.Stdio } {
+    eprint("usage: flesh param get <node-name|id> <param-name> [--timeout-ms N]\n")
+    eprint("       flesh param list <node-name|id> [--timeout-ms N]\n")
+    eprint("       flesh param dump <node-name|id> [--timeout-ms N]\n")
+}
+
+priv fn param_type_name(tag: u8) -> str {
+    match tag {
+        1u8 => "bool".clone(),
+        2u8 => "u64".clone(),
+        3u8 => "i64".clone(),
+        4u8 => "f64".clone(),
+        5u8 => "str".clone(),
+        _ => "unknown".clone(),
+    }
+}
+
+priv fn parse_param_target_id(target: str) -> Option<u64> {
+    if std.text.starts_with(target, "0x") || std.text.starts_with(target, "0X") {
+        try {
+            .Some(std.num.parse_u64_radix(target[2u64..], 16u8)?)
+        } catch {
+            _ => .None,
+        }
+    } else {
+        try {
+            .Some(std.num.parse_u64(target)?)
+        } catch {
+            _ => .None,
+        }
+    }
+}
+
+pub fn cmd_param(argv: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    if argv.len() == 0u64 {
+        param_usage()
+        return 2u8
+    }
+    let sub = argv[0]
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        param_usage()
+        return 0u8
+    }
+    if sub != "get" && sub != "list" && sub != "dump" {
+        eprint("${red("error:")} unknown param command '${sub}'\n")
+        param_usage()
+        return 2u8
+    }
+    let target = ""
+    let param_name = ""
+    let timeout_ms: u64 = 1300u64
+    let i: u64 = 1u64
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" {
+            param_usage()
+            return 0u8
+        } else if a == "--timeout-ms" {
+            if i + 1u64 >= argv.len() {
+                eprint("${red("error:")} --timeout-ms requires a value\n")
+                return 2u8
+            }
+            timeout_ms = try {
+                std.num.parse_u64(argv[i + 1u64])?
+            } catch {
+                _ => {
+                    eprint("${red("error:")} bad timeout '${argv[i + 1u64]}'\n")
+                    return 2u8
+                },
+            }
+            i += 2u64
+        } else if std.text.starts_with(a, "-") {
+            eprint("${red("error:")} unknown option '${a}'\n")
+            return 2u8
+        } else if std.text.len(target) == 0u64 {
+            target = a.clone()
+            i += 1u64
+        } else if sub == "get" && std.text.len(param_name) == 0u64 {
+            param_name = a.clone()
+            i += 1u64
+        } else {
+            eprint("${red("error:")} too many arguments for param ${sub}\n")
+            return 2u8
+        }
+    }
+    if std.text.len(target) == 0u64 || (sub == "get" && std.text.len(param_name) == 0u64) {
+        param_usage()
+        return 2u8
+    }
+
+    let nodes = discover_nodes(timeout_ms)
+    let id_opt = parse_param_target_id(target)
+    let id_count: u64 = 0u64
+    let id_idx: u64 = 0u64
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        match id_opt {
+            .Some(want) => {
+                if nodes[ni].robot_id == want {
+                    id_count += 1u64
+                    id_idx = ni
+                }
+            },
+            .None => {},
+        }
+        ni += 1u64
+    }
+    let found: Option<u64> = if id_count == 1u64 {
+        .Some(id_idx)
+    } else {
+        let name_count: u64 = 0u64
+        let name_idx: u64 = 0u64
+        let nj: u64 = 0u64
+        while nj < nodes.len() {
+            if std.text.len(nodes[nj].name) > 0u64 && nodes[nj].name == target {
+                name_count += 1u64
+                name_idx = nj
+            }
+            nj += 1u64
+        }
+        if name_count == 1u64 {
+            .Some(name_idx)
+        } else if name_count > 1u64 {
+            eprint("${red("error:")} ambiguous node name '${target}' (use a node id):\n")
+            let nk: u64 = 0u64
+            while nk < nodes.len() {
+                if std.text.len(nodes[nk].name) > 0u64 && nodes[nk].name == target {
+                    eprint("  ${nodes[nk].name} id=${nodes[nk].robot_id}\n")
+                }
+                nk += 1u64
+            }
+            return 1u8
+        } else {
+            .None
+        }
+    }
+    let idx = match found {
+        .Some(v) => v,
+        .None => {
+            eprint("${red("error:")} node not active or unknown: ${target}\n")
+            return 1u8
+        },
+    }
+    let n = nodes[idx]
+    let label = if std.text.len(n.name) > 0u64 {
+        n.name.clone()
+    } else {
+        "${n.robot_id}".clone()
+    }
+    if sub == "get" {
+        let pfound = false
+        let pvalue = ""
+        let pi: u64 = 0u64
+        while pi < n.params.len() {
+            if n.params[pi].name == param_name {
+                pfound = true
+                pvalue = n.params[pi].value.clone()
+            }
+            pi += 1u64
+        }
+        if !pfound {
+            eprint("${red("error:")} parameter '${param_name}' not found on node ${label}\n")
+            return 1u8
+        }
+        say("${pvalue}\n")
+        return 0u8
+    }
+    let rows = Vec.new<Vec<str>>()
+    let pi2: u64 = 0u64
+    while pi2 < n.params.len() {
+        let p = n.params[pi2]
+        let row = Vec.new<str>()
+        row.push(p.name.clone())
+        row.push(param_type_name(p.type_tag))
+        if sub == "dump" {
+            row.push(p.value.clone())
+        }
+        rows.push(row)
+        pi2 += 1u64
+    }
+    if sub == "list" {
+        let headers: Vec<str> = ["NAME".clone(), "TYPE".clone()]
+        say(table(headers, rows))
+    } else {
+        let headers: Vec<str> = ["NAME".clone(), "TYPE".clone(), "VALUE".clone()]
+        say(table(headers, rows))
+    }
+    say("${dim("${rows.len()} parameter(s) on ${label}")}\n")
+    0u8
+}
