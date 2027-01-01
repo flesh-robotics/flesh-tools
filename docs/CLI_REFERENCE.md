@@ -31,7 +31,7 @@ package with the same name.
 flesh build [DIR] [blood build flags...]
 flesh check [DIR] [blood check flags...]
 flesh test  [DIR] [blood test flags...]
-flesh run   [blood run flags...] <package> <node> [-- args...]
+flesh run   [blood build flags...] [--param name=value...] <package> <node> [-- args...]
 flesh list  [DIR]
 ```
 
@@ -41,11 +41,61 @@ flesh list  [DIR]
 - `run` resolves `<package> <node>` from active workspaces (or the current
   workspace when none are loaded), runs run-flag parsing, stages underlays when
   needed, and launches the entry with the remaining arguments.
+- `run --param name=value` is repeatable and recognized before the node
+  (arguments after the node go to the program). Values split at the first `=`
+  and are parsed as JSON booleans, numbers, or quoted strings when valid,
+  otherwise as raw strings; `null` is rejected and repeated names use the last
+  value. Overrides merge per key over inherited `FLESH_PARAMS`; without
+  `--param`, inherited `FLESH_PARAMS` is passed through unchanged. Invalid JSON,
+  non-object values, or `null` fail before starting the entry.
 - The legacy `flesh run <entry-symbol>` form is also accepted.
 - `list` prints discovered packages and their paths.
 
 Common build flags are forwarded to Blood, including `--dev`, `--release`,
 `--offline`, `--symbols`, and `--target <triple>`.
+
+## Launch files
+
+```sh
+flesh launch list [package]
+flesh launch [blood build flags...] <package> <launch> [--arg name=value ...]
+```
+
+- `launch list` discovers `<package>/launch/*.yaml` in the current workspace
+  first, then active workspaces in priority order; package collisions resolve
+  like other workspace lookups. With no package, all visible packages are
+  listed. Malformed YAML reports `path:line:column: message` and exits 1.
+- `launch` accepts the launch name with or without `.yaml`. Build flags are
+  the same as `build`/`run` (`--dev`, `--release`, `--symbols`, `--offline`,
+  `--target <triple>`); they apply to every built entry.
+- Launch YAML is a mapping with optional `description`, optional `arguments`
+  default scalars, and a required non-empty `nodes` sequence. Each node needs
+  `package` and `executable`; optional `name` (defaults to `executable`),
+  `args` (sequence), `env` (mapping), and `params` (mapping of non-null
+  scalars). Supported YAML subset: indentation mappings/sequences, inline
+  flow sequences (`[...]`), comments, quoted/plain scalars, booleans, numbers,
+  and `null`; tabs, anchors/aliases, tags, block scalars, inline mappings and
+  multi-document files are rejected with location errors.
+- `--arg name=value` (repeatable, last wins) overrides declared `arguments`.
+  `${name}` placeholders in scalar node fields substitute launch arguments;
+  undeclared `--arg` names and unknown placeholders fail validation before
+  building or spawning.
+- Launch always builds all distinct node entries once in a temporary staged
+  workspace (current workspace packages plus active-underlay dependencies and
+  message generation), without modifying source workspaces, then removes the
+  staging tree after shutdown.
+- Children run with cwd equal to the launch-owner package's source root. Each
+  child environment starts from the parent, overlays the node's `env`, and
+  gets `FLESH_PARAMS` from a per-key merge: inherited `FLESH_PARAMS` → node
+  `env.FLESH_PARAMS` → launch node `params`. Invalid JSON, non-object
+  `FLESH_PARAMS`, or `null` values fail before any child starts.
+- Child stdout and stderr are merged and every line is prefixed with
+  `[<name>] `. If a child exits nonzero, siblings get SIGTERM (then SIGKILL
+  after a short grace period) and the launcher exits 1. A child exiting 0 does
+  not stop siblings. Ctrl-C/SIGTERM stops all children and returns 130/143.
+- A node may declare at most 32 parameters, names are at most 64 bytes and
+  canonical values at most 256 bytes, with at most 4096 bytes of encoded
+  parameter section (and 8192 bytes total discovery metadata).
 
 ## Pulse commands
 
@@ -68,11 +118,20 @@ flesh node list [--timeout-ms N]
 flesh node info <name|id> [--timeout-ms N]
 flesh topic list [DIR] [--timeout-ms N]
 flesh topic info <topic> [--timeout-ms N]
+flesh param get <node-name|id> <param-name> [--timeout-ms N]
+flesh param list <node-name|id> [--timeout-ms N]
+flesh param dump <node-name|id> [--timeout-ms N]
 ```
 
 - `node list` and `node info` report the node name, robot id, host, UDP
   control/TCP bulk ports, freshness, and published/subscribed topics from the
   node's live discovery metadata. IDs may be decimal or `0x` hex.
+- `param get` prints only the canonical parameter value; missing nodes or
+  parameters exit 1. `param list` prints declared names and types, and `param
+  dump` prints names, types and values in declaration order. If several active
+  nodes share a target name the commands report ambiguity with node ids and
+  suggest using an id. Parameters are announced in discovery metadata v2;
+  metadata v1 nodes are accepted with an empty parameter list.
 - `topic list` aggregates topics announced by active nodes plus control-plane
   activity, showing type, lane, publisher/subscriber counts, and observed
   frames.
@@ -113,11 +172,14 @@ flesh help
 `completion` is intentionally hidden from help and normal tab completion. The
 generated scripts call the hidden `__complete` command, which returns:
 
-- commands/subcommands and flags;
-- `run` packages and nodes (from active workspaces or cwd);
+- commands/subcommands and flags, including `launch` (`--arg`, build flags)
+  and `param` (`--timeout-ms`);
+- `run` packages/nodes and `--param`, plus `launch` packages and launch file
+  names (from visible workspaces);
 - Pulse/message and topic names;
-- active node names/ids and active topic names for `node info`/`topic info`
-  (from live discovery metadata with a short local cache);
+- active node names/ids, active topic names for `node info`/`topic info`, and
+  active parameter names for `param get` (from live discovery metadata with a
+  short local cache);
 - directory candidates for directory arguments (`build/check/test/list`,
   `workspace add`, `pulse list/show`, `topic list`).
 
@@ -147,7 +209,10 @@ flesh completion fish > ~/.config/fish/completions/flesh.fish
   and expires after 2000 ms.
 - Node runtime configuration is read by the core package from `FLESH_*`
   environment variables (`FLESH_ROBOT_ID`, `FLESH_CONTROL_PORT`,
-  `FLESH_BULK_PORT`, `FLESH_DISCOVERY_PORT`, `FLESH_PEERS`).
+  `FLESH_BULK_PORT`, `FLESH_DISCOVERY_PORT`, `FLESH_PEERS`, `FLESH_PARAMS`).
+- `flesh run --param` and `flesh launch` set `FLESH_PARAMS` as a JSON object
+  for the child; launch always stages its build workspace under
+  `/tmp/.flesh-workspace.blood-tmp-*` and removes it after all children exit.
 
 ## Related docs
 

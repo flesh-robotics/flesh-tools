@@ -3,7 +3,7 @@
 Compiled Blood tools for Flesh:
 
 - `pulsec/` — Pulse (`.pulse`) message compiler library
-- `flesh/` — `flesh` workspace CLI (`build`, `check`, `test`, `run`, `list`, `pulse`, `topic`, `node`, `workspace`, `completion`, `version`)
+- `flesh/` — `flesh` workspace CLI (`build`, `check`, `test`, `run`, `launch`, `list`, `pulse`, `topic`, `node`, `param`, `workspace`, `completion`, `version`)
 
 These tools are std-only (plus each other) and do not depend on the core
 `flesh` package. `workspace.blood` groups both packages.
