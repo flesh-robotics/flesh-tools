@@ -91,8 +91,9 @@ flesh launch [blood build flags...] <package> <launch> [--arg name=value ...]
   with location errors.
 - `--arg name=value` (repeatable, last wins) overrides declared `arguments`.
   `${name}` placeholders in scalar node fields substitute launch arguments;
-  undeclared `--arg` names and unknown placeholders fail validation before
-  building or spawning.
+  undeclared `--arg` names, duplicate argument declarations and unknown
+  placeholders fail validation before building or spawning. An argument with
+  a `null` default is required and must be supplied via `--arg`.
 - Launch always builds all distinct node entries once in a temporary staged
   workspace (current workspace packages plus active-underlay dependencies and
   message generation), without modifying source workspaces, then removes the
@@ -109,9 +110,13 @@ flesh launch [blood build flags...] <package> <launch> [--arg name=value ...]
   `[<label>] ` (namespace path plus node name when namespaced). A non-respawn
   child exit nonzero sends SIGTERM (then SIGKILL after a short grace period)
   to siblings and the launcher exits 1. A child exiting 0 does not stop
-  siblings. `respawn: true` restarts an exited child after its delay without
-  stopping siblings; stopping the launch kills current children and suppresses
-  respawn. Ctrl-C/SIGTERM stops all children and returns 130/143.
+  siblings. `respawn: true` restarts an exited child after its delay (doubling
+  per attempt up to `respawn_max_delay_ms`) without stopping siblings;
+  `respawn_max` limits restarts and `respawn_max_delay_ms` caps backoff.
+  `on_exit: ignore` ignores nonzero exits; `on_exit: shutdown` stops siblings
+  on any exit while preserving the exit status. Stopping the launch kills
+  current children and suppresses respawn. Ctrl-C/SIGTERM stops all children
+  and returns 130/143.
 - A node may declare at most 32 parameters, names are at most 64 bytes and
   canonical values at most 256 bytes, with at most 4096 bytes of encoded
   parameter section (and 8192 bytes total discovery metadata).
@@ -139,6 +144,7 @@ flesh topic list [DIR] [--timeout-ms N]
 flesh topic info <topic> [--timeout-ms N]
 flesh param get <node-name|id> <param-name> [--timeout-ms N]
 flesh param set <node-name|id> <param-name> <value> [--timeout-ms N]
+flesh param watch <node-name|id> <param-name> [--count N] [--timeout-ms N]
 flesh param list <node-name|id> [--timeout-ms N]
 flesh param dump <node-name|id> [--timeout-ms N]
 ```
@@ -161,6 +167,11 @@ flesh param dump <node-name|id> [--timeout-ms N]
   value. Invalid values, unknown parameters, nodes without a parameter
   service, missing nodes/targets and timeouts exit 1; negative numeric values
   are accepted as the value positional; usage errors exit 2.
+- `param watch` prints the current canonical value, then one line per change
+  observed in live discovery metadata until `--count N` changes (default 1;
+  0 = until timeout/interrupt) or `--timeout-ms` expires. `--timeout-ms`
+  defaults to 0 (no deadline) for watch; timeout/missing node/parameter exit 1.
+  Node names match with or without a leading `/`.
 - `topic list` aggregates topics announced by active nodes plus control-plane
   activity, showing type, lane, publisher/subscriber counts, and observed
   frames.
@@ -179,9 +190,10 @@ flesh service info <service> [--timeout-ms N]
 flesh service call <service> <Package.Service> <json> [--timeout-ms N]
 ```
 
-All four read live discovery metadata v4 (default timeout 1300 ms). Version
-1/2 nodes are still observed for nodes/topics/params and v3 nodes for their
-services, but only v4 nodes advertise service clients and activity counters.
+All four read live discovery metadata v5 (default timeout 1300 ms). Version
+1/2 nodes are still observed for nodes/topics/params and v3/v4 nodes for their
+services, but only v4+ nodes advertise clients/activity and only v5 nodes add
+latency, client-side counters and actions.
 
 - `list` groups active servers and clients by `(service name, type name,
   schema id)` and prints SERVICE, TYPE, SCHEMA (16-digit hex), SERVERS,
@@ -195,9 +207,10 @@ services, but only v4 nodes advertise service clients and activity counters.
   use `info` to see schema disagreements.
 - `info` prints the service id and one section per distinct `(type, schema)`
   group with its active servers (node name/id, host, control port, calls,
-  deduplicated retries and last caller when present) and active clients (node
-  name/id, host and control port). Client-only services are shown with zero
-  servers so waiting clients remain visible.
+  deduplicated retries, last caller and last/max latency in microseconds) and
+  active clients (node name/id, host, control port and call/ok/error/timeout/
+  in-flight counters). Client-only services are shown with zero servers so
+  waiting clients remain visible.
 - `call` looks up the local `<Package.Service>` definition in `.srv` files from
   the current/active workspace roots, encodes `<json>` using the same field
   naming and JSON encoding rules as `topic pub`, waits for a matching-schema
@@ -206,6 +219,34 @@ services, but only v4 nodes advertise service clients and activity counters.
   line per response field and nothing for an empty response. Missing local
   definition, invalid JSON, no server, schema mismatch, timeout, send failure
   or malformed response exit 1; usage errors exit 2.
+
+## Action commands
+
+```sh
+flesh action list [--timeout-ms N]
+flesh action info <action> [--timeout-ms N]
+flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N]
+```
+
+- All three read live discovery metadata v5 (default timeout 1300 ms; action
+  call default timeout 3000 ms). Action definitions live in
+  `<package>/actions/*.action` with Goal/Result/Feedback sections separated by
+  `---`.
+- `list` groups active action servers by `(action name, type, schema id)` and
+  prints ACTION, TYPE, SCHEMA, SERVERS, GOALS, FEEDBACKS and CANCELS columns.
+  With no active actions it prints `No active actions found` and exits 0.
+- `info` prints action id, group count and one section per distinct
+  `(type, schema)` with active servers (node name/id, host, control port,
+  goals, feedbacks, cancels and last caller).
+- `call` finds the local `.action` definition, encodes `<goal-json>` using the
+  same JSON field rules as `topic pub`/`service call`, waits for a matching
+  action schema server within the timeout, sends the goal with 100 ms retries,
+  prints each received feedback as `feedback:` plus `field: value` lines, and
+  finishes with `status: <Succeeded|Canceled|Aborted|Rejected>` and result
+  fields. `--cancel-after-ms N` sends a cancel frame N ms after goal start
+  while continuing to wait for the final result. Missing definitions/JSON/
+  server, schema mismatch, malformed frames or timeout exit 1; usage errors
+  exit 2.
 
 ## Topic tools
 
@@ -230,7 +271,10 @@ flesh topic hz <topic> [--count N] [--timeout-ms N]
   prints fields (or raw hex for unknown schemas).
 - `hz` prints average receive rate for a topic.
 - These tools use the control plane; bulk tensor topics are not published or
-  decoded by `topic pub/echo/hz`.
+  decoded by `topic pub/echo/hz`. `topic echo`/`hz` detect statically declared
+  bulk/tensor topics and exit 1 with a clear control-plane-only diagnostic
+  instead of waiting for a timeout; `topic pub --lane bulk` likewise reports
+  control-lanes-only.
 
 ## Completion and version
 
@@ -244,8 +288,9 @@ flesh help
 generated scripts call the hidden `__complete` command, which returns:
 
 - commands/subcommands and flags, including `launch` (`--arg`, build flags),
-  `param` (`--timeout-ms`, `get`/`set`/`list`/`dump`) and `service` (`list`,
-  `type`, `info`, `call`);
+  `param` (`--count`, `--timeout-ms`, `get`/`set`/`watch`/`list`/`dump`),
+  `service` (`list`, `type`, `info`, `call`), and `action` (`list`, `info`,
+  `call`, `--timeout-ms`, `--cancel-after-ms`);
 - `run` packages/nodes and `--param`, plus `launch` packages and launch file
   names (from visible workspaces);
 - Message names (including `topic pub <topic>` message types filtered
@@ -254,13 +299,14 @@ generated scripts call the hidden `__complete` command, which returns:
 - active node names/ids, active topic names for `topic info`/`echo`/`hz`/
   `pub` (active topics from live discovery metadata/frames only; uncreated
   source-declared topics are not offered), active parameter names for
-  `param get/set`, and active service names for
-  `service type/info/call` (from live discovery metadata including client
-  registrations, with a short local cache); local `Package.Service` type names
-  for the second `service call` positional;
+  `param get/set/watch`, active service names for `service type/info/call`
+  (from live discovery metadata including client registrations, with a short
+  local cache), active action names for `action info/call`; local
+  `Package.Service`/`Package.Action` type names for the second positional;
 - partial JSON request payloads for `flesh topic pub` (from the local `.msg`
-  message fields) and `flesh service call` (from the local `.srv` request
-  fields): with an empty current word immediately after the message/service
+  message fields), `flesh service call` (from the local `.srv` request
+  fields) and `flesh action call` (from the local `.action` goal fields): with
+  an empty current word immediately after the message/service/action
   type it offers a complete JSON template with default values (numbers `0`,
   booleans `false`, strings `""`, lists `[]`, nested objects expanded), ready
   to edit; after typing `{`/`{"` it completes field names at the current
@@ -297,9 +343,9 @@ flesh completion fish > ~/.config/fish/completions/flesh.fish
   and validated with process start time.
 - Active discovery cache for completion lives at
   `$XDG_RUNTIME_DIR/flesh-active-cache` (fallback `$HOME/.cache/flesh/active-cache`)
-  and expires after 2000 ms; it stores nodes, topics, parameters and live
+  and expires after 2000 ms; it stores nodes, topics, parameters, live
   services from both servers and clients (`service <node-id> <name> <type>`
-  lines).
+  lines), and live actions (`action <node-id> <name> <type>` lines).
 - Node runtime configuration is read by the core package from `FLESH_*`
   environment variables (`FLESH_ROBOT_ID`, `FLESH_CONTROL_PORT`,
   `FLESH_BULK_PORT`, `FLESH_DISCOVERY_PORT`, `FLESH_PEERS`, `FLESH_PARAMS`).

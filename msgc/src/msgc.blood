@@ -25,6 +25,13 @@ pub struct ServiceDef {
     pub response_fields: Vec<Field>,
 }
 
+pub struct ActionDef {
+    pub name: str,
+    pub goal_fields: Vec<Field>,
+    pub result_fields: Vec<Field>,
+    pub feedback_fields: Vec<Field>,
+}
+
 priv enum TypeMap {
     Ok { ty: str },
     FixedArray,
@@ -383,6 +390,193 @@ pub fn service_schema_id(ns: str, svc: view ServiceDef) -> u64 {
     fnv1a64(service_canonical(ns, svc.name, svc.request_fields.clone(), svc.response_fields.clone()))
 }
 
+priv fn action_canonical(
+    ns: str,
+    name: str,
+    goal_fields: Vec<Field>,
+    result_fields: Vec<Field>,
+    feedback_fields: Vec<Field>,
+) -> str {
+    let out = ""
+    out.push(ns)
+    out.push(".")
+    out.push(name)
+    out.push("{goal:")
+    out.push(fields_canonical(goal_fields))
+    out.push("result:")
+    out.push(fields_canonical(result_fields))
+    out.push("feedback:")
+    out.push(fields_canonical(feedback_fields))
+    out.push("}")
+    out
+}
+
+pub fn action_goal_schema_id(ns: str, action: view ActionDef) -> u64 {
+    fnv1a64(canonical(ns, "${action.name}Goal", action.goal_fields.clone()))
+}
+
+pub fn action_result_schema_id(ns: str, action: view ActionDef) -> u64 {
+    fnv1a64(canonical(ns, "${action.name}Result", action.result_fields.clone()))
+}
+
+pub fn action_feedback_schema_id(ns: str, action: view ActionDef) -> u64 {
+    fnv1a64(canonical(ns, "${action.name}Feedback", action.feedback_fields.clone()))
+}
+
+pub fn action_schema_id(ns: str, action: view ActionDef) -> u64 {
+    fnv1a64(action_canonical(
+        ns,
+        action.name,
+        action.goal_fields.clone(),
+        action.result_fields.clone(),
+        action.feedback_fields.clone(),
+    ))
+}
+
+priv fn parse_action(path: str, name: str, source: str) -> Option<ActionDef> needs { std.sys.Stdio } {
+    let lines = std.text.lines(source)
+    let goal_fields = Vec.new<Field>()
+    let result_fields = Vec.new<Field>()
+    let feedback_fields = Vec.new<Field>()
+    let seen_goal = Vec.new<str>()
+    let seen_result = Vec.new<str>()
+    let seen_feedback = Vec.new<str>()
+    let section: u8 = 0u8
+    let separators: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let lineno = i + 1u64
+        let raw = lines[i]
+        let line = clean_line(without_comment(raw))
+        if std.text.len(line) > 0u64 {
+            if line == "---" {
+                if separators >= 2u64 {
+                    eprint("${path}:${lineno}: too many '---' separators (expected 2)\n")
+                    return .None
+                }
+                separators += 1u64
+                section = separators.to_u8()
+            } else {
+                let field = match parse_field_line(path, lineno, line) {
+                    .Some(f) => f,
+                    .None => return .None,
+                }
+                let fname = field.name.clone()
+                let dup = false
+                if section == 0u8 {
+                    let j: u64 = 0u64
+                    while j < seen_goal.len() {
+                        if seen_goal[j] == fname {
+                            dup = true
+                        }
+                        j += 1u64
+                    }
+                    if dup {
+                        eprint("${path}:${lineno}: duplicate field '${fname}'\n")
+                        return .None
+                    }
+                    seen_goal.push(fname)
+                    goal_fields.push(field)
+                } else if section == 1u8 {
+                    let j: u64 = 0u64
+                    while j < seen_result.len() {
+                        if seen_result[j] == fname {
+                            dup = true
+                        }
+                        j += 1u64
+                    }
+                    if dup {
+                        eprint("${path}:${lineno}: duplicate field '${fname}'\n")
+                        return .None
+                    }
+                    seen_result.push(fname)
+                    result_fields.push(field)
+                } else {
+                    let j: u64 = 0u64
+                    while j < seen_feedback.len() {
+                        if seen_feedback[j] == fname {
+                            dup = true
+                        }
+                        j += 1u64
+                    }
+                    if dup {
+                        eprint("${path}:${lineno}: duplicate field '${fname}'\n")
+                        return .None
+                    }
+                    seen_feedback.push(fname)
+                    feedback_fields.push(field)
+                }
+            }
+        }
+        i += 1u64
+    }
+    if separators != 2u64 {
+        eprint("${path}: expected exactly two '---' separators\n")
+        return .None
+    }
+    .Some(ActionDef { name: name.clone(), goal_fields, result_fields, feedback_fields })
+}
+
+priv fn action_struct_source(type_name: str, fields: Vec<Field>, schema: u64) -> str {
+    let out = ""
+    out.push("@derive(bind.Pack, std.Eq, std.Show)\n")
+    out.push("pub struct ")
+    out.push(type_name)
+    out.push(" {\n")
+    let i: u64 = 0u64
+    while i < fields.len() {
+        out.push("    pub ")
+        out.push(fields[i].name)
+        out.push(": ")
+        out.push(fields[i].ty)
+        out.push(",\n")
+        i += 1u64
+    }
+    out.push("}\n\n")
+    out.push("impl flesh.Message for ")
+    out.push(type_name)
+    out.push(" {\n    fn schema_id() -> u64 {\n        0x")
+    out.push(std.text.fmt_hex_u64(schema, 16u64))
+    out.push("u64\n    }\n}\n\n")
+    out
+}
+
+priv fn generate_action(ns: str, action: view ActionDef, source: str) -> str {
+    let goal_schema = action_goal_schema_id(ns, action)
+    let result_schema = action_result_schema_id(ns, action)
+    let feedback_schema = action_feedback_schema_id(ns, action)
+    let schema = action_schema_id(ns, action)
+    let out = ""
+    out.push("// Generated by msgc from ")
+    out.push(source)
+    out.push(" -- do not edit by hand.\n")
+    out.push("namespace ")
+    out.push(ns)
+    out.push("\n\n")
+    out.push(action_struct_source("${action.name}Goal", action.goal_fields.clone(), goal_schema))
+    out.push(action_struct_source("${action.name}Result", action.result_fields.clone(), result_schema))
+    out.push(action_struct_source("${action.name}Feedback", action.feedback_fields.clone(), feedback_schema))
+    out.push("impl flesh.Action for ")
+    out.push(action.name)
+    out.push("Goal {\n")
+    out.push("    fn action_type_name() -> str {\n        \"")
+    out.push(ns)
+    out.push(".")
+    out.push(action.name)
+    out.push("\".clone()\n    }\n")
+    out.push("    fn action_schema_id() -> u64 {\n        0x")
+    out.push(std.text.fmt_hex_u64(schema, 16u64))
+    out.push("u64\n    }\n")
+    out.push("    fn result_schema_id() -> u64 {\n        0x")
+    out.push(std.text.fmt_hex_u64(result_schema, 16u64))
+    out.push("u64\n    }\n")
+    out.push("    fn feedback_schema_id() -> u64 {\n        0x")
+    out.push(std.text.fmt_hex_u64(feedback_schema, 16u64))
+    out.push("u64\n    }\n")
+    out.push("}\n")
+    out
+}
+
 priv fn parse_service(path: str, name: str, source: str) -> Option<ServiceDef> needs { std.sys.Stdio } {
     let lines = std.text.lines(source)
     let request_fields = Vec.new<Field>()
@@ -639,6 +833,25 @@ priv fn is_service_file(name: str) -> bool {
     std.text.ends_with(name, ".srv")
 }
 
+pub fn load_action_file(path: str, name: str) -> Option<ActionDef> needs { std.sys.Fs, std.sys.Stdio } {
+    let source_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.Malformed { .. } => {
+            eprint("${path}: invalid UTF-8\n")
+            .None
+        },
+        std.sys.IoError { .. } => {
+            eprint("msgc: cannot read ${path}\n")
+            .None
+        },
+    }
+    match source_opt {
+        .None => .None,
+        .Some(source) => parse_action(path, name, source),
+    }
+}
+
 pub fn load_message_file(path: str, name: str) -> Option<Message> needs { std.sys.Fs, std.sys.Stdio } {
     let source_opt: Option<str> = try {
         .Some(std.sys.Fs.read_text(path)?)
@@ -684,6 +897,84 @@ pub fn compile_services(ns: str, services_dir: str, out_dir: str) -> u8 needs { 
         },
     }
     code
+}
+
+pub fn compile_actions(ns: str, actions_dir: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let code = try {
+        run_actions_dir(ns, actions_dir, out_dir)?
+    } catch {
+        e => {
+            eprint("msgc: $e\n")
+            1u8
+        },
+    }
+    code
+}
+
+priv fn is_action_file(name: str) -> bool {
+    std.text.ends_with(name, ".action")
+}
+
+priv fn run_actions_dir(ns: str, actions_dir: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(actions_dir)? {
+        eprint("msgc: actions directory not found: ${actions_dir}\n")
+        return 1u8
+    }
+    let entries = std.sys.Fs.list(actions_dir)?
+    let files = Vec.new<str>()
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        if is_action_file(entries[ei].name) {
+            files.push(entries[ei].name.clone())
+        }
+        ei += 1u64
+    }
+    if files.len() == 0u64 {
+        eprint("msgc: no .action files in ${actions_dir}\n")
+        return 1u8
+    }
+    std.sys.Fs.make_dir_all(out_dir)?
+    let i: u64 = 0u64
+    while i < files.len() {
+        let fname = files[i]
+        let stem = try {
+            std.text.strip_suffix(fname, ".action")?
+        } catch {
+            _ => "",
+        }
+        let in_path = "${actions_dir}/${fname}"
+        if !is_capitalized(stem) {
+            eprint("${in_path}: action file name must be a Capitalized identifier\n")
+            return 1u8
+        }
+        let source_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(in_path)?)
+        } catch {
+            std.Malformed { .. } => {
+                eprint("${in_path}: invalid UTF-8\n")
+                .None
+            },
+            std.sys.IoError { .. } => {
+                eprint("msgc: cannot read ${in_path}\n")
+                .None
+            },
+        }
+        match source_opt {
+            .None => return 1u8,
+            .Some(source) => {
+                match parse_action(in_path, stem, source) {
+                    .None => return 1u8,
+                    .Some(action) => {
+                        let content = generate_action(ns, action, fname)
+                        let out_path = "${out_dir}/${snake_case(stem)}.blood"
+                        std.sys.Fs.write(out_path, std.bytes.of_str(content))?
+                    },
+                }
+            },
+        }
+        i += 1u64
+    }
+    0u8
 }
 
 priv fn run_services_dir(ns: str, services_dir: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {

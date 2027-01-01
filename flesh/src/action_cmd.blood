@@ -1,0 +1,721 @@
+/// Live action inspection and goal invocation commands.
+namespace flesh
+
+priv struct ActionServerView {
+    robot_id: u64,
+    node_name: str,
+    host: str,
+    control_port: u16,
+    goals: u64,
+    feedbacks: u64,
+    cancels: u64,
+    last_client_id: u64,
+}
+
+priv struct ActionGroup {
+    name: str,
+    action_id: u32,
+    type_name: str,
+    schema_id: u64,
+    servers: Vec<ActionServerView>,
+}
+
+priv struct ActionEndpoint {
+    robot_id: u64,
+    host: str,
+    control_port: u16,
+}
+
+priv fn action_usage() needs { std.sys.Stdio } {
+    eprint("usage: flesh action list [--timeout-ms N]\n")
+    eprint("       flesh action info <action> [--timeout-ms N]\n")
+    eprint("       flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N]\n")
+}
+
+priv fn action_has_help(argv: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn cmd_action(argv: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    if argv.len() == 0u64 {
+        action_usage()
+        return 2u8
+    }
+    let sub = argv[0]
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        action_usage()
+        return 0u8
+    }
+    let rest = Vec.new<str>()
+    let i: u64 = 1u64
+    while i < argv.len() {
+        rest.push(argv[i].clone())
+        i += 1u64
+    }
+    if sub == "list" {
+        return cmd_action_list(rest)
+    }
+    if sub == "info" {
+        return cmd_action_info(rest)
+    }
+    if sub == "call" {
+        return cmd_action_call(rest)
+    }
+    eprint("${red("error:")} unknown action command '${sub}'\n")
+    action_usage()
+    2u8
+}
+
+priv fn action_find_group(groups: Vec<ActionGroup>, name: str, type_name: str, schema_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < groups.len() {
+        let g = groups[i]
+        if g.name == name && g.type_name == type_name && g.schema_id == schema_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn collect_action_groups(nodes: Vec<NodeInfo>) -> Vec<ActionGroup> {
+    let groups = Vec.new<ActionGroup>()
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        let n = nodes[ni]
+        let si: u64 = 0u64
+        while si < n.actions.len() {
+            let act = n.actions[si]
+            let found = action_find_group(groups, act.name, act.type_name, act.schema_id)
+            let gi: u64 = match found {
+                .Some(v) => v,
+                .None => {
+                    groups.push(ActionGroup {
+                        name: act.name.clone(),
+                        action_id: act.action_id,
+                        type_name: act.type_name.clone(),
+                        schema_id: act.schema_id,
+                        servers: Vec.new<ActionServerView>(),
+                    })
+                    groups.len() - 1u64
+                },
+            }
+            let exists: bool = false
+            let sj: u64 = 0u64
+            while sj < groups[gi].servers.len() {
+                if groups[gi].servers[sj].robot_id == n.robot_id {
+                    exists = true
+                }
+                sj += 1u64
+            }
+            if !exists {
+                let goals: u64 = 0u64
+                let feedbacks: u64 = 0u64
+                let cancels: u64 = 0u64
+                let last_client_id: u64 = 0u64
+                let ai: u64 = 0u64
+                while ai < n.action_activity.len() {
+                    let a = n.action_activity[ai]
+                    if a.action_id == act.action_id && a.schema_id == act.schema_id {
+                        goals = a.goals
+                        feedbacks = a.feedbacks
+                        cancels = a.cancels
+                        last_client_id = a.last_client_id
+                    }
+                    ai += 1u64
+                }
+                groups[gi].servers.push(ActionServerView {
+                    robot_id: n.robot_id,
+                    node_name: n.name.clone(),
+                    host: n.host.clone(),
+                    control_port: n.control_port,
+                    goals,
+                    feedbacks,
+                    cancels,
+                    last_client_id,
+                })
+            }
+            si += 1u64
+        }
+        ni += 1u64
+    }
+    groups
+}
+
+priv fn action_node_label(nodes: Vec<NodeInfo>, id: u64) -> str {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].robot_id == id {
+            if std.text.len(nodes[i].name) > 0u64 {
+                return "${nodes[i].name} (id=${id})"
+            }
+            return "id=${id}".clone()
+        }
+        i += 1u64
+    }
+    "id=${id}".clone()
+}
+
+pub fn cmd_action_list(argv: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    if action_has_help(argv) {
+        eprint("usage: flesh action list [--timeout-ms N]\n")
+        return 0u8
+    }
+    let timeout_ms: u64 = 1300u64
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--timeout-ms" {
+            if i + 1u64 >= argv.len() {
+                eprint("${red("error:")} --timeout-ms requires a value\n")
+                return 2u8
+            }
+            timeout_ms = try {
+                std.num.parse_u64(argv[i + 1u64])?
+            } catch {
+                _ => {
+                    eprint("${red("error:")} bad timeout '${argv[i + 1u64]}'\n")
+                    return 2u8
+                },
+            }
+            i += 2u64
+        } else if std.text.starts_with(a, "-") {
+            eprint("${red("error:")} unknown option '${a}'\n")
+            return 2u8
+        } else {
+            eprint("${red("error:")} too many arguments for action list\n")
+            return 2u8
+        }
+    }
+    let roots = workspace_roots(find_workspace_root())
+    let obs = match observe_session_roots(roots, timeout_ms) {
+        .Some(o) => o,
+        .None => return 1u8,
+    }
+    let groups = collect_action_groups(obs.nodes)
+    if groups.len() == 0u64 {
+        say("${yellow("No active actions found")} ${dim("(waited ${timeout_ms} ms)")}\n")
+        return 0u8
+    }
+    let rows = Vec.new<Vec<str>>()
+    let gi: u64 = 0u64
+    while gi < groups.len() {
+        let g = groups[gi]
+        let goals: u64 = 0u64
+        let feedbacks: u64 = 0u64
+        let cancels: u64 = 0u64
+        let si: u64 = 0u64
+        while si < g.servers.len() {
+            goals += g.servers[si].goals
+            feedbacks += g.servers[si].feedbacks
+            cancels += g.servers[si].cancels
+            si += 1u64
+        }
+        let row = Vec.new<str>()
+        row.push(g.name.clone())
+        row.push(g.type_name.clone())
+        row.push("0x${std.text.fmt_hex_u64(g.schema_id, 16u64)}")
+        row.push("${g.servers.len()}")
+        row.push("${goals}")
+        row.push("${feedbacks}")
+        row.push("${cancels}")
+        rows.push(row)
+        gi += 1u64
+    }
+    let headers: Vec<str> = [
+        "ACTION".clone(),
+        "TYPE".clone(),
+        "SCHEMA".clone(),
+        "SERVERS".clone(),
+        "GOALS".clone(),
+        "FEEDBACKS".clone(),
+        "CANCELS".clone(),
+    ]
+    say(table(headers, rows))
+    say("${dim("${rows.len()} active action group(s), observed over ${timeout_ms} ms")}\n")
+    0u8
+}
+
+pub fn cmd_action_info(argv: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    if action_has_help(argv) {
+        eprint("usage: flesh action info <action> [--timeout-ms N]\n")
+        return 0u8
+    }
+    let target = ""
+    let have_target = false
+    let timeout_ms: u64 = 1300u64
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--timeout-ms" {
+            if i + 1u64 >= argv.len() {
+                eprint("${red("error:")} --timeout-ms requires a value\n")
+                return 2u8
+            }
+            timeout_ms = try {
+                std.num.parse_u64(argv[i + 1u64])?
+            } catch {
+                _ => {
+                    eprint("${red("error:")} bad timeout '${argv[i + 1u64]}'\n")
+                    return 2u8
+                },
+            }
+            i += 2u64
+        } else if std.text.starts_with(a, "-") {
+            eprint("${red("error:")} unknown option '${a}'\n")
+            return 2u8
+        } else if !have_target {
+            target = a.clone()
+            have_target = true
+            i += 1u64
+        } else {
+            eprint("${red("error:")} too many arguments for action info\n")
+            return 2u8
+        }
+    }
+    if !have_target || std.text.len(target) == 0u64 {
+        eprint("${red("error:")} missing action name\n")
+        return 2u8
+    }
+    let roots = workspace_roots(find_workspace_root())
+    let obs = match observe_session_roots(roots, timeout_ms) {
+        .Some(o) => o,
+        .None => return 1u8,
+    }
+    let groups = collect_action_groups(obs.nodes)
+    let matching = Vec.new<ActionGroup>()
+    let gi: u64 = 0u64
+    while gi < groups.len() {
+        if groups[gi].name == target {
+            matching.push(groups[gi].clone())
+        }
+        gi += 1u64
+    }
+    if matching.len() == 0u64 {
+        eprint("${red("error:")} action not found: ${target}\n")
+        return 1u8
+    }
+    say(section("Action ${target}"))
+    say(kv("Action ID", "0x${std.text.fmt_hex_u64(matching[0].action_id.to_u64(), 8u64)} (${matching[0].action_id})"))
+    say(kv("Groups", "${matching.len()}"))
+    let mi: u64 = 0u64
+    while mi < matching.len() {
+        let g = matching[mi]
+        say(section("Type ${g.type_name}"))
+        say(kv("Schema", "0x${std.text.fmt_hex_u64(g.schema_id, 16u64)}"))
+        say(kv("Servers", "${g.servers.len()}"))
+        let si: u64 = 0u64
+        while si < g.servers.len() {
+            let s = g.servers[si]
+            let label = if std.text.len(s.node_name) > 0u64 {
+                "${green(s.node_name)} ${dim("(id=${s.robot_id})")} ${s.host}:${s.control_port}"
+            } else {
+                "id=${s.robot_id} ${s.host}:${s.control_port}".clone()
+            }
+            let activity = "goals=${s.goals} feedbacks=${s.feedbacks} cancels=${s.cancels}"
+            let extra = if s.last_client_id != 0u64 {
+                " last_client=${action_node_label(obs.nodes, s.last_client_id)}"
+            } else {
+                "".clone()
+            }
+            say(bullet("${label} ${dim(activity)}${extra}"))
+            si += 1u64
+        }
+        mi += 1u64
+    }
+    0u8
+}
+
+priv fn encode_action_fields(
+    fields: Vec<msgc.Field>,
+    json_text: str,
+    package: str,
+    messages: Vec<MessageInfo>,
+) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    let json_bytes = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(json_bytes.view_of())
+    let out = Vec.with_capacity_u8(128u64)
+    let ok: bool = try {
+        let good: bool = true
+        let i: u64 = 0u64
+        while i < fields.len() && good {
+            let f = fields[i]
+            let fc = cur.field(f.name)?
+            good = encode_value_into(f.ty, fc, package, messages, mut out)?
+            i += 1u64
+        }
+        good
+    } catch {
+        std.json.Bad { .. } => {
+            eprint("${red("error:")} invalid JSON action goal\n")
+            false
+        },
+    }
+    if !ok {
+        eprint("${red("error:")} action goal JSON does not match the action definition\n")
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn action_status_name(tag: u8) -> str {
+    match tag {
+        1u8 => "Succeeded".clone(),
+        2u8 => "Canceled".clone(),
+        3u8 => "Aborted".clone(),
+        4u8 => "Rejected".clone(),
+        _ => "Unknown".clone(),
+    }
+}
+
+priv fn find_action_endpoint(
+    action_name: str,
+    schema_id: u64,
+    deadline: u64,
+) -> Option<ActionEndpoint> needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.os.Libc,
+    std.sys.Stdio,
+} {
+    let found: Option<ActionEndpoint> = .None
+    let mismatched = false
+    let remote_schema: u64 = 0u64
+    while found is .None && std.perf.now_ns() < deadline {
+        let now = std.perf.now_ns()
+        let remain_ms = (deadline - now) / 1_000_000u64
+        let slice_ms: u64 = if remain_ms == 0u64 {
+            1u64
+        } else if remain_ms < 250u64 {
+            remain_ms
+        } else {
+            250u64
+        }
+        let nodes = discover_nodes(slice_ms)
+        let best_id: u64 = 0u64
+        let have_best = false
+        let best_host = ""
+        let best_port: u16 = 0u16
+        let ni: u64 = 0u64
+        while ni < nodes.len() {
+            let n = nodes[ni]
+            let ai: u64 = 0u64
+            while ai < n.actions.len() {
+                let act = n.actions[ai]
+                if act.name == action_name {
+                    if act.schema_id == schema_id {
+                        if !have_best || n.robot_id < best_id {
+                            best_id = n.robot_id
+                            best_host = n.host.clone()
+                            best_port = n.control_port
+                            have_best = true
+                        }
+                    } else {
+                        mismatched = true
+                        remote_schema = act.schema_id
+                    }
+                }
+                ai += 1u64
+            }
+            ni += 1u64
+        }
+        if have_best {
+            found = .Some(ActionEndpoint {
+                robot_id: best_id,
+                host: best_host,
+                control_port: best_port,
+            })
+        }
+    }
+    match found {
+        .Some(ep) => .Some(ep),
+        .None => {
+            if mismatched {
+                eprint("${red("error:")} schema mismatch for action '${action_name}': local 0x${std.text.fmt_hex_u64(schema_id, 16u64)}, server 0x${std.text.fmt_hex_u64(remote_schema, 16u64)}\n")
+            } else {
+                eprint("${red("error:")} no active action server for '${action_name}'\n")
+            }
+            .None
+        },
+    }
+}
+
+pub fn cmd_action_call(argv: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    if action_has_help(argv) {
+        eprint("usage: flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N]\n")
+        return 0u8
+    }
+    let action_name = ""
+    let type_name = ""
+    let goal_json = ""
+    let positionals: u64 = 0u64
+    let timeout_ms: u64 = 3000u64
+    let cancel_after_ms: u64 = 0u64
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--timeout-ms" || a == "--cancel-after-ms" {
+            if i + 1u64 >= argv.len() {
+                eprint("${red("error:")} ${a} requires a value\n")
+                return 2u8
+            }
+            let parsed = try {
+                std.num.parse_u64(argv[i + 1u64])?
+            } catch {
+                _ => {
+                    eprint("${red("error:")} bad value for ${a}\n")
+                    return 2u8
+                },
+            }
+            if a == "--timeout-ms" { timeout_ms = parsed } else { cancel_after_ms = parsed }
+            i += 2u64
+        } else if std.text.starts_with(a, "-") {
+            eprint("${red("error:")} unknown option '${a}'\n")
+            return 2u8
+        } else if positionals == 0u64 {
+            action_name = a.clone()
+            positionals += 1u64
+            i += 1u64
+        } else if positionals == 1u64 {
+            type_name = a.clone()
+            positionals += 1u64
+            i += 1u64
+        } else if positionals == 2u64 {
+            goal_json = a.clone()
+            positionals += 1u64
+            i += 1u64
+        } else {
+            eprint("${red("error:")} too many arguments for action call\n")
+            return 2u8
+        }
+    }
+    if positionals != 3u64 {
+        eprint("usage: flesh action call <action> <Package.Action> <goal-json> [options]\n")
+        return 2u8
+    }
+    let roots = workspace_roots(find_workspace_root())
+    let actions = match collect_actions_roots(roots.clone()) {
+        .Some(a) => a,
+        .None => return 1u8,
+    }
+    let idx = match find_action_by_type(actions.clone(), type_name) {
+        .Some(v) => v,
+        .None => {
+            eprint("${red("error:")} local action definition not found or ambiguous: ${type_name}\n")
+            return 1u8
+        },
+    }
+    let spec = actions[idx]
+    let messages = match collect_messages_roots(roots) {
+        .Some(m) => m,
+        .None => return 1u8,
+    }
+    let goal_bytes = match encode_action_fields(
+        spec.goal_fields.clone(),
+        goal_json,
+        spec.package.clone(),
+        messages.clone(),
+    ) {
+        .Some(b) => b,
+        .None => return 1u8,
+    }
+    let start = std.perf.now_ns()
+    let deadline = std.u64.saturating_add(start, std.u64.saturating_mul(timeout_ms, 1_000_000u64))
+    let endpoint = match find_action_endpoint(action_name.clone(), spec.schema_id, deadline) {
+        .Some(ep) => ep,
+        .None => return 1u8,
+    }
+    let send_start = std.perf.now_ns()
+    let dest = try {
+        std.sys.SocketAddr.parse_ip(endpoint.host.clone(), endpoint.control_port)?
+    } catch {
+        _ => {
+            eprint("${red("error:")} bad action server address\n")
+            return 1u8
+        },
+    }
+    let sock = try {
+        std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+    } catch {
+        _ => {
+            eprint("${red("error:")} could not open UDP control socket\n")
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move sock)
+    let nb = try {
+        std.sys.Net.set_nonblocking(sock, true)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !nb {
+        eprint("${red("error:")} could not configure UDP control socket\n")
+        return 1u8
+    }
+    let action_id = topic_id_of_name(action_name)
+    let requester_id = client_id()
+    let request_id = (request_id_seed() | 1u64)
+    let goal_body = Vec.with_capacity_u8(goal_bytes.len() + 1u64)
+    goal_body.push_byte(1u8)
+    goal_body.push_bytes(goal_bytes.view_of())
+    let cancel_body = Vec.with_capacity_u8(2u64)
+    cancel_body.push_byte(5u8)
+    let goal_frame = encode_service_wire(
+        requester_id,
+        action_id,
+        spec.schema_id,
+        request_id,
+        std.perf.now_ns(),
+        goal_body.view_of(),
+    )
+    let cancel_frame = encode_service_wire(
+        requester_id,
+        action_id,
+        spec.schema_id,
+        request_id,
+        std.perf.now_ns(),
+        cancel_body.view_of(),
+    )
+    let buf = std.bytes.Bytes.with_capacity(52u64 + 60_000u64)
+    let next_send = std.perf.now_ns()
+    let cancel_sent = false
+    let running = true
+    while running {
+        let now = std.perf.now_ns()
+        if cancel_after_ms > 0u64 && !cancel_sent && now >= std.u64.saturating_add(send_start, std.u64.saturating_mul(cancel_after_ms, 1_000_000u64)) {
+            let _ = try {
+                let _ = std.sys.Net.send_to(sock, dest, cancel_frame.view_of())?
+                true
+            } catch {
+                _ => false,
+            }
+            cancel_sent = true
+        }
+        if now >= next_send {
+            let _ = try {
+                let _ = std.sys.Net.send_to(sock, dest, goal_frame.view_of())?
+                true
+            } catch {
+                _ => false,
+            }
+            next_send = std.u64.saturating_add(now, 100_000_000u64)
+        }
+        let draining = true
+        while draining {
+            buf.clear()
+            let got: Option<std.sys.DatagramInfo> = try {
+                .Some(std.sys.Net.recv_from(sock, mut buf, 52u64 + 60_000u64)?)
+            } catch {
+                _ => .None,
+            }
+            match got {
+                .None => draining = false,
+                .Some(info) => {
+                    let data = buf.view_of()[0u64..info.len]
+                    match decode_service_wire(data) {
+                        .Some(rh) => {
+                            if rh.sender_id == endpoint.robot_id
+                                && rh.topic_id == action_id
+                                && rh.seq == request_id
+                                && info.addr == dest
+                                && data.len() >= 52u64
+                            {
+                                let payload = data[52u64..]
+                                if payload.len() >= 1u64 && payload[0] == 3u8
+                                    && rh.schema_id == spec.feedback_schema_id
+                                {
+                                    match decode_service_fields(
+                                        spec.feedback_fields.clone(),
+                                        payload[1u64..],
+                                        spec.package.clone(),
+                                        messages.clone(),
+                                    ) {
+                                        .Some(text) => {
+                                            say("${yellow("feedback")}:\n${text}")
+                                        },
+                                        .None => {
+                                            eprint("${red("error:")} malformed action feedback\n")
+                                            return 1u8
+                                        },
+                                    }
+                                } else if payload.len() >= 2u64 && payload[0] == 4u8
+                                    && rh.schema_id == spec.schema_id
+                                {
+                                    let status = action_status_name(payload[1])
+                                    say("${bold("status")}: ${status}\n")
+                                    match decode_service_fields(
+                                        spec.result_fields.clone(),
+                                        payload[2u64..],
+                                        spec.package.clone(),
+                                        messages.clone(),
+                                    ) {
+                                        .Some(text) => say(text),
+                                        .None => {
+                                            eprint("${red("error:")} malformed action result\n")
+                                            return 1u8
+                                        },
+                                    }
+                                    return 0u8
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+            }
+        }
+        if std.perf.now_ns() >= deadline {
+            eprint("${red("error:")} timed out waiting for action '${action_name}'\n")
+            return 1u8
+        }
+        std.time.sleep(std.time.nanos(2_000_000u64))
+    }
+    0u8
+}
+
+priv fn request_id_seed() -> u64 needs { std.sys.Process } {
+    let t = std.perf.now_ns()
+    let pid = std.sys.Process.pid().to_u64()
+    (t & 0x0000_FFFF_FFFF_FFFFu64) ^ (pid << 32u64)
+}

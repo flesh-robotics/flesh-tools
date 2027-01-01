@@ -13,6 +13,8 @@ priv struct ServiceServerView {
     calls: u64,
     retries: u64,
     last_client_id: u64,
+    last_latency_us: u64,
+    max_latency_us: u64,
 }
 
 priv struct ServiceClientView {
@@ -20,6 +22,11 @@ priv struct ServiceClientView {
     node_name: str,
     host: str,
     control_port: u16,
+    attempts: u64,
+    successes: u64,
+    failures: u64,
+    timeouts: u64,
+    inflight: u64,
 }
 
 priv struct ServiceGroup {
@@ -146,6 +153,8 @@ priv fn collect_service_groups(nodes: Vec<NodeInfo>) -> Vec<ServiceGroup> {
                 let calls: u64 = 0u64
                 let retries: u64 = 0u64
                 let last_client_id: u64 = 0u64
+                let last_latency_us: u64 = 0u64
+                let max_latency_us: u64 = 0u64
                 let ai: u64 = 0u64
                 while ai < n.service_activity.len() {
                     let a = n.service_activity[ai]
@@ -153,6 +162,8 @@ priv fn collect_service_groups(nodes: Vec<NodeInfo>) -> Vec<ServiceGroup> {
                         calls = a.calls
                         retries = a.retries
                         last_client_id = a.last_client_id
+                        last_latency_us = a.last_latency_us
+                        max_latency_us = a.max_latency_us
                     }
                     ai += 1u64
                 }
@@ -164,6 +175,8 @@ priv fn collect_service_groups(nodes: Vec<NodeInfo>) -> Vec<ServiceGroup> {
                     calls,
                     retries,
                     last_client_id,
+                    last_latency_us,
+                    max_latency_us,
                 })
             }
             si += 1u64
@@ -195,11 +208,33 @@ priv fn collect_service_groups(nodes: Vec<NodeInfo>) -> Vec<ServiceGroup> {
                 cj += 1u64
             }
             if !exists {
+                let attempts: u64 = 0u64
+                let successes: u64 = 0u64
+                let failures: u64 = 0u64
+                let timeouts: u64 = 0u64
+                let inflight: u64 = 0u64
+                let cai: u64 = 0u64
+                while cai < n.service_client_activity.len() {
+                    let a = n.service_client_activity[cai]
+                    if a.service_id == cli.service_id && a.schema_id == cli.schema_id {
+                        attempts = a.attempts
+                        successes = a.successes
+                        failures = a.failures
+                        timeouts = a.timeouts
+                        inflight = a.inflight
+                    }
+                    cai += 1u64
+                }
                 groups[gi].clients.push(ServiceClientView {
                     robot_id: n.robot_id,
                     node_name: n.name.clone(),
                     host: n.host.clone(),
                     control_port: n.control_port,
+                    attempts,
+                    successes,
+                    failures,
+                    timeouts,
+                    inflight,
                 })
             }
             ci += 1u64
@@ -492,6 +527,7 @@ pub fn cmd_service_info(argv: Vec<str>) -> u8 needs {
                 let caller = service_node_label(obs.nodes, s.last_client_id)
                 activity.push(" last_client=${caller}")
             }
+            activity.push(" last_us=${s.last_latency_us} max_us=${s.max_latency_us}")
             say(bullet("${label} ${dim(activity)}"))
             si += 1u64
         }
@@ -504,7 +540,8 @@ pub fn cmd_service_info(argv: Vec<str>) -> u8 needs {
             } else {
                 "id=${c.robot_id} ${c.host}:${c.control_port}".clone()
             }
-            say(bullet(label))
+            let cact = "calls=${c.attempts} ok=${c.successes} errors=${c.failures} timeouts=${c.timeouts} inflight=${c.inflight}"
+            say(bullet("${label} ${dim(cact)}"))
             ci += 1u64
         }
         mi += 1u64

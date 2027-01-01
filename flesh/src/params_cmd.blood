@@ -7,6 +7,7 @@ priv const PARAM_SERVICE_SCHEMA_CANONICAL: str = "flesh.SetParameter{request:nam
 priv fn param_usage() needs { std.sys.Stdio } {
     eprint("usage: flesh param get <node-name|id> <param-name> [--timeout-ms N]\n")
     eprint("       flesh param set <node-name|id> <param-name> <value> [--timeout-ms N]\n")
+    eprint("       flesh param watch <node-name|id> <param-name> [--count N] [--timeout-ms N]\n")
     eprint("       flesh param list <node-name|id> [--timeout-ms N]\n")
     eprint("       flesh param dump <node-name|id> [--timeout-ms N]\n")
 }
@@ -337,6 +338,143 @@ priv fn param_set_remote(
     0u8
 }
 
+priv fn param_watch_remote(
+    target: str,
+    param_name: str,
+    count: u64,
+    timeout_ms: u64,
+) -> u8 needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.os.Libc,
+    std.sys.Stdio,
+} {
+    let deadline: u64 = if timeout_ms == 0u64 {
+        0u64
+    } else {
+        std.u64.saturating_add(
+            std.perf.now_ns(),
+            std.u64.saturating_mul(timeout_ms, 1_000_000u64),
+        )
+    }
+    let id_opt = parse_param_target_id(target)
+    let have_baseline = false
+    let last_value = ""
+    let changes: u64 = 0u64
+    let running: bool = true
+    let timed_out: bool = false
+    let failed: bool = false
+    while running && !failed {
+        let slice_ms: u64 = 250u64
+        if deadline != 0u64 {
+            let now = std.perf.now_ns()
+            if now >= deadline {
+                timed_out = true
+                running = false
+            } else {
+                let remain_ms = (deadline - now) / 1_000_000u64
+                if remain_ms == 0u64 {
+                    slice_ms = 1u64
+                } else if remain_ms < slice_ms {
+                    slice_ms = remain_ms
+                }
+            }
+        }
+        if running {
+            let nodes = discover_nodes(slice_ms)
+            let id_count: u64 = 0u64
+            let id_idx: u64 = 0u64
+            let name_count: u64 = 0u64
+            let name_idx: u64 = 0u64
+            let ni: u64 = 0u64
+            while ni < nodes.len() {
+                let n = nodes[ni]
+                match id_opt {
+                    .Some(want) => {
+                        if n.robot_id == want {
+                            id_count += 1u64
+                            id_idx = ni
+                        }
+                    },
+                    .None => {
+                        if param_node_name_matches(n.name, target) {
+                            name_count += 1u64
+                            name_idx = ni
+                            if name_count > 1u64 {
+                                eprint("${red("error:")} ambiguous node name '${target}' (use a node id):\n")
+                                let nk: u64 = 0u64
+                                while nk < nodes.len() {
+                                    if param_node_name_matches(nodes[nk].name, target) {
+                                        eprint("  ${nodes[nk].name} id=${nodes[nk].robot_id}\n")
+                                    }
+                                    nk += 1u64
+                                }
+                                failed = true
+                            }
+                        }
+                    },
+                }
+                ni += 1u64
+            }
+            if !failed {
+                let found_idx: Option<u64> = if id_opt is .Some(_) {
+                    if id_count == 1u64 { .Some(id_idx) } else { .None }
+                } else {
+                    if name_count == 1u64 { .Some(name_idx) } else { .None }
+                };
+                match found_idx {
+                    .Some(idx) => {
+                        let n = nodes[idx]
+                        let pfound = false
+                        let value = ""
+                        let pi: u64 = 0u64
+                        while pi < n.params.len() {
+                            if n.params[pi].name == param_name {
+                                pfound = true
+                                value = n.params[pi].value.clone()
+                            }
+                            pi += 1u64
+                        }
+                        if !pfound {
+                            let label = if std.text.len(n.name) > 0u64 {
+                                n.name.clone()
+                            } else {
+                                "${n.robot_id}".clone()
+                            }
+                            eprint("${red("error:")} parameter '${param_name}' not found on node ${label}\n")
+                            failed = true
+                        } else if !have_baseline {
+                            say("${value}\n")
+                            last_value = value
+                            have_baseline = true
+                        } else if value != last_value {
+                            say("${value}\n")
+                            last_value = value
+                            changes += 1u64
+                            if count > 0u64 && changes >= count {
+                                running = false
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+    }
+    if failed {
+        return 1u8
+    }
+    if timed_out {
+        if have_baseline {
+            eprint("${red("error:")} timed out waiting for parameter '${param_name}' to change on ${target}\n")
+        } else {
+            eprint("${red("error:")} node not active or unknown: ${target}\n")
+        }
+        return 1u8
+    }
+    0u8
+}
+
 priv fn param_type_name(tag: u8) -> str {
     match tag {
         1u8 => "bool".clone(),
@@ -382,7 +520,7 @@ pub fn cmd_param(argv: Vec<str>) -> u8 needs {
         param_usage()
         return 0u8
     }
-    if sub != "get" && sub != "set" && sub != "list" && sub != "dump" {
+    if sub != "get" && sub != "set" && sub != "watch" && sub != "list" && sub != "dump" {
         eprint("${red("error:")} unknown param command '${sub}'\n")
         param_usage()
         return 2u8
@@ -391,7 +529,8 @@ pub fn cmd_param(argv: Vec<str>) -> u8 needs {
     let param_name = ""
     let value_text = ""
     let have_value = false
-    let timeout_ms: u64 = 1300u64
+    let count: u64 = 1u64
+    let timeout_ms: u64 = if sub == "watch" { 0u64 } else { 1300u64 }
     let i: u64 = 1u64
     while i < argv.len() {
         let a = argv[i]
@@ -412,6 +551,20 @@ pub fn cmd_param(argv: Vec<str>) -> u8 needs {
                 },
             }
             i += 2u64
+        } else if a == "--count" && sub == "watch" {
+            if i + 1u64 >= argv.len() {
+                eprint("${red("error:")} --count requires a value\n")
+                return 2u8
+            }
+            count = try {
+                std.num.parse_u64(argv[i + 1u64])?
+            } catch {
+                _ => {
+                    eprint("${red("error:")} bad count '${argv[i + 1u64]}'\n")
+                    return 2u8
+                },
+            }
+            i += 2u64
         } else if std.text.starts_with(a, "-")
             && !(sub == "set" && looks_negative_number(a) && std.text.len(target) > 0u64 && std.text.len(param_name) > 0u64 && !have_value)
         {
@@ -420,7 +573,7 @@ pub fn cmd_param(argv: Vec<str>) -> u8 needs {
         } else if std.text.len(target) == 0u64 {
             target = a.clone()
             i += 1u64
-        } else if (sub == "get" || sub == "set") && std.text.len(param_name) == 0u64 {
+        } else if (sub == "get" || sub == "set" || sub == "watch") && std.text.len(param_name) == 0u64 {
             param_name = a.clone()
             i += 1u64
         } else if sub == "set" && !have_value {
@@ -433,7 +586,7 @@ pub fn cmd_param(argv: Vec<str>) -> u8 needs {
         }
     }
     if std.text.len(target) == 0u64
-        || ((sub == "get" || sub == "set") && std.text.len(param_name) == 0u64)
+        || ((sub == "get" || sub == "set" || sub == "watch") && std.text.len(param_name) == 0u64)
         || (sub == "set" && !have_value)
     {
         param_usage()
@@ -441,6 +594,9 @@ pub fn cmd_param(argv: Vec<str>) -> u8 needs {
     }
     if sub == "set" {
         return param_set_remote(target, param_name, value_text, timeout_ms)
+    }
+    if sub == "watch" {
+        return param_watch_remote(target, param_name, count, timeout_ms)
     }
 
     let nodes = discover_nodes(timeout_ms)

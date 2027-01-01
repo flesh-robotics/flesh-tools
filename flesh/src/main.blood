@@ -673,7 +673,8 @@ priv fn generate_all(packages: Vec<PackageInfo>) -> bool needs { std.sys.Fs, std
         let pkg = packages[i]
         let messages = join_path(pkg.dir, "messages")
         let services = join_path(pkg.dir, "services")
-        if path_exists(messages) || path_exists(services) {
+        let actions = join_path(pkg.dir, "actions")
+        if path_exists(messages) || path_exists(services) || path_exists(actions) {
             let out = join_path(pkg.dir, "build/generated")
             if path_exists(out) {
                 let removed = try {
@@ -698,6 +699,10 @@ priv fn generate_all(packages: Vec<PackageInfo>) -> bool needs { std.sys.Fs, std
             }
             if path_exists(services) && msgc.compile_services(pkg.name, services, out) != 0u8 {
                 eprint("flesh: service generation failed for package ${pkg.name}\n")
+                return false
+            }
+            if path_exists(actions) && msgc.compile_actions(pkg.name, actions, out) != 0u8 {
+                eprint("flesh: action generation failed for package ${pkg.name}\n")
                 return false
             }
         }
@@ -939,6 +944,7 @@ priv fn usage() needs { std.sys.Stdio } {
     eprint("  ${cyan("flesh topic echo")} <topic> [--once|--count N] [--timeout-ms N]\n")
     eprint("  ${cyan("flesh topic hz")} <topic> [--count N] [--timeout-ms N]\n")
     eprint("  ${cyan("flesh param get")} <node-name|id> <param-name> [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh param watch")} <node-name|id> <param-name> [--count N] [--timeout-ms N]\n")
     eprint("  ${cyan("flesh param set")} <node-name|id> <param-name> <value> [--timeout-ms N]\n")
     eprint("  ${cyan("flesh param list")} <node-name|id> [--timeout-ms N]\n")
     eprint("  ${cyan("flesh param dump")} <node-name|id> [--timeout-ms N]\n")
@@ -946,6 +952,9 @@ priv fn usage() needs { std.sys.Stdio } {
     eprint("  ${cyan("flesh service type")} <service> [--timeout-ms N]\n")
     eprint("  ${cyan("flesh service info")} <service> [--timeout-ms N]\n")
     eprint("  ${cyan("flesh service call")} <service> <Package.Service> <json> [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh action list")} [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh action info")} <action> [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh action call")} <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N]\n")
     eprint("\n${bold("Other")}\n")
     eprint("  ${cyan("flesh --version")}\n")
     eprint("  ${cyan("flesh help")}\n")
@@ -970,7 +979,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     }
     if command != "build" && command != "check" && command != "test" && command != "run"
         && command != "list" && command != "message" && command != "topic" && command != "node"
-        && command != "param" && command != "service" && command != "launch" && command != "workspace"
+        && command != "param" && command != "service" && command != "action" && command != "launch" && command != "workspace"
         && command != "completion" && command != "__complete"
     {
         eprint("flesh: unknown command '${command}'\n")
@@ -978,7 +987,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         return 2u8
     }
     if command == "list" || command == "message" || command == "topic" || command == "node"
-        || command == "param" || command == "service" || command == "launch" || command == "workspace"
+        || command == "param" || command == "service" || command == "action" || command == "launch" || command == "workspace"
         || command == "completion" || command == "__complete"
     {
         let sub_argv = Vec.new<str>()
@@ -1004,6 +1013,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         }
         if command == "service" {
             return cmd_service(sub_argv)
+        }
+        if command == "action" {
+            return cmd_action(sub_argv)
         }
         if command == "launch" {
             return cmd_launch(sub_argv)

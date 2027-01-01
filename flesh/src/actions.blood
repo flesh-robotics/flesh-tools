@@ -1,0 +1,136 @@
+/// Local .action definition discovery and lookup.
+namespace flesh
+
+pub struct ActionInfo {
+    pub package: str,
+    pub name: str,
+    pub path: str,
+    pub schema_id: u64,
+    pub result_schema_id: u64,
+    pub feedback_schema_id: u64,
+    pub goal_fields: Vec<msgc.Field>,
+    pub result_fields: Vec<msgc.Field>,
+    pub feedback_fields: Vec<msgc.Field>,
+}
+
+pub fn action_full_name(a: ActionInfo) -> str {
+    "${a.package}.${a.name}"
+}
+
+pub fn collect_actions(base: str) -> Option<Vec<ActionInfo>> needs { std.sys.Fs, std.sys.Stdio } {
+    let packages = match load_packages(base) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let out = Vec.new<ActionInfo>()
+    let pi: u64 = 0u64
+    while pi < packages.len() {
+        let pkg = packages[pi]
+        let actions = join_path(pkg.dir, "actions")
+        if path_exists(actions) {
+            let entries = try {
+                std.sys.Fs.list(actions)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    eprint("flesh: cannot list ${actions}\n")
+                    return .None
+                },
+            }
+            let ei: u64 = 0u64
+            while ei < entries.len() {
+                let fname = entries[ei].name
+                if std.text.ends_with(fname, ".action") {
+                    let stem = try {
+                        std.text.strip_suffix(fname, ".action")?
+                    } catch {
+                        _ => "",
+                    }
+                    let path = join_path(actions, fname)
+                    match msgc.load_action_file(path, stem) {
+                        .Some(act) => {
+                            let schema = msgc.action_schema_id(pkg.name, act)
+                            let result_schema = msgc.action_result_schema_id(pkg.name, act)
+                            let feedback_schema = msgc.action_feedback_schema_id(pkg.name, act)
+                            out.push(ActionInfo {
+                                package: pkg.name.clone(),
+                                name: act.name,
+                                path,
+                                schema_id: schema,
+                                result_schema_id: result_schema,
+                                feedback_schema_id: feedback_schema,
+                                goal_fields: act.goal_fields,
+                                result_fields: act.result_fields,
+                                feedback_fields: act.feedback_fields,
+                            })
+                        },
+                        .None => return .None,
+                    }
+                }
+                ei += 1u64
+            }
+        }
+        pi += 1u64
+    }
+    .Some(out)
+}
+
+priv fn action_in_list(actions: Vec<ActionInfo>, package: str, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < actions.len() {
+        if actions[i].package == package && actions[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn collect_actions_roots(roots: Vec<str>) -> Option<Vec<ActionInfo>> needs { std.sys.Fs, std.sys.Stdio } {
+    let out = Vec.new<ActionInfo>()
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let found = match collect_actions(roots[ri]) {
+            .Some(a) => a,
+            .None => return .None,
+        }
+        let i: u64 = 0u64
+        while i < found.len() {
+            let a = found[i]
+            if !action_in_list(out, a.package, a.name) {
+                out.push(ActionInfo {
+                    package: a.package.clone(),
+                    name: a.name.clone(),
+                    path: a.path.clone(),
+                    schema_id: a.schema_id,
+                    result_schema_id: a.result_schema_id,
+                    feedback_schema_id: a.feedback_schema_id,
+                    goal_fields: a.goal_fields.clone(),
+                    result_fields: a.result_fields.clone(),
+                    feedback_fields: a.feedback_fields.clone(),
+                })
+            }
+            i += 1u64
+        }
+        ri += 1u64
+    }
+    .Some(out)
+}
+
+pub fn find_action_by_type(actions: Vec<ActionInfo>, wanted: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < actions.len() {
+        let a = actions[i]
+        if wanted == "${a.package}.${a.name}" || wanted == a.name {
+            found = .Some(i)
+            count += 1u64
+        }
+        i += 1u64
+    }
+    if count == 1u64 {
+        found
+    } else {
+        .None
+    }
+}

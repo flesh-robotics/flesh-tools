@@ -271,6 +271,9 @@ def metadata_packet(
     services=(),
     clients=(),
     activity=(),
+    actions=(),
+    action_activity=(),
+    client_activity=(),
 ) -> bytes:
     out = b"FLMD" + bytes([version, 0]) + struct.pack("<Q", robot_id)
     out += _discovery_str(name)
@@ -280,21 +283,21 @@ def metadata_packet(
         out += bytes([flags, lane_tag])
         out += struct.pack("<IQ", topic_id, schema_id)
         out += _discovery_str(topic_name)
-    if version in (2, 3, 4):
+    if version in (2, 3, 4, 5):
         out += struct.pack("<H", len(params))
         for param_name, type_tag, value in params:
             nb = param_name.encode("utf-8")
             vb = value.encode("utf-8")
             out += struct.pack("<H", len(nb)) + bytes([type_tag]) + struct.pack("<H", len(vb))
             out += nb + vb
-    if version in (3, 4):
+    if version in (3, 4, 5):
         out += struct.pack("<H", len(services))
         for service_name, service_id, schema_id, type_name in services:
             nb = service_name.encode("utf-8")
             tb = type_name.encode("utf-8")
             out += struct.pack("<IQHH", service_id, schema_id, len(nb), len(tb))
             out += nb + tb
-    if version == 4:
+    if version in (4, 5):
         out += struct.pack("<H", len(clients))
         for client_name, service_id, schema_id, type_name in clients:
             nb = client_name.encode("utf-8")
@@ -302,8 +305,68 @@ def metadata_packet(
             out += struct.pack("<IQHH", service_id, schema_id, len(nb), len(tb))
             out += nb + tb
         out += struct.pack("<H", len(activity))
-        for service_id, schema_id, calls, retries, last_client_id in activity:
-            out += struct.pack("<IQQQQ", service_id, schema_id, calls, retries, last_client_id)
+        for entry in activity:
+            if len(entry) == 5:
+                service_id, schema_id, calls, retries, last_client_id = entry
+                last_latency_us = 0
+                max_latency_us = 0
+            else:
+                (
+                    service_id,
+                    schema_id,
+                    calls,
+                    retries,
+                    last_client_id,
+                    last_latency_us,
+                    max_latency_us,
+                ) = entry
+            if version >= 5:
+                out += struct.pack(
+                    "<IQQQQQQ",
+                    service_id,
+                    schema_id,
+                    calls,
+                    retries,
+                    last_client_id,
+                    last_latency_us,
+                    max_latency_us,
+                )
+            else:
+                out += struct.pack(
+                    "<IQQQQ", service_id, schema_id, calls, retries, last_client_id
+                )
+    if version == 5:
+        out += struct.pack("<H", len(actions))
+        for action_name, action_id, schema_id, type_name in actions:
+            nb = action_name.encode("utf-8")
+            tb = type_name.encode("utf-8")
+            out += struct.pack("<IQHH", action_id, schema_id, len(nb), len(tb))
+            out += nb + tb
+        out += struct.pack("<H", len(action_activity))
+        for action_id, schema_id, goals, feedbacks, cancels, last_client_id in action_activity:
+            out += struct.pack(
+                "<IQQQQQ", action_id, schema_id, goals, feedbacks, cancels, last_client_id
+            )
+        out += struct.pack("<H", len(client_activity))
+        for (
+            service_id,
+            schema_id,
+            attempts,
+            successes,
+            failures,
+            timeouts,
+            inflight,
+        ) in client_activity:
+            out += struct.pack(
+                "<IQQQQQQ",
+                service_id,
+                schema_id,
+                attempts,
+                successes,
+                failures,
+                timeouts,
+                inflight,
+            )
     return out
 
 
@@ -340,8 +403,10 @@ def control_frame_packet(
 
 
 class FakeDiscovery:
-    def __init__(self, packets, interval=0.03):
+    def __init__(self, packets, interval=0.03, later_packets=None, switch_after=0.5):
         self.packets = packets
+        self.later_packets = later_packets
+        self.switch_after = switch_after
         self.interval = interval
         self.stop = threading.Event()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
@@ -351,8 +416,12 @@ class FakeDiscovery:
 
     def _run(self):
         target = ("239.255.77.77", 7401)
+        started = time.monotonic()
         while not self.stop.is_set():
-            for packet in self.packets:
+            active = self.packets
+            if self.later_packets is not None and time.monotonic() - started >= self.switch_after:
+                active = self.later_packets
+            for packet in active:
                 try:
                     self.sock.sendto(packet, target)
                 except OSError:
@@ -486,6 +555,96 @@ class FakeServiceResponder:
                 self.sock.sendto(packet, addr)
             except OSError:
                 pass
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self.thread.join(timeout=2)
+
+
+class FakeActionServer:
+    def __init__(
+        self,
+        robot_id: int,
+        action_schema: int,
+        feedback_schema: int,
+        feedbacks=(),
+        final_value: int = 0,
+        wait_cancel: bool = False,
+    ):
+        self.robot_id = robot_id
+        self.action_schema = action_schema
+        self.feedback_schema = feedback_schema
+        self.feedbacks = list(feedbacks)
+        self.final_value = final_value
+        self.wait_cancel = wait_cancel
+        self.saw_cancel = False
+        self.saw_goal = False
+        self.stop = threading.Event()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        self.sock.bind(("0.0.0.0", 0))
+        self.port = self.sock.getsockname()[1]
+        self.sock.settimeout(0.05)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _send(self, addr, topic_id, schema_id, seq, payload):
+        try:
+            self.sock.sendto(
+                service_frame_packet(self.robot_id, topic_id, schema_id, seq, payload), addr
+            )
+        except OSError:
+            pass
+
+    def _run(self):
+        while not self.stop.is_set():
+            try:
+                data, addr = self.sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            parsed = decode_service_frame_packet(data)
+            if parsed is None:
+                continue
+            _sender, topic_id, schema_id, seq, payload = parsed
+            if not payload:
+                continue
+            tag = payload[0]
+            if tag == 1:
+                self.saw_goal = True
+                if self.wait_cancel:
+                    continue
+                for fb in self.feedbacks:
+                    self._send(
+                        addr,
+                        topic_id,
+                        self.feedback_schema,
+                        seq,
+                        b"\x03" + push_varint(fb),
+                    )
+                self._send(
+                    addr,
+                    topic_id,
+                    self.action_schema,
+                    seq,
+                    b"\x04\x01" + push_varint(self.final_value),
+                )
+            elif tag == 5:
+                self.saw_cancel = True
+                self._send(
+                    addr,
+                    topic_id,
+                    self.action_schema,
+                    seq,
+                    b"\x04\x02" + push_varint(0),
+                )
 
     def __enter__(self):
         self.thread.start()
@@ -812,7 +971,7 @@ class CliTests(unittest.TestCase):
             return out.stdout.splitlines()
 
         self.assertIn("param", complete(""))
-        for sub in ("get", "list", "dump", "help"):
+        for sub in ("get", "set", "watch", "list", "dump", "help"):
             self.assertIn(sub, complete("param", ""))
         nodes = complete("param", "get", "")
         self.assertIn("talker", nodes)
@@ -825,6 +984,14 @@ class CliTests(unittest.TestCase):
         self.assertIn("rate_hz", id_params)
         self.assertIn("label", id_params)
         self.assertNotIn("mode", id_params)
+        watch_nodes = complete("param", "watch", "")
+        self.assertIn("talker", watch_nodes)
+        watch_params = complete("param", "watch", "talker", "")
+        self.assertIn("rate_hz", watch_params)
+        self.assertNotIn("mode", watch_params)
+        watch_flags = complete("param", "watch", "--")
+        self.assertIn("--count", watch_flags)
+        self.assertIn("--timeout-ms", watch_flags)
 
     def test_run_completion(self):
         pkg = run_cli(["__complete", "run", ""], cwd=self.ws)
@@ -1843,6 +2010,172 @@ class CliTests(unittest.TestCase):
         ]
         self.assertEqual(new_talker_starts, [])
 
+    def test_launch_v2_enabled_condition_and_required_arguments(self):
+        target, app, under, blood_log, env = self._launch_fixture()
+        (app / "launch" / "conditional.yaml").write_text(
+            "arguments:\n"
+            "  enabled_node: false\n"
+            "  label: null\n"
+            "nodes:\n"
+            "  - name: talker\n"
+            "    package: app\n"
+            "    executable: talker\n"
+            "    enabled: ${enabled_node}\n"
+            "    env:\n"
+            "      NODE_TAG: ${label}\n"
+            "  - name: listener\n"
+            "    package: app\n"
+            "    executable: listener\n"
+            "    env:\n"
+            "      NODE_TAG: fixed\n"
+        )
+        q = shlex.quote
+        # Missing required --arg is rejected before building.
+        missing = self.run_shell(
+            f"set -eu; {q(FLESH)} workspace add {q(str(under))} >/dev/null; cd {q(str(target))}; {q(FLESH)} launch app conditional",
+            cwd=target,
+            env=env,
+        )
+        self.assertEqual(missing.returncode, 1, (missing.stdout, missing.stderr))
+        self.assertIn("missing required launch argument", missing.stderr)
+
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} launch app conditional --arg label=skip --arg enabled_node=false
+        """
+        skipped = self.run_shell(script, cwd=target, env=env)
+        self.assertEqual(skipped.returncode, 0, (skipped.stdout, skipped.stderr))
+        events = read_blood_log(self.ws / "launch-events.log")
+        entries = [e["entry"] for e in events if e["event"] == "start"]
+        self.assertNotIn("app.talker.main", entries)
+        self.assertIn("app.listener.main", entries)
+
+        script_on = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} launch app conditional --arg label=run --arg enabled_node=true
+        """
+        enabled = self.run_shell(script_on, cwd=target, env=env)
+        self.assertEqual(enabled.returncode, 0, (enabled.stdout, enabled.stderr))
+        events = read_blood_log(self.ws / "launch-events.log")
+        talker = [e for e in events if e["event"] == "start" and e["entry"] == "app.talker.main"]
+        self.assertTrue(talker)
+        self.assertEqual(talker[-1]["env"]["NODE_TAG"], "run")
+
+        (app / "launch" / "dupargs.yaml").write_text(
+            "arguments:\n  x: 1\n  x: 2\nnodes:\n  - package: app\n    executable: listener\n"
+        )
+        dup = self.run_shell(
+            f"set -eu; {q(FLESH)} workspace add {q(str(under))} >/dev/null; cd {q(str(target))}; {q(FLESH)} launch app dupargs",
+            cwd=target,
+            env=env,
+        )
+        self.assertEqual(dup.returncode, 1)
+        self.assertIn("duplicate", dup.stderr)
+
+    def test_launch_v2_respawn_limit_backoff_and_on_exit_policies(self):
+        target, app, under, blood_log, env = self._launch_fixture()
+        (app / "launch" / "limited.yaml").write_text(
+            "nodes:\n"
+            "  - name: talker\n"
+            "    package: app\n"
+            "    executable: talker\n"
+            "    respawn: true\n"
+            "    respawn_max: 2\n"
+            "    respawn_delay_ms: 10\n"
+            "    respawn_max_delay_ms: 20\n"
+        )
+        cfg = self.ws / "launch-limited.json"
+        cfg.write_text(json.dumps({"app.talker.main": {"delay": 0.01, "code": 0}}))
+        run_env = dict(env)
+        run_env["FAKE_LAUNCH_CONFIG"] = str(cfg)
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} launch app limited
+        """
+        out = self.run_shell(script, cwd=target, env=run_env)
+        self.assertEqual(out.returncode, 0, (out.stdout, out.stderr))
+        events = read_blood_log(self.ws / "launch-events.log")
+        starts = [e for e in events if e["event"] == "start" and e["entry"] == "app.talker.main"]
+        self.assertEqual(len(starts), 3, starts)
+        self.assertIn("respawning (attempt 1)", out.stdout)
+        self.assertIn("respawning (attempt 2)", out.stdout)
+        self.assertNotIn("respawning (attempt 3)", out.stdout)
+
+        # Reset event log and test on_exit: ignore (nonzero failure ignored).
+        (self.ws / "launch-events.log").unlink()
+        (app / "launch" / "ignore.yaml").write_text(
+            "nodes:\n"
+            "  - name: talker\n"
+            "    package: app\n"
+            "    executable: talker\n"
+            "    on_exit: ignore\n"
+            "  - name: listener\n"
+            "    package: app\n"
+            "    executable: listener\n"
+        )
+        cfg2 = self.ws / "launch-ignore.json"
+        cfg2.write_text(
+            json.dumps(
+                {
+                    "app.talker.main": {"delay": 0.02, "code": 3},
+                    "app.listener.main": {"delay": 0.25, "code": 0},
+                }
+            )
+        )
+        run_env2 = dict(env)
+        run_env2["FAKE_LAUNCH_CONFIG"] = str(cfg2)
+        out2 = self.run_shell(
+            f"set -eu; {q(FLESH)} workspace add {q(str(under))} >/dev/null; cd {q(str(target))}; {q(FLESH)} launch app ignore",
+            cwd=target,
+            env=run_env2,
+        )
+        self.assertEqual(out2.returncode, 0, (out2.stdout, out2.stderr))
+        events2 = read_blood_log(self.ws / "launch-events.log")
+        terms = [e for e in events2 if e["event"] == "term"]
+        self.assertEqual(terms, [])
+        exits = {e["entry"] for e in events2 if e["event"] == "exit"}
+        self.assertEqual(exits, {"app.talker.main", "app.listener.main"})
+
+        # on_exit: shutdown with exit 0 stops a long-running sibling and exits 0.
+        (self.ws / "launch-events.log").unlink()
+        (app / "launch" / "shutdown.yaml").write_text(
+            "nodes:\n"
+            "  - name: talker\n"
+            "    package: app\n"
+            "    executable: talker\n"
+            "    on_exit: shutdown\n"
+            "  - name: listener\n"
+            "    package: app\n"
+            "    executable: listener\n"
+        )
+        cfg3 = self.ws / "launch-shutdown.json"
+        cfg3.write_text(
+            json.dumps(
+                {
+                    "app.talker.main": {"delay": 0.05, "code": 0},
+                    "app.listener.main": {"delay": 30.0, "code": 0},
+                }
+            )
+        )
+        run_env3 = dict(env)
+        run_env3["FAKE_LAUNCH_CONFIG"] = str(cfg3)
+        out3 = self.run_shell(
+            f"set -eu; {q(FLESH)} workspace add {q(str(under))} >/dev/null; cd {q(str(target))}; {q(FLESH)} launch app shutdown",
+            cwd=target,
+            env=run_env3,
+        )
+        self.assertEqual(out3.returncode, 0, (out3.stdout, out3.stderr))
+        events3 = read_blood_log(self.ws / "launch-events.log")
+        terms3 = {e["entry"] for e in events3 if e["event"] == "term"}
+        self.assertIn("app.listener.main", terms3)
+
     def test_launch_completion_candidates(self):
         app = self.ws / "demo"
         (app / "launch").mkdir()
@@ -2442,6 +2775,37 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(timed_out.returncode, 1)
                 self.assertIn("timed out", timed_out.stderr)
 
+    def test_param_watch_prints_initial_value_and_changes(self):
+        runtime = self.ws / "runtime"
+        runtime.mkdir()
+        first = [
+            beacon_packet(9191, 17911, 17912),
+            metadata_packet(9191, "watch_node", [("rate_hz", 2, "10")]),
+        ]
+        second = [
+            beacon_packet(9191, 17911, 17912),
+            metadata_packet(9191, "watch_node", [("rate_hz", 2, "25")]),
+        ]
+        env = {"XDG_RUNTIME_DIR": str(runtime)}
+        with FakeDiscovery(first, later_packets=second, switch_after=0.45):
+            out = run_cli(
+                ["param", "watch", "watch_node", "rate_hz", "--count", "1", "--timeout-ms", "3000"],
+                cwd=self.ws,
+                env=env,
+            )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.splitlines(), ["10", "25"])
+
+        with FakeDiscovery(first):
+            timed = run_cli(
+                ["param", "watch", "watch_node", "rate_hz", "--count", "1", "--timeout-ms", "700"],
+                cwd=self.ws,
+                env=env,
+            )
+        self.assertEqual(timed.returncode, 1)
+        self.assertEqual(timed.stdout.splitlines(), ["10"])
+        self.assertIn("timed out", timed.stderr)
+
     def test_topic_pub_defaults_to_continuous_publishing(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         self.addCleanup(sock.close)
@@ -2738,6 +3102,216 @@ class CliTests(unittest.TestCase):
         self.assertIn("demo.Ping", static_types)
         self.assertNotIn("Rich", static_types)
 
+    def test_action_list_info_call_and_completion(self):
+        runtime = self.ws / "runtime"
+        runtime.mkdir()
+        demo = self.ws / "demo"
+        actions = demo / "actions"
+        actions.mkdir()
+        (actions / "Countdown.action").write_text("u64 count\n---\nu64 final\n---\nu64 remaining\n")
+        action_id = fnv1a64("countdown") & 0xFFFFFFFF
+        action_schema = fnv1a64(
+            "demo.Countdown{goal:count:u64;result:final:u64;feedback:remaining:u64;}"
+        )
+        feedback_schema = fnv1a64("demo.CountdownFeedback{remaining:u64;}")
+        with FakeActionServer(
+            501, action_schema, feedback_schema, feedbacks=(2, 1), final_value=3
+        ) as server:
+            packets = [
+                beacon_packet(501, server.port, server.port + 1),
+                metadata_packet(
+                    501,
+                    "action_server",
+                    version=5,
+                    actions=[("countdown", action_id, action_schema, "demo.Countdown")],
+                    action_activity=[(action_id, action_schema, 4, 6, 2, 502)],
+                ),
+            ]
+            with FakeDiscovery(packets):
+                listed = run_cli(
+                    ["action", "list", "--timeout-ms", "500"],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(listed.returncode, 0, listed.stderr)
+                self.assertIn("ACTION", listed.stdout)
+                self.assertIn("GOALS", listed.stdout)
+                self.assertIn("FEEDBACKS", listed.stdout)
+                self.assertRegex(
+                    listed.stdout,
+                    r"countdown\s+demo\.Countdown\s+0x[0-9a-f]+\s+1\s+4\s+6\s+2",
+                )
+
+                info = run_cli(
+                    ["action", "info", "countdown", "--timeout-ms", "500"],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(info.returncode, 0, info.stderr)
+                self.assertIn("goals=4", info.stdout)
+                self.assertIn("feedbacks=6", info.stdout)
+                self.assertIn("cancels=2", info.stdout)
+                self.assertIn("last_client=id=502", info.stdout)
+
+                called = run_cli(
+                    [
+                        "action",
+                        "call",
+                        "countdown",
+                        "demo.Countdown",
+                        '{"count": 3}',
+                        "--timeout-ms",
+                        "2000",
+                    ],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(called.returncode, 0, called.stderr)
+                self.assertIn("feedback:", called.stdout)
+                self.assertIn("remaining: 2", called.stdout)
+                self.assertIn("remaining: 1", called.stdout)
+                self.assertIn("status: Succeeded", called.stdout)
+                self.assertIn("final: 3", called.stdout)
+                self.assertTrue(server.saw_goal)
+
+                cancelled = run_cli(
+                    [
+                        "action",
+                        "call",
+                        "countdown",
+                        "demo.Countdown",
+                        '{"count": 3}',
+                        "--timeout-ms",
+                        "2000",
+                        "--cancel-after-ms",
+                        "120",
+                    ],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                # The normal fake server responds immediately with a result,
+                # so this also proves a late cancel does not corrupt a result.
+                self.assertEqual(cancelled.returncode, 0, cancelled.stderr)
+                self.assertIn("status: Succeeded", cancelled.stdout)
+
+                top = run_cli(
+                    ["__complete", "action", ""],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(top.returncode, 0, top.stderr)
+                for sub in ("list", "info", "call", "help"):
+                    self.assertIn(sub, top.stdout.splitlines())
+                active = run_cli(
+                    ["__complete", "action", "info", ""],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(active.returncode, 0, active.stderr)
+                self.assertIn("countdown", active.stdout.splitlines())
+                local = run_cli(
+                    ["__complete", "action", "call", "countdown", ""],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(local.returncode, 0, local.stderr)
+                self.assertIn("demo.Countdown", local.stdout.splitlines())
+                goal = run_cli(
+                    ["__complete", "action", "call", "countdown", "demo.Countdown", ""],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(goal.returncode, 0, goal.stderr)
+                self.assertIn('{"count": 0}', goal.stdout.splitlines())
+
+        with FakeActionServer(
+            502, action_schema, feedback_schema, wait_cancel=True
+        ) as server:
+            packets = [
+                beacon_packet(502, server.port, server.port + 1),
+                metadata_packet(
+                    502,
+                    "cancel_server",
+                    version=5,
+                    actions=[("countdown", action_id, action_schema, "demo.Countdown")],
+                ),
+            ]
+            with FakeDiscovery(packets):
+                cancelled = run_cli(
+                    [
+                        "action",
+                        "call",
+                        "countdown",
+                        "demo.Countdown",
+                        '{"count": 3}',
+                        "--timeout-ms",
+                        "2000",
+                        "--cancel-after-ms",
+                        "120",
+                    ],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(cancelled.returncode, 0, cancelled.stderr)
+                self.assertIn("status: Canceled", cancelled.stdout)
+                self.assertIn("final: 0", cancelled.stdout)
+                self.assertTrue(server.saw_cancel)
+
+    def test_metadata_v5_shows_service_client_counters_and_latency(self):
+        runtime = self.ws / "runtime"
+        runtime.mkdir()
+        service_id = fnv1a64("add_two_ints") & 0xFFFFFFFF
+        schema = 0x3333
+        packets = [
+            beacon_packet(601, 18401, 18402),
+            metadata_packet(
+                601,
+                "server_v5",
+                version=5,
+                services=[("add_two_ints", service_id, schema, "demo.AddTwoInts")],
+                activity=[(service_id, schema, 5, 2, 602, 150, 900)],
+            ),
+            beacon_packet(602, 18403, 18404),
+            metadata_packet(
+                602,
+                "client_v5",
+                version=5,
+                clients=[("add_two_ints", service_id, schema, "demo.AddTwoInts")],
+                client_activity=[(service_id, schema, 4, 2, 2, 1, 1)],
+            ),
+        ]
+        with FakeDiscovery(packets):
+            info = run_cli(
+                ["service", "info", "add_two_ints", "--timeout-ms", "500"],
+                cwd=self.ws,
+                env={"XDG_RUNTIME_DIR": str(runtime)},
+            )
+            self.assertEqual(info.returncode, 0, info.stderr)
+            self.assertIn("calls=5", info.stdout)
+            self.assertIn("retries=2", info.stdout)
+            self.assertIn("last_us=150", info.stdout)
+            self.assertIn("max_us=900", info.stdout)
+            self.assertIn("calls=4", info.stdout)
+            self.assertIn("ok=2", info.stdout)
+            self.assertIn("errors=2", info.stdout)
+            self.assertIn("timeouts=1", info.stdout)
+            self.assertIn("inflight=1", info.stdout)
+
+    def test_topic_echo_and_hz_explain_tensor_topics(self):
+        demo_src = self.ws / "demo" / "src" / "talker.blood"
+        demo_src.write_text(
+            demo_src.read_text()
+            + '\nfn bindings() {\n'
+            + '    let node = flesh.Node.open("talker")\n'
+            + '    let cam = node.advertise_tensor("camera")\n'
+            + '}\n'
+        )
+        for sub in ("echo", "hz"):
+            out = run_cli([ "topic", sub, "camera", "--timeout-ms", "50" ], cwd=self.ws)
+            self.assertEqual(out.returncode, 1, out.stderr)
+            self.assertIn("bulk tensor topic", out.stderr)
+            self.assertIn("control-plane", out.stderr)
+
     def test_topic_info_completion_avoids_metadata_fallback_duplicates(self):
         runtime = self.ws / "runtime"
         runtime.mkdir()
@@ -2876,6 +3450,26 @@ class CliTests(unittest.TestCase):
         self.assertIn('fn service_type_name() -> str', add)
         self.assertIn('"demo.AddTwoInts"', add)
         self.assertRegex(add, r"0x[0-9a-f]{16}u64")
+        action_dir = demo / "actions"
+        action_dir.mkdir()
+        (action_dir / "Countdown.action").write_text("u64 count\n---\nu64 final\n---\nu64 remaining\n")
+        out2 = run_cli(
+            ["build"],
+            cwd=self.ws,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out2.returncode, 0, out2.stderr)
+        action_code = (generated / "countdown.blood").read_text()
+        self.assertIn("pub struct CountdownGoal", action_code)
+        self.assertIn("pub struct CountdownResult", action_code)
+        self.assertIn("pub struct CountdownFeedback", action_code)
+        self.assertIn("impl flesh.Message for CountdownGoal", action_code)
+        self.assertIn("impl flesh.Action for CountdownGoal", action_code)
+        self.assertIn('"demo.Countdown"', action_code)
+
         empty = (generated / "empty_both.blood").read_text()
         self.assertIn("pub struct EmptyBothRequest", empty)
         self.assertIn("pub struct EmptyBothResponse", empty)

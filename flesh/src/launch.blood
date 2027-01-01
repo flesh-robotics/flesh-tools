@@ -19,6 +19,7 @@ priv fn lerr(message: str) -> LaunchError {
 pub struct LaunchArgValue {
     pub name: str,
     pub value: str,
+    pub required: bool,
 }
 
 priv struct LaunchEnvVar {
@@ -42,6 +43,10 @@ priv struct LaunchNodeSpec {
     remappings: Vec<LaunchRemap>,
     respawn: bool,
     respawn_delay_ns: u64,
+    respawn_max: u64,
+    respawn_max_delay_ns: u64,
+    enabled: bool,
+    on_exit: u8,
 }
 
 priv struct LaunchSpec {
@@ -123,11 +128,29 @@ priv fn parse_launch_arg_defaults(value: view YamlValue) -> Vec<LaunchArgValue> 
             let i: u64 = 0u64
             while i < ev.len() {
                 let name = ev[i].key.clone()
-                let val = match scalar_text(ev[i].value) {
-                    .Some(v) => v,
-                    .None => fail lerr("launch argument '${name}' must be a scalar"),
+                let dup = false
+                let j: u64 = 0u64
+                while j < out.len() {
+                    if out[j].name == name {
+                        dup = true
+                    }
+                    j += 1u64
                 }
-                out.push(LaunchArgValue { name, value: val })
+                if dup {
+                    fail lerr("duplicate launch argument '${name}'")
+                }
+                match ev[i].value {
+                    .Null => {
+                        out.push(LaunchArgValue { name, value: "".clone(), required: true })
+                    },
+                    _ => {
+                        let val = match scalar_text(ev[i].value) {
+                            .Some(v) => v,
+                            .None => fail lerr("launch argument '${name}' must be a scalar or null"),
+                        }
+                        out.push(LaunchArgValue { name, value: val, required: false })
+                    },
+                }
                 i += 1u64
             }
         },
@@ -143,7 +166,11 @@ priv fn merge_launch_arguments(
     let out = Vec.new<LaunchArgValue>()
     let i: u64 = 0u64
     while i < defaults.len() {
-        out.push(LaunchArgValue { name: defaults[i].name.clone(), value: defaults[i].value.clone() })
+        out.push(LaunchArgValue {
+            name: defaults[i].name.clone(),
+            value: defaults[i].value.clone(),
+            required: defaults[i].required,
+        })
         i += 1u64
     }
     let oi: u64 = 0u64
@@ -155,6 +182,7 @@ priv fn merge_launch_arguments(
         while j < out.len() {
             if out[j].name == name {
                 out[j].value = value.clone()
+                out[j].required = false
                 found = true
             }
             j += 1u64
@@ -163,6 +191,13 @@ priv fn merge_launch_arguments(
             fail lerr("unknown launch argument '${name}'")
         }
         oi += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < out.len() {
+        if out[ri].required {
+            fail lerr("missing required launch argument '${out[ri].name}'")
+        }
+        ri += 1u64
     }
     out
 }
@@ -331,8 +366,14 @@ priv fn parse_launch_node(
     let node_remaps = Vec.new<LaunchRemap>()
     let respawn = false
     let respawn_delay_ns: u64 = 500_000_000u64
+    let respawn_max: u64 = 0u64
+    let respawn_max_delay_ns: u64 = 30_000_000_000u64
     let have_respawn_delay_ms = false
     let have_respawn_delay = false
+    let have_respawn_max_delay_ms = false
+    let have_respawn_max_delay = false
+    let enabled = true
+    let on_exit: u8 = 0u8
     let i: u64 = 0u64
     while i < ev.len() {
         let key = ev[i].key.clone()
@@ -428,6 +469,94 @@ priv fn parse_launch_node(
             node_namespace = substitute_launch_str(raw, args.clone())?
         } else if key == "remappings" {
             node_remaps = parse_remappings_value(ev[i].value, args.clone())?
+        } else if key == "enabled" {
+            match ev[i].value {
+                .Bool { value } => enabled = value,
+                _ => {
+                    let raw = match scalar_text(ev[i].value) {
+                        .Some(v) => v,
+                        .None => fail lerr("node field 'enabled' must be a boolean or placeholder"),
+                    }
+                    let text = substitute_launch_str(raw, args.clone())?
+                    if text == "true" {
+                        enabled = true
+                    } else if text == "false" {
+                        enabled = false
+                    } else {
+                        fail lerr("node field 'enabled' must resolve to true or false")
+                    }
+                },
+            }
+        } else if key == "respawn_max" {
+            let raw = match scalar_text(ev[i].value) {
+                .Some(v) => v,
+                .None => fail lerr("node field 'respawn_max' must be a number"),
+            }
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(raw)?)
+            } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(v) => respawn_max = v,
+                .None => fail lerr("node field 'respawn_max' must be a non-negative integer"),
+            }
+        } else if key == "respawn_max_delay_ms" {
+            let raw = match scalar_text(ev[i].value) {
+                .Some(v) => v,
+                .None => fail lerr("node field 'respawn_max_delay_ms' must be a number"),
+            }
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(raw)?)
+            } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(ms) => {
+                    respawn_max_delay_ns = std.u64.saturating_mul(ms, 1_000_000u64)
+                    have_respawn_max_delay_ms = true
+                },
+                .None => fail lerr("node field 'respawn_max_delay_ms' must be a non-negative integer"),
+            }
+        } else if key == "respawn_max_delay" {
+            if have_respawn_max_delay_ms {
+                fail lerr("node cannot set both 'respawn_max_delay' and 'respawn_max_delay_ms'")
+            }
+            let raw = match scalar_text(ev[i].value) {
+                .Some(v) => v,
+                .None => fail lerr("node field 'respawn_max_delay' must be a number"),
+            }
+            let parsed: Option<f64> = try {
+                .Some(std.num.parse_f64(raw)?)
+            } catch {
+                _ => .None,
+            }
+            match parsed {
+                .Some(secs) => {
+                    if !std.f64.is_finite(secs) || secs < 0.0 {
+                        fail lerr("node field 'respawn_max_delay' must be a non-negative finite number")
+                    }
+                    let ms = (secs * 1000.0).to_u64()
+                    respawn_max_delay_ns = std.u64.saturating_mul(ms, 1_000_000u64)
+                    have_respawn_max_delay = true
+                },
+                .None => fail lerr("node field 'respawn_max_delay' must be a number"),
+            }
+        } else if key == "on_exit" {
+            let raw = match scalar_text(ev[i].value) {
+                .Some(v) => v,
+                .None => fail lerr("node field 'on_exit' must be a string"),
+            }
+            let text = substitute_launch_str(raw, args.clone())?
+            if text == "default" {
+                on_exit = 0u8
+            } else if text == "ignore" {
+                on_exit = 1u8
+            } else if text == "shutdown" {
+                on_exit = 2u8
+            } else {
+                fail lerr("node field 'on_exit' must be default, ignore or shutdown")
+            }
         } else if key == "respawn" {
             match ev[i].value {
                 .Bool { value } => respawn = value,
@@ -506,6 +635,10 @@ priv fn parse_launch_node(
         remappings: effective_remaps,
         respawn,
         respawn_delay_ns,
+        respawn_max,
+        respawn_max_delay_ns,
+        enabled,
+        on_exit,
     }
 }
 
@@ -560,7 +693,7 @@ priv fn parse_launch_include(
                             .None => fail lerr("include argument '${aname}' must be a scalar"),
                         }
                         let aval = substitute_launch_str(raw, args.clone())?
-                        inc_args.push(LaunchArgValue { name: aname, value: aval })
+                        inc_args.push(LaunchArgValue { name: aname, value: aval, required: false })
                         ai += 1u64
                     }
                 },
@@ -787,6 +920,18 @@ priv fn parse_launch_spec(
     if nodes.len() == 0u64 {
         fail lerr("launch file must declare at least one node")
     }
+    let active_nodes = Vec.new<LaunchNodeSpec>()
+    let eni: u64 = 0u64
+    while eni < nodes.len() {
+        if nodes[eni].enabled {
+            active_nodes.push(nodes[eni].clone())
+        }
+        eni += 1u64
+    }
+    if active_nodes.len() == 0u64 {
+        fail lerr("launch file must enable at least one node")
+    }
+    nodes = active_nodes
     let seen = Vec.new<str>()
     let di: u64 = 0u64
     while di < nodes.len() {
@@ -1074,6 +1219,9 @@ priv struct LaunchPreparedNode {
     cwd: str,
     respawn: bool,
     respawn_delay_ns: u64,
+    respawn_max: u64,
+    respawn_max_delay_ns: u64,
+    on_exit: u8,
 }
 
 priv enum LaunchEvent {
@@ -1091,6 +1239,8 @@ priv struct LaunchWorker {
     env: Vec<str>,
     respawn: bool,
     respawn_delay_ns: u64,
+    respawn_max: u64,
+    respawn_max_delay_ns: u64,
     stop: Shared<std.sync.Atomic<u32>>,
     sink: std.sync.Sink<LaunchEvent>,
 }
@@ -1173,8 +1323,23 @@ priv fn signal_launch_pids(pids: Vec<u64>, finished: Vec<bool>, sig: i32) needs 
     }
 }
 
+priv fn launch_respawn_delay_ns(base_ns: u64, attempt: u64, max_ns: u64) -> u64 {
+    let delay = base_ns
+    let i: u64 = 1u64
+    while i < attempt && (max_ns == 0u64 || delay < max_ns) {
+        delay = std.u64.saturating_mul(delay, 2u64)
+        i += 1u64
+    }
+    if max_ns > 0u64 && delay > max_ns {
+        max_ns
+    } else {
+        delay
+    }
+}
+
 priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process, std.sys.Clock } {
     let running = true
+    let respawns: u64 = 0u64
     while running {
         let cmd = std.sys.Command {
             program: w.program.clone(),
@@ -1271,19 +1436,23 @@ priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process, std.sys.Clo
             std.sys.Exit.Code { code } => code,
             _ => 1u8,
         }
-        if w.respawn && !launch_stop_requested(w.stop) {
+        if w.respawn && !launch_stop_requested(w.stop)
+            && (w.respawn_max == 0u64 || respawns < w.respawn_max)
+        {
+            respawns += 1u64
+            let delay_ns = launch_respawn_delay_ns(w.respawn_delay_ns, respawns, w.respawn_max_delay_ns)
             let _ = std.sync.Sink.send(w.sink, LaunchEvent.Line {
                 index: w.index,
-                text: "exited (code ${code}); respawning",
+                text: "exited (code ${code}); respawning (attempt ${respawns})",
             })
             let started = std.perf.now_ns()
             let waiting = true
             while waiting && !launch_stop_requested(w.stop) {
                 let elapsed = std.perf.now_ns() - started
-                if elapsed >= w.respawn_delay_ns {
+                if elapsed >= delay_ns {
                     waiting = false
                 } else {
-                    let left = w.respawn_delay_ns - elapsed
+                    let left = delay_ns - elapsed
                     let step = if left < 20_000_000u64 { left } else { 20_000_000u64 }
                     if step > 0u64 {
                         std.time.sleep(std.time.nanos(step))
@@ -1344,6 +1513,8 @@ priv fn run_launch_processes(
             env: nodes[si].env.clone(),
             respawn: nodes[si].respawn,
             respawn_delay_ns: nodes[si].respawn_delay_ns,
+            respawn_max: nodes[si].respawn_max,
+            respawn_max_delay_ns: nodes[si].respawn_max_delay_ns,
             stop: Shared.share(stop_flag),
             sink: std.sync.Sink.share(base_sink),
         }
@@ -1441,12 +1612,15 @@ priv fn run_launch_processes(
                             if index < count && !finished[index] {
                                 finished[index] = true
                                 finished_count += 1u64
-                                if code != 0u8 && !stopping {
-                                    stopping = true
-                                    stop_reason = 1u8
-                                    stop_since = std.perf.now_ns()
-                                    launch_request_stop(stop_flag)
-                                    signal_launch_pids(pids.clone(), finished.clone(), 15i32)
+                                if !stopping {
+                                    let policy = nodes[index].on_exit
+                                    if policy == 2u8 || (policy == 0u8 && code != 0u8) {
+                                        stopping = true
+                                        stop_reason = if code != 0u8 { 1u8 } else { 0u8 }
+                                        stop_since = std.perf.now_ns()
+                                        launch_request_stop(stop_flag)
+                                        signal_launch_pids(pids.clone(), finished.clone(), 15i32)
+                                    }
                                 }
                             }
                         },
@@ -1572,7 +1746,7 @@ pub fn cmd_launch(argv: Vec<str>) -> u8 needs {
             }
             let arg_name = assignment[0u64..eq].clone()
             let arg_value = assignment[eq + 1u64..].clone()
-            cli_args.push(LaunchArgValue { name: arg_name, value: arg_value })
+            cli_args.push(LaunchArgValue { name: arg_name, value: arg_value, required: false })
             ai += 2u64
         } else if std.text.starts_with(a, "-") {
             eprint("${red("error:")} unknown launch option '${a}'\n")
@@ -1767,6 +1941,9 @@ pub fn cmd_launch(argv: Vec<str>) -> u8 needs {
             cwd: owner_cwd.clone(),
             respawn: node.respawn,
             respawn_delay_ns: node.respawn_delay_ns,
+            respawn_max: node.respawn_max,
+            respawn_max_delay_ns: node.respawn_max_delay_ns,
+            on_exit: node.on_exit,
         })
         ni += 1u64
     }

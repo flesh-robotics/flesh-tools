@@ -591,7 +591,8 @@ pub fn prepare_underlay(
         } else {
             let msgs = join_path(sp.staged_dir, "messages")
             let svcs = join_path(sp.staged_dir, "services")
-            if path_exists(msgs) || path_exists(svcs) {
+            let acts = join_path(sp.staged_dir, "actions")
+            if path_exists(msgs) || path_exists(svcs) || path_exists(acts) {
                 let out = join_path(sp.staged_dir, "build/generated")
                 if !msgc.validate_service_collisions(msgs, svcs) {
                     return stage_fail(stage_root, "generated service/message name collision in package ${sp.name}")
@@ -601,6 +602,9 @@ pub fn prepare_underlay(
                 }
                 if path_exists(svcs) && msgc.compile_services(sp.name, svcs, out) != 0u8 {
                     return stage_fail(stage_root, "service generation failed for package ${sp.name}")
+                }
+                if path_exists(acts) && msgc.compile_actions(sp.name, acts, out) != 0u8 {
+                    return stage_fail(stage_root, "action generation failed for package ${sp.name}")
                 }
             }
         }

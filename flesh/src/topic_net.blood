@@ -992,9 +992,21 @@ priv fn cmd_topic_echo(argv: Vec<str>) -> u8 needs {
         return 2u8
     }
     let roots = workspace_roots(find_workspace_root())
-    let messages = match collect_messages_roots(roots) {
+    let messages = match collect_messages_roots(roots.clone()) {
         .Some(p) => p,
         .None => return 1u8,
+    }
+    let static_topics = match collect_topics_roots(roots) {
+        .Some(t) => t,
+        .None => return 1u8,
+    }
+    let sti: u64 = 0u64
+    while sti < static_topics.len() {
+        if static_topics[sti].name == topic && static_topics[sti].lane == "Bulk" {
+            eprint("flesh: topic '${topic}' is a bulk tensor topic; topic echo supports control-plane messages only\n")
+            return 1u8
+        }
+        sti += 1u64
     }
     let fd = try {
         std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
@@ -1147,6 +1159,19 @@ priv fn cmd_topic_hz(argv: Vec<str>) -> u8 needs {
     if std.text.len(topic) == 0u64 {
         eprint("usage: flesh topic hz <topic> [--count N] [--timeout-ms N]\n")
         return 2u8
+    }
+    let roots = workspace_roots(find_workspace_root())
+    let static_topics = match collect_topics_roots(roots) {
+        .Some(t) => t,
+        .None => return 1u8,
+    }
+    let sti: u64 = 0u64
+    while sti < static_topics.len() {
+        if static_topics[sti].name == topic && static_topics[sti].lane == "Bulk" {
+            eprint("flesh: topic '${topic}' is a bulk tensor topic; topic hz supports control-plane topics only\n")
+            return 1u8
+        }
+        sti += 1u64
     }
     let fd = try {
         std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?

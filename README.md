@@ -2,8 +2,8 @@
 
 Compiled Blood tools for Flesh:
 
-- `msgc/` — `.msg` message and `.srv` service compiler library
-- `flesh/` — `flesh` workspace CLI (`build`, `check`, `test`, `run`, `launch`, `list`, `message`, `topic`, `node`, `param`, `service`, `workspace`, `completion`, `version`)
+- `msgc/` — `.msg` message, `.srv` service and `.action` action compiler library
+- `flesh/` — `flesh` workspace CLI (`build`, `check`, `test`, `run`, `launch`, `list`, `message`, `topic`, `node`, `param`, `service`, `action`, `workspace`, `completion`, `version`)
 
 These tools are std-only (plus each other) and do not depend on the core
 `flesh` package. `workspace.blood` groups both packages.
@@ -41,8 +41,11 @@ flesh completion fish > ~/.config/fish/completions/flesh.fish
 
 The hidden `flesh completion` helper is not offered in help or tab
 completion; it only generates the scripts above. Active `node info`,
-`topic info`, `param`, and `service` completion comes from live discovery
-metadata, including client-only services (with a short local cache).
+`topic info`, `param`, `service`, and `action` completion comes from live
+discovery metadata, including client-only services and actions (with a short
+local cache). `flesh param watch` observes runtime parameter changes, `flesh
+action` drives streaming actions, and live metadata v5 adds service latency/
+client counters plus action activity.
 `flesh topic pub --quiet` suppresses per-publish trace lines. Directory
 arguments (`build`/`check`/`test`/`list`, `workspace add`, `message list`/
 `show`, and `topic list`) complete directories and keep completing into
