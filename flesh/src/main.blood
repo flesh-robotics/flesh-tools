@@ -766,8 +766,48 @@ priv fn check_or_test(
     base: str,
     command: str,
     extra: Vec<str>,
+    ctx: UnderlayContext,
 ) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let workspace_file = join_path(base, "workspace.blood")
+    if ctx.staged {
+        if path_exists(workspace_file) {
+            let args = Vec.new<str>()
+            args.push(command.clone())
+            let x: u64 = 0u64
+            while x < extra.len() {
+                args.push(extra[x].clone())
+                x += 1u64
+            }
+            let oi: u64 = 0u64
+            while oi < order.len() {
+                let idx = order[oi]
+                let pkg = packages[idx]
+                match staged_package(ctx, pkg.name) {
+                    .Some(sp) => args.push(sp.staged_rel.clone()),
+                    .None => {},
+                }
+                oi += 1u64
+            }
+            return run_blood(args, ctx.stage_root)
+        }
+        let oi: u64 = 0u64
+        while oi < order.len() {
+            let idx = order[oi]
+            let pkg = packages[idx]
+            let args = Vec.new<str>()
+            args.push(command.clone())
+            let x: u64 = 0u64
+            while x < extra.len() {
+                args.push(extra[x].clone())
+                x += 1u64
+            }
+            if !run_blood(args, work_dir(ctx, pkg)) {
+                return false
+            }
+            oi += 1u64
+        }
+        return true
+    }
     if path_exists(workspace_file) {
         let args = Vec.new<str>()
         args.push(command.clone())
@@ -1111,14 +1151,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             .None => packages.clone(),
         }
         let pregen = package_names(packages)
-        let ctx = match prepare_underlay(target_root, target_packages, packages, false, pregen) {
+        let ctx = match prepare_underlay(target_root, target_packages, packages, command != "build", pregen) {
             .Some(c) => c,
             .None => return 1u8,
         }
         let ok = if command == "build" {
             build_packages(packages, order, base, extra, ctx)
         } else {
-            check_or_test(packages, order, base, command, extra)
+            check_or_test(packages, order, base, command, extra, ctx)
         }
         cleanup_underlay(ctx)
         if ok {

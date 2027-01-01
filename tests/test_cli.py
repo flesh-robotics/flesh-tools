@@ -848,6 +848,137 @@ class CliTests(unittest.TestCase):
             {q(FLESH)} workspace add {q(str(under))} >/dev/null
             cd {q(str(target1))}
             {q(FLESH)} build
+            {q(FLESH)} check
+            cd {q(str(target2))}
+            {q(FLESH)} build
+        """
+        out = self.run_shell(
+            script,
+            cwd=target1,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        calls = read_blood_log(log)
+        self.assertEqual(len(calls), 3, calls)
+        self.assertEqual(Path(calls[0]["cwd"]), (target1 / "app").resolve())
+        check_call = calls[1]
+        self.assertEqual(
+            Path(check_call["cwd"]), Path(check_call["workspace_root"])
+        )
+        self.assertNotEqual(
+            Path(check_call["workspace_root"]), target1.resolve()
+        )
+        self.assertIn("_underlay/0/testlib/package.blood", check_call["tree"])
+        self.assertIn('"_underlay/0/testlib"', check_call["workspace"])
+        self.assertNotEqual(
+            Path(calls[2]["workspace_root"]), (target2 / "app").resolve()
+        )
+        self.assertIn("_underlay/0/core/package.blood", calls[2]["tree"])
+        self.assertIn('"_underlay/0/core"', calls[2]["workspace"])
+        self.assertNotIn(
+            "_underlay/0/under_extra/package.blood", calls[2]["tree"]
+        )
+        self.assertNotIn("_underlay/0/testlib/package.blood", calls[2]["tree"])
+
+    def test_check_and_test_target_only_in_staged_workspace(self):
+        self.runtime = self.ws / "runtime"
+        target = self.ws / "target"
+        target.mkdir()
+        (target / "workspace.blood").write_text(
+            'Workspace { members: ["app", "unrelated"] }\n'
+        )
+        make_package(target, "app", deps=["core"])
+        make_package(target, "unrelated")
+        under = self.ws / "under"
+        under.mkdir()
+        (under / "workspace.blood").write_text(
+            'Workspace { members: ["core", "extra"] }\n'
+        )
+        make_package(under, "core", test_deps=["extra"], marker="CORE")
+        make_package(under, "extra", marker="EXTRA")
+        bin_dir, log = install_fake_blood(self.ws)
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} check
+            {q(FLESH)} test -k smoke
+            {q(FLESH)} check app
+            {q(FLESH)} workspace clear >/dev/null
+            {q(FLESH)} check app
+        """
+        out = self.run_shell(
+            script,
+            cwd=target,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        calls = read_blood_log(log)
+        self.assertEqual(len(calls), 4, calls)
+        check_call = calls[0]
+        self.assertEqual(
+            Path(check_call["cwd"]), Path(check_call["workspace_root"])
+        )
+        self.assertEqual(check_call["args"][0], "check")
+        self.assertEqual(set(check_call["args"][1:]), {"app", "unrelated"})
+        self.assertIn('"_underlay/0/core"', check_call["workspace"])
+        self.assertNotIn("extra", check_call["workspace"].replace("_underlay/0/core", ""))
+        self.assertNotIn("_underlay/0/extra", check_call["tree"])
+        test_call = calls[1]
+        self.assertEqual(
+            Path(test_call["cwd"]), Path(test_call["workspace_root"])
+        )
+        self.assertEqual(test_call["args"][:3], ["test", "-k", "smoke"])
+        self.assertEqual(set(test_call["args"][3:]), {"app", "unrelated"})
+        staged_app_call = calls[2]
+        self.assertEqual(
+            Path(staged_app_call["cwd"]),
+            Path(staged_app_call["workspace_root"]) / "app",
+        )
+        self.assertEqual(staged_app_call["args"], ["check"])
+        self.assertIn('"_underlay/0/core"', staged_app_call["workspace"])
+        self.assertNotIn("unrelated", staged_app_call["workspace"])
+        direct_call = calls[3]
+        self.assertEqual(Path(direct_call["cwd"]), (target / "app").resolve())
+        self.assertEqual(Path(direct_call["workspace_root"]), target.resolve())
+        self.assertEqual(direct_call["args"], ["check"])
+
+    def test_missing_dependency_and_cycle_do_not_break_closure(self):
+        self.runtime = self.ws / "runtime"
+        target1 = self.ws / "target1"
+        target1.mkdir()
+        (target1 / "workspace.blood").write_text(
+            'Workspace { members: ["app"] }\n'
+        )
+        make_package(target1, "app", deps=["missing"])
+        target2 = self.ws / "target2"
+        target2.mkdir()
+        (target2 / "workspace.blood").write_text(
+            'Workspace { members: ["app"] }\n'
+        )
+        make_package(target2, "app", deps=["core"])
+        under = self.ws / "under"
+        under.mkdir()
+        (under / "workspace.blood").write_text(
+            'Workspace { members: ["other", "core", "util"] }\n'
+        )
+        make_package(under, "other")
+        make_package(under, "core", deps=["util"])
+        make_package(under, "util", deps=["core"])
+        bin_dir, log = install_fake_blood(self.ws)
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target1))}
+            {q(FLESH)} build
             cd {q(str(target2))}
             {q(FLESH)} build
         """
@@ -863,18 +994,14 @@ class CliTests(unittest.TestCase):
         calls = read_blood_log(log)
         self.assertEqual(len(calls), 2, calls)
         self.assertEqual(Path(calls[0]["cwd"]), (target1 / "app").resolve())
+        self.assertEqual(Path(calls[0]["workspace_root"]), target1.resolve())
+        self.assertIn("build", calls[0]["args"])
+        second = calls[1]
         self.assertEqual(
-            Path(calls[1]["workspace_root"]), Path(calls[1]["cwd"]).parent
+            Path(second["workspace_root"]), Path(second["cwd"]).parent
         )
-        self.assertNotEqual(
-            Path(calls[1]["workspace_root"]), (target2 / "app").resolve()
-        )
-        self.assertIn("_underlay/0/core/package.blood", calls[1]["tree"])
-        self.assertIn('"_underlay/0/core"', calls[1]["workspace"])
-        self.assertNotIn(
-            "_underlay/0/under_extra/package.blood", calls[1]["tree"]
-        )
-        self.assertNotIn("_underlay/0/testlib/package.blood", calls[1]["tree"])
+        self.assertIn("_underlay/0/core/package.blood", second["tree"])
+        self.assertIn("_underlay/0/util/package.blood", second["tree"])
 
     def test_unknown_command_and_usage_errors(self):
         bad = run_cli(["not-a-command"])
