@@ -1,0 +1,265 @@
+/// Declarative YAML launch file discovery and execution.
+namespace flesh
+
+pub struct LaunchFileInfo {
+    pub package: str,
+    pub name: str,
+    pub description: str,
+    pub path: str,
+}
+
+priv fn launch_usage() needs { std.sys.Stdio } {
+    eprint("usage: flesh launch list [package]\n")
+    eprint("       flesh launch [blood build flags...] <package> <launch> [--arg name=value ...]\n")
+}
+
+priv fn launch_search_roots() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let current = find_workspace_root()
+    let out = Vec.new<str>()
+    if path_exists(join_path(current, "workspace.blood"))
+        || path_exists(join_path(current, "package.blood"))
+    {
+        out.push(current.clone())
+    }
+    let active = active_workspaces()
+    let i: u64 = 0u64
+    while i < active.len() {
+        let path = active[i]
+        let seen = false
+        let j: u64 = 0u64
+        while j < out.len() {
+            if out[j] == path {
+                seen = true
+            }
+            j += 1u64
+        }
+        if !seen {
+            out.push(path.clone())
+        }
+        i += 1u64
+    }
+    if out.len() == 0u64 {
+        out.push(current)
+    }
+    out
+}
+
+priv fn launch_description(value: YamlValue) -> str {
+    match value {
+        .Map { entries } => {
+            let ev = entries.view_of()
+            let i: u64 = 0u64
+            while i < ev.len() {
+                if ev[i].key == "description" {
+                    match ev[i].value {
+                        .Str { value } => return value.clone(),
+                        .Number { text } => return text.clone(),
+                        .Bool { value } => {
+                            if value {
+                                return "true".clone()
+                            } else {
+                                return "false".clone()
+                            }
+                        },
+                        _ => return "-".clone(),
+                    }
+                }
+                i += 1u64
+            }
+            "-".clone()
+        },
+        _ => "-".clone(),
+    }
+}
+
+priv fn collect_launch_files(pkg: PackageInfo) -> Option<Vec<LaunchFileInfo>> needs { std.sys.Fs, std.sys.Stdio } {
+    let out = Vec.new<LaunchFileInfo>()
+    let dir = join_path(pkg.dir, "launch")
+    if !path_exists(dir) {
+        return .Some(out)
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            eprint("flesh: cannot list ${dir}\n")
+            return .None
+        },
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry = entries[i]
+        let is_dir = match entry.kind {
+            .Dir => true,
+            _ => false,
+        }
+        if !is_dir && !entry.hidden && std.text.ends_with(entry.name, ".yaml") {
+            let path = join_path(dir, entry.name)
+            let text = match read_text_opt(path.clone()) {
+                .Some(t) => t,
+                .None => return .None,
+            }
+            let parsed: YamlValue = try {
+                parse_yaml(text, path.clone())?
+            } catch {
+                err => {
+                    eprint("${red("error:")} ${format_yaml_error(err)}\n")
+                    return .None
+                },
+            }
+            let description = launch_description(parsed)
+            out.push(LaunchFileInfo {
+                package: pkg.name.clone(),
+                name: entry.name.clone(),
+                description,
+                path,
+            })
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn cmd_launch_list(argv: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Net,
+    std.os.Libc,
+} {
+    if argv.len() > 0u64 && (argv[0] == "-h" || argv[0] == "--help" || argv[0] == "help") {
+        eprint("usage: flesh launch list [package]\n")
+        return 0u8
+    }
+    if argv.len() > 1u64 {
+        eprint("${red("error:")} usage: flesh launch list [package]\n")
+        return 2u8
+    }
+    let wanted = if argv.len() == 1u64 {
+        if std.text.starts_with(argv[0], "-") {
+            eprint("${red("error:")} unknown option '${argv[0]}'\n")
+            return 2u8
+        }
+        argv[0].clone()
+    } else {
+        "".clone()
+    }
+    let roots = launch_search_roots()
+    let rows = Vec.new<Vec<str>>()
+    if std.text.len(wanted) > 0u64 {
+        let found_pkg: Option<PackageInfo> = .None
+        let ri: u64 = 0u64
+        while ri < roots.len() && found_pkg is .None {
+            let packages = match load_packages(roots[ri]) {
+                .Some(p) => p,
+                .None => return 1u8,
+            }
+            let pi: u64 = 0u64
+            while pi < packages.len() {
+                if packages[pi].name == wanted {
+                    found_pkg = .Some(packages[pi].clone())
+                }
+                pi += 1u64
+            }
+            ri += 1u64
+        }
+        match found_pkg {
+            .None => {
+                eprint("${red("error:")} package not found: ${wanted}\n")
+                return 1u8
+            },
+            .Some(pkg) => {
+                let files = match collect_launch_files(pkg) {
+                    .Some(f) => f,
+                    .None => return 1u8,
+                }
+                let fi: u64 = 0u64
+                while fi < files.len() {
+                    let f = files[fi]
+                    let row = Vec.new<str>()
+                    row.push(f.package.clone())
+                    row.push(f.name.clone())
+                    row.push(f.description.clone())
+                    row.push(f.path.clone())
+                    rows.push(row)
+                    fi += 1u64
+                }
+            },
+        }
+    } else {
+        let seen = Vec.new<str>()
+        let ri: u64 = 0u64
+        while ri < roots.len() {
+            let packages = match load_packages(roots[ri]) {
+                .Some(p) => p,
+                .None => return 1u8,
+            }
+            let pi: u64 = 0u64
+            while pi < packages.len() {
+                let pkg = packages[pi]
+                if !name_in_list(seen, pkg.name) {
+                    seen.push(pkg.name.clone())
+                    let files = match collect_launch_files(pkg) {
+                        .Some(f) => f,
+                        .None => return 1u8,
+                    }
+                    let fi: u64 = 0u64
+                    while fi < files.len() {
+                        let f = files[fi]
+                        let row = Vec.new<str>()
+                        row.push(f.package.clone())
+                        row.push(f.name.clone())
+                        row.push(f.description.clone())
+                        row.push(f.path.clone())
+                        rows.push(row)
+                        fi += 1u64
+                    }
+                }
+                pi += 1u64
+            }
+            ri += 1u64
+        }
+    }
+    let headers: Vec<str> = [
+        "PACKAGE".clone(),
+        "LAUNCH".clone(),
+        "DESCRIPTION".clone(),
+        "PATH".clone(),
+    ]
+    say(table(headers, rows))
+    say("${dim("${rows.len()} launch file(s)")}\n")
+    0u8
+}
+
+pub fn cmd_launch(argv: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Net,
+    std.os.Libc,
+} {
+    if argv.len() == 0u64 {
+        launch_usage()
+        return 2u8
+    }
+    let first = argv[0]
+    if first == "-h" || first == "--help" || first == "help" {
+        launch_usage()
+        return 0u8
+    }
+    if first == "list" {
+        let rest = Vec.new<str>()
+        let i: u64 = 1u64
+        while i < argv.len() {
+            rest.push(argv[i].clone())
+            i += 1u64
+        }
+        return cmd_launch_list(rest)
+    }
+    eprint("${red("error:")} launch execution is not available in this build\n")
+    2u8
+}

@@ -1,0 +1,702 @@
+/// Small YAML subset parser for declarative launch files.
+namespace flesh
+
+pub struct YamlError {
+    pub path: str,
+    pub line: u64,
+    pub column: u64,
+    pub message: str,
+}
+
+pub struct YamlEntry {
+    pub key: str,
+    pub value: YamlValue,
+}
+
+pub enum YamlValue {
+    Null,
+    Bool { value: bool },
+    Number { text: str },
+    Str { value: str },
+    Seq { items: Vec<YamlValue> },
+    Map { entries: Vec<YamlEntry> },
+}
+
+pub fn format_yaml_error(e: YamlError) -> str {
+    "${e.path}:${e.line}:${e.column}: ${e.message}"
+}
+
+priv fn yerr(path: str, line: u64, column: u64, message: str) -> YamlError {
+    YamlError { path: path.clone(), line, column, message: message.clone() }
+}
+
+priv struct YLine {
+    number: u64,
+    indent: u64,
+    text: str,
+}
+
+priv fn is_space_byte(c: u8) -> bool {
+    c == 32u8
+}
+
+priv fn skip_spaces_from(bytes: [u8], from: u64) -> u64 {
+    let i = from
+    while i < bytes.len() && bytes[i] == 32u8 {
+        i += 1u64
+    }
+    i
+}
+
+priv fn collect_lines(text: str, path: str) -> Vec<YLine> fails { YamlError } {
+    let out = Vec.new<YLine>()
+    let lines = std.text.lines(text)
+    let li: u64 = 0u64
+    while li < lines.len() {
+        let raw_in = lines[li]
+        let raw = if std.text.ends_with(raw_in, "\r") {
+            raw_in[0u64..std.text.len(raw_in) - 1u64].clone()
+        } else {
+            raw_in.clone()
+        }
+        let bs = std.bytes.of_str(raw)
+        let b = bs.view_of()
+        let quote: u8 = 0u8
+        let quote_col: u64 = 1u64
+        let cut: u64 = b.len()
+        let scanning: bool = true
+        let i = 0u64
+        while i < b.len() && scanning {
+            let c = b[i]
+            if quote == 0u8 {
+                if c == 9u8 {
+                    fail yerr(path, li + 1u64, i + 1u64, "tab characters are not allowed")
+                }
+                if c == 35u8 && (i == 0u64 || b[i - 1u64] == 32u8) {
+                    cut = i
+                    scanning = false
+                } else if c == 34u8 || c == 39u8 {
+                    quote = c
+                    quote_col = i + 1u64
+                    i += 1u64
+                } else {
+                    i += 1u64
+                }
+            } else if quote == 34u8 {
+                if c == 92u8 {
+                    i += 2u64
+                } else if c == 34u8 {
+                    quote = 0u8
+                    i += 1u64
+                } else {
+                    i += 1u64
+                }
+            } else {
+                if c == 39u8 {
+                    if i + 1u64 < b.len() && b[i + 1u64] == 39u8 {
+                        i += 2u64
+                    } else {
+                        quote = 0u8
+                        i += 1u64
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+        }
+        if quote != 0u8 {
+            fail yerr(path, li + 1u64, quote_col, "unterminated quoted string")
+        }
+        let end = cut
+        let trimmed = raw[0u64..end].clone()
+        let trimmed_end = std.text.trim_end(trimmed)
+        let content = trimmed_end.clone()
+        if std.text.len(content) == 0u64 {
+            li += 1u64
+        } else {
+            let cbs = std.bytes.of_str(content)
+            let cb = cbs.view_of()
+            let indent = skip_spaces_from(cb, 0u64)
+            if indent < cb.len() && cb[indent] == 9u8 {
+                fail yerr(path, li + 1u64, indent + 1u64, "tab characters are not allowed")
+            }
+            if indent == cb.len() {
+                li += 1u64
+            } else {
+                let body = content[indent..].clone()
+                let body_trim = std.text.trim(body)
+                if body_trim == "---" || body_trim == "..." {
+                    fail yerr(path, li + 1u64, indent + 1u64, "multi-document YAML is not supported")
+                }
+                out.push(YLine { number: li + 1u64, indent, text: body })
+                li += 1u64
+            }
+        }
+    }
+    out
+}
+
+priv fn is_seq_line(text: str) -> bool {
+    text == "-" || std.text.starts_with(text, "- ")
+}
+
+priv fn line_text_byte(text: str, i: u64) -> u8 {
+    std.text.byte(text, i)
+}
+
+priv fn find_mapping_colon(text: str) -> Option<u64> {
+    let bs = std.bytes.of_str(text)
+    let b = bs.view_of()
+    let quote: u8 = 0u8
+    let depth: u64 = 0u64
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        if quote == 0u8 {
+            if c == 34u8 || c == 39u8 {
+                quote = c
+                i += 1u64
+            } else if c == 91u8 || c == 123u8 {
+                depth += 1u64
+                i += 1u64
+            } else if c == 93u8 || c == 125u8 {
+                if depth > 0u64 {
+                    depth -= 1u64
+                }
+                i += 1u64
+            } else if c == 58u8 && depth == 0u64 {
+                if i + 1u64 == b.len() || b[i + 1u64] == 32u8 {
+                    return .Some(i)
+                }
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        } else if quote == 34u8 {
+            if c == 92u8 {
+                i += 2u64
+            } else if c == 34u8 {
+                quote = 0u8
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            if c == 39u8 {
+                if i + 1u64 < b.len() && b[i + 1u64] == 39u8 {
+                    i += 2u64
+                } else {
+                    quote = 0u8
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn is_yaml_number(s: str) -> bool {
+    let bs = std.bytes.of_str(s)
+    let b = bs.view_of()
+    if b.len() == 0u64 {
+        return false
+    }
+    let i = 0u64
+    if b[0] == 43u8 || b[0] == 45u8 {
+        i = 1u64
+    }
+    let digits: u64 = 0u64
+    while i < b.len() && is_digit(b[i]) {
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 {
+        return false
+    }
+    if i < b.len() && b[i] == 46u8 {
+        i += 1u64
+        let frac: u64 = 0u64
+        while i < b.len() && is_digit(b[i]) {
+            frac += 1u64
+            i += 1u64
+        }
+        if frac == 0u64 {
+            return false
+        }
+    }
+    if i < b.len() && (b[i] == 101u8 || b[i] == 69u8) {
+        i += 1u64
+        if i < b.len() && (b[i] == 43u8 || b[i] == 45u8) {
+            i += 1u64
+        }
+        let exp: u64 = 0u64
+        while i < b.len() && is_digit(b[i]) {
+            exp += 1u64
+            i += 1u64
+        }
+        if exp == 0u64 {
+            return false
+        }
+    }
+    i == b.len()
+}
+
+priv fn parse_double_quoted(s: str, line: u64, col: u64, path: str) -> str fails { YamlError } {
+    let bs = std.bytes.of_str(s)
+    let b = bs.view_of()
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i = 1u64
+    let closed = false
+    while i < b.len() {
+        let c = b[i]
+        if c == 34u8 {
+            i += 1u64
+            if i != b.len() {
+                fail yerr(path, line, col + i, "unexpected text after quoted string")
+            }
+            closed = true
+            i = b.len()
+        } else if c == 92u8 {
+            i += 1u64
+            if i >= b.len() {
+                fail yerr(path, line, col + i, "unterminated escape in string")
+            }
+            let e = b[i]
+            if e == 34u8 || e == 92u8 || e == 47u8 {
+                out.push_byte(e)
+                i += 1u64
+            } else if e == 110u8 {
+                out.push_byte(10u8)
+                i += 1u64
+            } else if e == 116u8 {
+                out.push_byte(9u8)
+                i += 1u64
+            } else if e == 114u8 {
+                out.push_byte(13u8)
+                i += 1u64
+            } else if e == 98u8 {
+                out.push_byte(8u8)
+                i += 1u64
+            } else if e == 102u8 {
+                out.push_byte(12u8)
+                i += 1u64
+            } else if e == 117u8 {
+                if i + 4u64 >= b.len() {
+                    fail yerr(path, line, col + i, "invalid unicode escape")
+                }
+                let mut_cp: u64 = 0u64
+                let h: u64 = 0u64
+                while h < 4u64 {
+                    let hc = b[i + 1u64 + h]
+                    let hv: u64 = if hc >= 48u8 && hc <= 57u8 {
+                        (hc - 48u8).to_u64()
+                    } else if hc >= 65u8 && hc <= 70u8 {
+                        (hc - 55u8).to_u64()
+                    } else if hc >= 97u8 && hc <= 102u8 {
+                        (hc - 87u8).to_u64()
+                    } else {
+                        fail yerr(path, line, col + i, "invalid unicode escape")
+                    }
+                    mut_cp = (mut_cp << 4u64) | hv
+                    h += 1u64
+                }
+                if mut_cp >= 0xD800u64 && mut_cp <= 0xDFFFu64 {
+                    fail yerr(path, line, col + i, "invalid unicode escape")
+                }
+                let _ = out.push_scalar(mut_cp.to_u32())
+                i += 5u64
+            } else {
+                fail yerr(path, line, col + i, "unknown string escape")
+            }
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    if !closed {
+        fail yerr(path, line, col, "unterminated quoted string")
+    }
+    try {
+        out.into_str()?
+    } catch {
+        _ => fail yerr(path, line, col, "invalid UTF-8 string"),
+    }
+}
+
+priv fn parse_single_quoted(s: str, line: u64, col: u64, path: str) -> str fails { YamlError } {
+    let bs = std.bytes.of_str(s)
+    let b = bs.view_of()
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i = 1u64
+    let closed = false
+    while i < b.len() {
+        let c = b[i]
+        if c == 39u8 {
+            if i + 1u64 < b.len() && b[i + 1u64] == 39u8 {
+                out.push_byte(39u8)
+                i += 2u64
+            } else {
+                i += 1u64
+                if i != b.len() {
+                    fail yerr(path, line, col + i, "unexpected text after quoted string")
+                }
+                closed = true
+            }
+        } else {
+            out.push_byte(c)
+            i += 1u64
+        }
+    }
+    if !closed {
+        fail yerr(path, line, col, "unterminated quoted string")
+    }
+    try {
+        out.into_str()?
+    } catch {
+        _ => fail yerr(path, line, col, "invalid UTF-8 string"),
+    }
+}
+
+priv fn parse_scalar(raw: str, line: u64, col: u64, path: str) -> YamlValue fails { YamlError } {
+    let s = std.text.trim(raw)
+    if std.text.len(s) == 0u64 {
+        return YamlValue.Null
+    }
+    let first = std.text.byte(s, 0u64)
+    if first == 38u8 || first == 42u8 || first == 33u8 {
+        fail yerr(path, line, col, "anchors, aliases and tags are not supported")
+    }
+    if first == 124u8 || first == 62u8 {
+        fail yerr(path, line, col, "block scalars are not supported")
+    }
+    if first == 123u8 {
+        fail yerr(path, line, col, "inline mappings are not supported")
+    }
+    if first == 34u8 {
+        return YamlValue.Str { value: parse_double_quoted(s, line, col, path)? }
+    }
+    if first == 39u8 {
+        return YamlValue.Str { value: parse_single_quoted(s, line, col, path)? }
+    }
+    if s == "null" || s == "Null" || s == "NULL" || s == "~" {
+        return YamlValue.Null
+    }
+    if std.text.eq_ignore_ascii_case(s, "true") {
+        return YamlValue.Bool { value: true }
+    }
+    if std.text.eq_ignore_ascii_case(s, "false") {
+        return YamlValue.Bool { value: false }
+    }
+    if is_yaml_number(s) {
+        return YamlValue.Number { text: s.clone() }
+    }
+    YamlValue.Str { value: s.clone() }
+}
+
+priv fn parse_flow_sequence(text: str, line: u64, col: u64, path: str) -> YamlValue fails { YamlError } {
+    let bs = std.bytes.of_str(text)
+    let b = bs.view_of()
+    if b.len() == 0u64 || b[0] != 91u8 {
+        fail yerr(path, line, col, "expected flow sequence")
+    }
+    let items = Vec.new<YamlValue>()
+    let i = skip_spaces_from(b, 1u64)
+    if i < b.len() && b[i] == 93u8 {
+        let after = skip_spaces_from(b, i + 1u64)
+        if after != b.len() {
+            fail yerr(path, line, col + after, "unexpected text after flow sequence")
+        }
+        return YamlValue.Seq { items }
+    }
+    let going = true
+    while i < b.len() && going {
+        let start = i
+        let quote: u8 = 0u8
+        while i < b.len() {
+            let c = b[i]
+            if quote == 0u8 {
+                if c == 34u8 || c == 39u8 {
+                    quote = c
+                    i += 1u64
+                } else if c == 44u8 || c == 93u8 {
+                    break
+                } else if c == 91u8 || c == 123u8 {
+                    fail yerr(path, line, col + i, "nested flow collections are not supported")
+                } else {
+                    i += 1u64
+                }
+            } else if quote == 34u8 {
+                if c == 92u8 {
+                    i += 2u64
+                } else if c == 34u8 {
+                    quote = 0u8
+                    i += 1u64
+                } else {
+                    i += 1u64
+                }
+            } else {
+                if c == 39u8 {
+                    if i + 1u64 < b.len() && b[i + 1u64] == 39u8 {
+                        i += 2u64
+                    } else {
+                        quote = 0u8
+                        i += 1u64
+                    }
+                } else {
+                    i += 1u64
+                }
+            }
+        }
+        if quote != 0u8 {
+            fail yerr(path, line, col + start, "unterminated quoted string")
+        }
+        let token_raw = text[start..i].clone()
+        let token = std.text.trim(token_raw)
+        if std.text.len(token) == 0u64 {
+            fail yerr(path, line, col + start, "empty flow sequence item")
+        }
+        items.push(parse_scalar(token, line, col + start, path)?)
+        i = skip_spaces_from(b, i)
+        if i >= b.len() {
+            fail yerr(path, line, col, "unterminated flow sequence")
+        }
+        if b[i] == 93u8 {
+            i += 1u64
+            let after = skip_spaces_from(b, i)
+            if after != b.len() {
+                fail yerr(path, line, col + after, "unexpected text after flow sequence")
+            }
+            going = false
+            i = b.len()
+        } else if b[i] == 44u8 {
+            i = skip_spaces_from(b, i + 1u64)
+            if i < b.len() && b[i] == 93u8 {
+                i += 1u64
+                let after = skip_spaces_from(b, i)
+                if after != b.len() {
+                    fail yerr(path, line, col + after, "unexpected text after flow sequence")
+                }
+                going = false
+                i = b.len()
+            }
+        } else {
+            fail yerr(path, line, col + i, "expected ',' or ']' in flow sequence")
+        }
+    }
+    YamlValue.Seq { items }
+}
+
+priv fn parse_inline_value(text: str, line: u64, col: u64, path: str) -> YamlValue fails { YamlError } {
+    let s = std.text.trim(text)
+    if std.text.len(s) > 0u64 && std.text.byte(s, 0u64) == 91u8 {
+        return parse_flow_sequence(s, line, col, path)?
+    }
+    parse_scalar(s, line, col, path)?
+}
+
+priv fn parse_key(raw: str, line: u64, col: u64, path: str) -> str fails { YamlError } {
+    let s = std.text.trim(raw)
+    if std.text.len(s) == 0u64 {
+        fail yerr(path, line, col, "empty mapping key")
+    }
+    match parse_scalar(s, line, col, path)? {
+        .Str { value } => value,
+        _ => fail yerr(path, line, col, "mapping key must be a string"),
+    }
+}
+
+priv struct ParsedBlock {
+    value: YamlValue,
+    next: u64,
+}
+
+priv struct ParsedEntry {
+    entry: YamlEntry,
+    next: u64,
+}
+
+priv fn push_map_entry(mut entries: Vec<YamlEntry>, move entry: YamlEntry, path: str, line: u64, col: u64) fails { YamlError } {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].key == entry.key {
+            fail yerr(path, line, col, "duplicate mapping key '${entry.key}'")
+        }
+        i += 1u64
+    }
+    entries.push(move entry)
+}
+
+priv fn parse_map_value(
+    lines: Vec<YLine>,
+    after: u64,
+    map_indent: u64,
+    line_number: u64,
+    text: str,
+    path: str,
+) -> ParsedEntry fails { YamlError } {
+    let colon = match find_mapping_colon(text) {
+        .Some(c) => c,
+        .None => fail yerr(path, line_number, map_indent + 1u64, "expected 'key: value'"),
+    }
+    let key_raw = text[0u64..colon].clone()
+    let key = parse_key(key_raw, line_number, map_indent + 1u64, path)?
+    let rest_raw = text[colon + 1u64..].clone()
+    let rest = std.text.trim(rest_raw)
+    let value_col = map_indent + colon + 2u64
+    let value: YamlValue = if std.text.len(rest) == 0u64 {
+        if after < lines.len() && lines[after].indent > map_indent {
+            let nested = parse_block(lines, after, lines[after].indent, path)?
+            let v = nested.value
+            let next = nested.next
+            return ParsedEntry { entry: YamlEntry { key, value: v }, next }
+        } else {
+            YamlValue.Null
+        }
+    } else {
+        parse_inline_value(rest, line_number, value_col, path)?
+    }
+    ParsedEntry { entry: YamlEntry { key, value }, next: after }
+}
+
+priv fn parse_map_entries(
+    lines: Vec<YLine>,
+    start: u64,
+    map_indent: u64,
+    path: str,
+) -> ParsedBlock fails { YamlError } {
+    let entries = Vec.new<YamlEntry>()
+    let i = start
+    let going = true
+    while i < lines.len() && going {
+        let ln = lines[i]
+        if ln.indent < map_indent {
+            going = false
+        } else if ln.indent > map_indent {
+            fail yerr(path, ln.number, ln.indent + 1u64, "unexpected indentation")
+        } else if is_seq_line(ln.text) {
+            fail yerr(path, ln.number, ln.indent + 1u64, "mixed mapping and sequence")
+        } else {
+            let res = parse_map_value(lines, i + 1u64, map_indent, ln.number, ln.text, path)?
+            push_map_entry(mut entries, res.entry, path, ln.number, ln.indent + 1u64)?
+            i = res.next
+        }
+    }
+    ParsedBlock { value: YamlValue.Map { entries }, next: i }
+}
+
+priv fn parse_map_item(
+    lines: Vec<YLine>,
+    after: u64,
+    map_indent: u64,
+    line_number: u64,
+    text: str,
+    path: str,
+) -> ParsedBlock fails { YamlError } {
+    let entries = Vec.new<YamlEntry>()
+    let first = parse_map_value(lines, after, map_indent, line_number, text, path)?
+    push_map_entry(mut entries, first.entry, path, line_number, map_indent + 1u64)?
+    let i = first.next
+    let going = true
+    while i < lines.len() && going {
+        let ln = lines[i]
+        if ln.indent < map_indent {
+            going = false
+        } else if ln.indent > map_indent {
+            fail yerr(path, ln.number, ln.indent + 1u64, "unexpected indentation")
+        } else if is_seq_line(ln.text) {
+            fail yerr(path, ln.number, ln.indent + 1u64, "mixed mapping and sequence")
+        } else {
+            let res = parse_map_value(lines, i + 1u64, map_indent, ln.number, ln.text, path)?
+            push_map_entry(mut entries, res.entry, path, ln.number, ln.indent + 1u64)?
+            i = res.next
+        }
+    }
+    ParsedBlock { value: YamlValue.Map { entries }, next: i }
+}
+
+priv fn parse_sequence(lines: Vec<YLine>, start: u64, indent: u64, path: str) -> ParsedBlock fails { YamlError } {
+    let items = Vec.new<YamlValue>()
+    let i = start
+    let going = true
+    while i < lines.len() && going {
+        let ln = lines[i]
+        if ln.indent < indent {
+            going = false
+        } else if ln.indent > indent {
+            fail yerr(path, ln.number, ln.indent + 1u64, "unexpected indentation")
+        } else if !is_seq_line(ln.text) {
+            going = false
+        } else {
+            let dash = std.text.byte(ln.text, 0u64)
+            let _ = dash
+            let bs = std.bytes.of_str(ln.text)
+            let b = bs.view_of()
+            let off = skip_spaces_from(b, 1u64)
+            let content = if off < b.len() {
+                ln.text[off..].clone()
+            } else {
+                "".clone()
+            }
+            let after = i + 1u64
+            if std.text.len(content) == 0u64 {
+                if after < lines.len() && lines[after].indent > indent {
+                    let nested = parse_block(lines, after, lines[after].indent, path)?
+                    items.push(nested.value)
+                    i = nested.next
+                } else {
+                    items.push(YamlValue.Null)
+                    i = after
+                }
+            } else if std.text.byte(content, 0u64) == 91u8 {
+                let col = indent + off + 1u64
+                items.push(parse_flow_sequence(content, ln.number, col, path)?)
+                i = after
+            } else if find_mapping_colon(content) is .Some(_) {
+                let map_indent = indent + off
+                let res = parse_map_item(lines, after, map_indent, ln.number, content, path)?
+                items.push(res.value)
+                i = res.next
+            } else {
+                let col = indent + off + 1u64
+                items.push(parse_scalar(content, ln.number, col, path)?)
+                i = after
+            }
+        }
+    }
+    ParsedBlock { value: YamlValue.Seq { items }, next: i }
+}
+
+priv fn parse_block(lines: Vec<YLine>, start: u64, indent: u64, path: str) -> ParsedBlock fails { YamlError } {
+    if start >= lines.len() {
+        return ParsedBlock { value: YamlValue.Null, next: start }
+    }
+    let ln = lines[start]
+    if ln.indent != indent {
+        fail yerr(path, ln.number, ln.indent + 1u64, "unexpected indentation")
+    }
+    if is_seq_line(ln.text) {
+        parse_sequence(lines, start, indent, path)?
+    } else {
+        parse_map_entries(lines, start, indent, path)?
+    }
+}
+
+pub fn parse_yaml(text: str, path: str) -> YamlValue fails { YamlError } {
+    let lines = collect_lines(text, path)?
+    if lines.len() == 0u64 {
+        return YamlValue.Null
+    }
+    let total = lines.len()
+    let first_indent = lines[0].indent
+    let parsed = parse_block(lines, 0u64, first_indent, path)?
+    if parsed.next < total {
+        fail yerr(path, parsed.next + 1u64, 1u64, "unexpected YAML content")
+    }
+    parsed.value
+}

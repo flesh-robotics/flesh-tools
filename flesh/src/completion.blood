@@ -364,6 +364,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         add_candidate(mut candidates, "check")
         add_candidate(mut candidates, "test")
         add_candidate(mut candidates, "run")
+        add_candidate(mut candidates, "launch")
         add_candidate(mut candidates, "list")
         add_candidate(mut candidates, "pulse")
         add_candidate(mut candidates, "topic")
@@ -377,6 +378,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         add_candidate(mut candidates, "check")
         add_candidate(mut candidates, "test")
         add_candidate(mut candidates, "run")
+        add_candidate(mut candidates, "launch")
         add_candidate(mut candidates, "list")
         add_candidate(mut candidates, "pulse")
         add_candidate(mut candidates, "topic")
@@ -502,6 +504,27 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                     add_run_node_candidates(roots, pkg, mut candidates)
                 }
             }
+        }
+    } else if words[0] == "launch" {
+        if words.len() == 1u64 {
+            add_candidate(mut candidates, "list")
+            add_candidate(mut candidates, "help")
+            add_flags(mut candidates, [
+                "--dev".clone(), "--release".clone(), "--symbols".clone(), "--target".clone(),
+                "--offline".clone(), "--arg".clone(), "--help".clone(),
+            ])
+        } else if words[1] == "list" {
+            if std.text.starts_with(prefix, "-") {
+                add_flags(mut candidates, ["--help".clone()])
+            } else if count_positionals(words, 2u64) == 0u64 {
+                let roots = workspace_roots(find_workspace_root())
+                add_run_package_candidates(roots, mut candidates)
+            }
+        } else {
+            add_flags(mut candidates, [
+                "--dev".clone(), "--release".clone(), "--symbols".clone(), "--target".clone(),
+                "--offline".clone(), "--arg".clone(), "--help".clone(),
+            ])
         }
     } else if words[0] == "param" {
         if words.len() == 1u64 {

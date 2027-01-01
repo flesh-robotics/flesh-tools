@@ -849,6 +849,115 @@ class CliTests(unittest.TestCase):
         self.assertEqual(missing.returncode, 1)
         self.assertIn("pulse not found", missing.stderr)
 
+    def test_launch_list_reads_yaml_descriptions_and_packages(self):
+        demo = self.ws / "demo"
+        (demo / "launch").mkdir()
+        (demo / "launch" / "one.yaml").write_text(
+            "# top comment\n"
+            'description: "Demo # launch"  # trailing comment\n'
+            "arguments:\n"
+            "  count: 5\n"
+            "nodes:\n"
+            "  - name: talker\n"
+            "    package: demo\n"
+            "    executable: talker\n"
+            '    args: ["--count", "${count}"]\n'
+            "    env:\n"
+            '      FLESH_ROBOT_ID: "1"\n'
+            "    params:\n"
+            "      rate_hz: 10\n"
+        )
+        (demo / "launch" / "two.yaml").write_text(
+            "description: 'Single quoted'\n"
+            "nodes:\n"
+            "  - package: demo\n"
+            "    executable: talker\n"
+        )
+        listed = run_cli(["launch", "list", "demo"], cwd=self.ws)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn("one.yaml", listed.stdout)
+        self.assertIn("two.yaml", listed.stdout)
+        self.assertIn("Demo # launch", listed.stdout)
+        self.assertIn("Single quoted", listed.stdout)
+        self.assertIn("2 launch file(s)", listed.stdout)
+
+        all_pkgs = run_cli(["launch", "list"], cwd=self.ws)
+        self.assertEqual(all_pkgs.returncode, 0, all_pkgs.stderr)
+        self.assertIn("demo", all_pkgs.stdout)
+        self.assertIn("one.yaml", all_pkgs.stdout)
+
+        missing = run_cli(["launch", "list", "missing_pkg"], cwd=self.ws)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("package not found", missing.stderr)
+
+        no_files = run_cli(["launch", "list", "demo", "extra"], cwd=self.ws)
+        self.assertEqual(no_files.returncode, 2)
+
+    def test_launch_list_respects_workspace_priority(self):
+        self.runtime = self.ws / "runtime"
+        target = self.ws / "target"
+        target.mkdir()
+        (target / "workspace.blood").write_text('Workspace { members: ["shared"] }\n')
+        shared = make_package(target, "shared", node="talker")
+        (shared / "launch").mkdir()
+        (shared / "launch" / "target.yaml").write_text(
+            "description: Target launch\nnodes:\n  - package: shared\n    executable: talker\n"
+        )
+        under = self.ws / "under"
+        under.mkdir()
+        (under / "workspace.blood").write_text('Workspace { members: ["shared", "extra"] }\n')
+        ushared = make_package(under, "shared", node="talker")
+        (ushared / "launch").mkdir()
+        (ushared / "launch" / "under.yaml").write_text(
+            "description: Under launch\nnodes:\n  - package: shared\n    executable: talker\n"
+        )
+        uextra = make_package(under, "extra", node="worker")
+        (uextra / "launch").mkdir()
+        (uextra / "launch" / "extra.yaml").write_text(
+            "description: Extra launch\nnodes:\n  - package: extra\n    executable: worker\n"
+        )
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            echo ==shared==
+            {q(FLESH)} launch list shared
+            echo ==all==
+            {q(FLESH)} launch list
+        """
+        out = self.run_shell(script, cwd=target)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        shared_out = out.stdout.split("==shared==", 1)[1].split("==", 1)[0]
+        all_out = out.stdout.split("==all==", 1)[1]
+        self.assertIn("target.yaml", shared_out)
+        self.assertNotIn("under.yaml", shared_out)
+        self.assertIn("target.yaml", all_out)
+        self.assertNotIn("under.yaml", all_out)
+        self.assertIn("extra.yaml", all_out)
+
+    def test_launch_list_reports_yaml_errors_with_location(self):
+        demo = self.ws / "demo"
+        (demo / "launch").mkdir()
+        bad_path = demo / "launch" / "bad.yaml"
+        cases = [
+            ("\tnodes:\n  - package: demo\n    executable: talker\n", "tab"),
+            ("nodes:\n  - name: x\n   package: demo\n    executable: talker\n", "indent"),
+            ('description: "oops\nnodes: []\n', "string"),
+            ("description: &anchor hello\nnodes: []\n", "anchor"),
+            ("description: |\n  hello\nnodes: []\n", "block"),
+            ("---\nnodes: []\n", "document"),
+            ("description: a\ndescription: b\nnodes: []\n", "duplicate"),
+            ("nodes: [a, b\n", "sequence"),
+        ]
+        for text, word in cases:
+            bad_path.write_text(text)
+            out = run_cli(["launch", "list", "demo"], cwd=self.ws)
+            self.assertEqual(out.returncode, 1, (text, out.stdout, out.stderr))
+            self.assertIn(str(bad_path.resolve()), out.stderr)
+            self.assertRegex(out.stderr, r"bad\.yaml:\d+:\d+: ")
+            self.assertIn(word.lower(), out.stderr.lower())
+
     def test_build_stages_active_workspace_underlay(self):
         self.runtime = self.ws / "runtime"
         target = self.ws / "target"
