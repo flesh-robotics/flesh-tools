@@ -23,23 +23,33 @@ priv fn emit_candidates(candidates: Vec<str>, prefix: str) needs { std.sys.Stdio
     }
 }
 
-priv fn add_run_package_candidates(base: str, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
-    let targets = collect_run_targets(base)
-    let i: u64 = 0u64
-    while i < targets.len() {
-        add_candidate(mut out, targets[i].package)
-        i += 1u64
+priv fn add_run_package_candidates(roots: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let targets = collect_run_targets(roots[ri])
+        let i: u64 = 0u64
+        while i < targets.len() {
+            add_candidate(mut out, targets[i].package)
+            i += 1u64
+        }
+        ri += 1u64
     }
 }
 
-priv fn add_run_node_candidates(base: str, package: str, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
-    let targets = collect_run_targets(base)
-    let i: u64 = 0u64
-    while i < targets.len() {
-        if targets[i].package == package {
-            add_candidate(mut out, targets[i].name)
+priv fn add_run_node_candidates(roots: Vec<str>, package: str, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    let ri: u64 = 0u64
+    let found: bool = false
+    while ri < roots.len() && !found {
+        let targets = collect_run_targets(roots[ri])
+        let i: u64 = 0u64
+        while i < targets.len() {
+            if targets[i].package == package {
+                add_candidate(mut out, targets[i].name)
+                found = true
+            }
+            i += 1u64
         }
-        i += 1u64
+        ri += 1u64
     }
 }
 
@@ -60,8 +70,8 @@ priv fn first_run_package(words: Vec<str>) -> str {
     "".clone()
 }
 
-priv fn add_pulse_candidates(base: str, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
-    match collect_pulses(base) {
+priv fn add_pulse_candidates(roots: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    match collect_pulses_roots(roots) {
         .Some(ps) => {
             let j: u64 = 0u64
             while j < ps.len() {
@@ -74,8 +84,8 @@ priv fn add_pulse_candidates(base: str, mut out: Vec<str>) needs { std.sys.Fs, s
     }
 }
 
-priv fn add_topic_candidates(base: str, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
-    match collect_topics(base) {
+priv fn add_topic_candidates(roots: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    match collect_topics_roots(roots) {
         .Some(ts) => {
             let j: u64 = 0u64
             while j < ts.len() {
@@ -100,7 +110,7 @@ priv fn ensure_active_cache() -> ActiveCache needs {
     if cache.fresh {
         return cache
     }
-    let _ = observe_session(find_workspace_root(), 1300u64)
+    let _ = observe_session_roots(workspace_roots(find_workspace_root()), 1300u64)
     load_active_cache(2000u64)
 }
 
@@ -145,6 +155,15 @@ priv fn add_active_topic_candidates(mut out: Vec<str>) needs {
     while j < cache.topics.len() {
         add_candidate(mut out, cache.topics[j].clone())
         j += 1u64
+    }
+}
+
+priv fn add_active_workspace_candidates(mut out: Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    let active = active_workspaces()
+    let i: u64 = 0u64
+    while i < active.len() {
+        add_candidate(mut out, active[i].clone())
+        i += 1u64
     }
 }
 
@@ -225,6 +244,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         add_candidate(mut candidates, "pulse")
         add_candidate(mut candidates, "topic")
         add_candidate(mut candidates, "node")
+        add_candidate(mut candidates, "workspace")
         add_candidate(mut candidates, "version")
         add_candidate(mut candidates, "help")
     } else if words[0] == "help" {
@@ -236,6 +256,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         add_candidate(mut candidates, "pulse")
         add_candidate(mut candidates, "topic")
         add_candidate(mut candidates, "node")
+        add_candidate(mut candidates, "workspace")
         add_candidate(mut candidates, "version")
     } else if words[0] == "pulse" {
         if words.len() == 1u64 {
@@ -246,7 +267,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             if std.text.starts_with(prefix, "-") {
                 add_flags(mut candidates, ["--help".clone()])
             } else {
-                add_pulse_candidates(".", mut candidates)
+                add_pulse_candidates(workspace_roots(find_workspace_root()), mut candidates)
             }
         } else {
             add_flags(mut candidates, ["--help".clone()])
@@ -274,9 +295,9 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                 } else {
                     let pos = count_positionals(words, 2u64)
                     if pos == 0u64 {
-                        add_topic_candidates(".", mut candidates)
+                        add_topic_candidates(workspace_roots(find_workspace_root()), mut candidates)
                     } else if pos == 1u64 {
-                        add_pulse_candidates(".", mut candidates)
+                        add_pulse_candidates(workspace_roots(find_workspace_root()), mut candidates)
                     }
                 }
             } else if sub == "echo" || sub == "hz" || sub == "info" {
@@ -296,7 +317,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                     if sub == "info" {
                         add_active_topic_candidates(mut candidates)
                     } else {
-                        add_topic_candidates(".", mut candidates)
+                        add_topic_candidates(workspace_roots(find_workspace_root()), mut candidates)
                     }
                 }
             } else {
@@ -331,15 +352,28 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                 "--offline".clone(), "--help".clone(),
             ])
         } else {
+            let roots = workspace_roots(find_workspace_root())
             let pos = count_positionals(words, 1u64)
             if pos == 0u64 {
-                add_run_package_candidates(".", mut candidates)
+                add_run_package_candidates(roots, mut candidates)
             } else if pos == 1u64 {
                 let pkg = first_run_package(words)
                 if std.text.len(pkg) > 0u64 {
-                    add_run_node_candidates(".", pkg, mut candidates)
+                    add_run_node_candidates(roots, pkg, mut candidates)
                 }
             }
+        }
+    } else if words[0] == "workspace" {
+        if words.len() == 1u64 {
+            add_candidate(mut candidates, "add")
+            add_candidate(mut candidates, "list")
+            add_candidate(mut candidates, "remove")
+            add_candidate(mut candidates, "clear")
+            add_candidate(mut candidates, "help")
+        } else if std.text.starts_with(prefix, "-") {
+            add_flags(mut candidates, ["--help".clone()])
+        } else if words[1] == "remove" && count_positionals(words, 2u64) == 0u64 {
+            add_active_workspace_candidates(mut candidates)
         }
     } else if words[0] == "completion" {
         if words.len() == 1u64 {

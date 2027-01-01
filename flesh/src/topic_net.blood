@@ -798,12 +798,12 @@ priv fn cmd_topic_pub(argv: Vec<str>) -> u8 needs {
         eprint("flesh: rate must be positive\n")
         return 2u8
     }
-    let base = find_workspace_root()
-    let pulses = match collect_pulses(base) {
+    let roots = workspace_roots(find_workspace_root())
+    let pulses = match collect_pulses_roots(roots) {
         .Some(p) => p,
         .None => return 1u8,
     }
-    let topics = match collect_topics(base) {
+    let topics = match collect_topics_roots(roots) {
         .Some(t) => t,
         .None => return 1u8,
     }
@@ -982,8 +982,8 @@ priv fn cmd_topic_echo(argv: Vec<str>) -> u8 needs {
         eprint("usage: flesh topic echo <topic> [--once] [--count N] [--timeout-ms N]\n")
         return 2u8
     }
-    let base = find_workspace_root()
-    let pulses = match collect_pulses(base) {
+    let roots = workspace_roots(find_workspace_root())
+    let pulses = match collect_pulses_roots(roots) {
         .Some(p) => p,
         .None => return 1u8,
     }

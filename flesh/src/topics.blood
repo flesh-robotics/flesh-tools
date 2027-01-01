@@ -521,6 +521,32 @@ pub fn collect_topics(base: str) -> Option<Vec<TopicInfo>> needs { std.sys.Fs, s
     .Some(topics)
 }
 
+pub fn collect_topics_roots(roots: Vec<str>) -> Option<Vec<TopicInfo>> needs { std.sys.Fs, std.sys.Stdio } {
+    let out = Vec.new<TopicInfo>()
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let found = match collect_topics(roots[ri]) {
+            .Some(t) => t,
+            .None => return .None,
+        }
+        let i: u64 = 0u64
+        while i < found.len() {
+            let t = found[i]
+            out.push(TopicInfo {
+                name: t.name.clone(),
+                kind: t.kind.clone(),
+                message: t.message.clone(),
+                lane: t.lane.clone(),
+                package: t.package.clone(),
+                node: t.node.clone(),
+            })
+            i += 1u64
+        }
+        ri += 1u64
+    }
+    .Some(out)
+}
+
 pub struct KnownNode {
     pub id: u64,
     pub name: str,

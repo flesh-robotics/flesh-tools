@@ -1,0 +1,304 @@
+/// Per-terminal workspace activation.
+namespace flesh
+
+priv fn proc_stat_fields(path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => return .None,
+    }
+    let close = try {
+        std.text.rfind(text, ")")?
+    } catch {
+        _ => return .None,
+    }
+    let rest = std.text.trim(text[close + 1u64..])
+    .Some(std.text.split(rest, " "))
+}
+
+priv fn stat_field_u64(fields: Vec<str>, index: u64) -> Option<u64> {
+    if index >= fields.len() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_u64(fields[index])?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn shell_identity() -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let self_fields = match proc_stat_fields("/proc/self/stat") {
+        .Some(f) => f,
+        .None => return .None,
+    }
+    let ppid = match stat_field_u64(self_fields, 1u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let parent_fields = match proc_stat_fields("/proc/${ppid}/stat") {
+        .Some(f) => f,
+        .None => return .Some((ppid, 0u64)),
+    }
+    let ticks = match stat_field_u64(parent_fields, 19u64) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    .Some((ppid, ticks))
+}
+
+priv fn workspace_state_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") {
+        .Some(d) => join_path(d, "flesh-workspaces"),
+        .None => match std.sys.Env.var_non_empty("HOME") {
+            .Some(h) => join_path(join_path(join_path(h, ".cache"), "flesh"), "workspaces"),
+            .None => "/tmp/flesh-workspaces".clone(),
+        },
+    }
+}
+
+pub fn active_workspaces() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out = Vec.new<str>()
+    let id = match shell_identity() {
+        .Some(v) => v,
+        .None => return out,
+    }
+    let path = join_path(workspace_state_dir(), "${id.0}")
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => return out,
+    }
+    let lines = std.text.lines(text)
+    if lines.len() == 0u64 {
+        return out
+    }
+    let header = std.text.trim(lines[0])
+    if !std.text.starts_with(header, "starttime ") {
+        return out
+    }
+    if std.text.trim(header[10u64..]) != "${id.1}" {
+        return out
+    }
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line = std.text.trim(lines[i])
+        if std.text.len(line) > 0u64 {
+            out.push(line.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn workspace_roots(default_base: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let active = active_workspaces()
+    if active.len() > 0u64 {
+        return active
+    }
+    let out = Vec.new<str>()
+    out.push(default_base.clone())
+    out
+}
+
+priv fn save_workspaces(paths: Vec<str>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let id = match shell_identity() {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let dir = workspace_state_dir()
+    let made = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !made {
+        return false
+    }
+    let text = "starttime ${id.1}\n"
+    let i: u64 = 0u64
+    while i < paths.len() {
+        text.push(paths[i])
+        text.push("\n")
+        i += 1u64
+    }
+    let path = join_path(dir, "${id.0}")
+    try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn clear_workspaces() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let id = match shell_identity() {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let path = join_path(workspace_state_dir(), "${id.0}")
+    if !path_exists(path) {
+        return true
+    }
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn resolve_workspace_root(input: str) -> Option<str> needs { std.sys.Fs } {
+    let abs = try {
+        std.sys.Fs.resolve(input)?
+    } catch {
+        _ => return .None,
+    }
+    let cur = abs
+    let going: bool = true
+    while going {
+        if path_exists(join_path(cur, "workspace.blood")) {
+            return .Some(cur)
+        }
+        match parent_dir(cur) {
+            .Some(p) => cur = p,
+            .None => going = false,
+        }
+    }
+    .None
+}
+
+priv fn workspace_usage() needs { std.sys.Stdio } {
+    eprint("usage: flesh workspace <add|list|remove|clear> ...\n")
+    eprint("  add <DIR>       load a workspace for this terminal\n")
+    eprint("  list            list this terminal's active workspaces\n")
+    eprint("  remove <DIR>    unload one workspace for this terminal\n")
+    eprint("  clear           unload all workspaces for this terminal\n")
+}
+
+pub fn cmd_workspace(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if argv.len() == 0u64 {
+        workspace_usage()
+        return 2u8
+    }
+    let sub = argv[0]
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        workspace_usage()
+        return 0u8
+    }
+    let rest = Vec.new<str>()
+    let i: u64 = 1u64
+    while i < argv.len() {
+        rest.push(argv[i].clone())
+        i += 1u64
+    }
+    if sub == "add" {
+        if rest.len() != 1u64 {
+            workspace_usage()
+            return 2u8
+        }
+        let root = match resolve_workspace_root(rest[0]) {
+            .Some(r) => r,
+            .None => {
+                if path_exists(rest[0]) {
+                    eprint("${red("error:")} not a Flesh workspace: ${rest[0]}\n")
+                } else {
+                    eprint("${red("error:")} directory not found: ${rest[0]}\n")
+                }
+                return 1u8
+            },
+        }
+        let current = active_workspaces()
+        let next = Vec.new<str>()
+        next.push(root.clone())
+        let j: u64 = 0u64
+        while j < current.len() {
+            if current[j] != root {
+                next.push(current[j].clone())
+            }
+            j += 1u64
+        }
+        if !save_workspaces(next) {
+            eprint("${red("error:")} could not save workspace state\n")
+            return 1u8
+        }
+        say("Loaded workspace ${root}\n")
+        return 0u8
+    }
+    if sub == "list" {
+        if rest.len() != 0u64 {
+            workspace_usage()
+            return 2u8
+        }
+        let active = active_workspaces()
+        if active.len() == 0u64 {
+            say("${yellow("No active workspaces")} ${dim("for this terminal")}\n")
+            return 0u8
+        }
+        let rows = Vec.new<Vec<str>>()
+        let j: u64 = 0u64
+        while j < active.len() {
+            let row = Vec.new<str>()
+            row.push("${j + 1u64}")
+            row.push(active[j].clone())
+            rows.push(row)
+            j += 1u64
+        }
+        let headers: Vec<str> = ["PRIORITY".clone(), "WORKSPACE".clone()]
+        say(table(headers, rows))
+        say("${dim("${active.len()} workspace(s) active for this terminal")}\n")
+        return 0u8
+    }
+    if sub == "remove" {
+        if rest.len() != 1u64 {
+            workspace_usage()
+            return 2u8
+        }
+        let root = match resolve_workspace_root(rest[0]) {
+            .Some(r) => r,
+            .None => {
+                eprint("${red("error:")} directory not found: ${rest[0]}\n")
+                return 1u8
+            },
+        }
+        let current = active_workspaces()
+        let next = Vec.new<str>()
+        let found: bool = false
+        let j: u64 = 0u64
+        while j < current.len() {
+            if current[j] == root {
+                found = true
+            } else {
+                next.push(current[j].clone())
+            }
+            j += 1u64
+        }
+        if !found {
+            eprint("${red("error:")} workspace not loaded: ${root}\n")
+            return 1u8
+        }
+        if !save_workspaces(next) {
+            eprint("${red("error:")} could not save workspace state\n")
+            return 1u8
+        }
+        say("Removed workspace ${root}\n")
+        return 0u8
+    }
+    if sub == "clear" {
+        if rest.len() != 0u64 {
+            workspace_usage()
+            return 2u8
+        }
+        let count = active_workspaces().len()
+        if !clear_workspaces() {
+            eprint("${red("error:")} could not clear workspace state\n")
+            return 1u8
+        }
+        say("Cleared ${count} workspace(s) for this terminal\n")
+        return 0u8
+    }
+    eprint("${red("error:")} unknown workspace command '${sub}'\n")
+    workspace_usage()
+    2u8
+}

@@ -580,11 +580,28 @@ pub fn observe_session(
     std.os.Libc,
     std.sys.Process,
 } {
-    let static_topics = match collect_topics(base) {
+    let roots = Vec.new<str>()
+    roots.push(base.clone())
+    observe_session_roots(roots, timeout_ms)
+}
+
+pub fn observe_session_roots(
+    roots: Vec<str>,
+    timeout_ms: u64,
+) -> Option<ObserveResult> needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.os.Libc,
+    std.sys.Process,
+} {
+    let static_topics = match collect_topics_roots(roots) {
         .Some(t) => t,
         .None => return .None,
     }
-    let pulses = match collect_pulses(base) {
+    let pulses = match collect_pulses_roots(roots) {
         .Some(p) => p,
         .None => return .None,
     }
@@ -756,7 +773,7 @@ pub fn observe_session(
     .Some(ObserveResult { nodes, topics: active })
 }
 
-priv fn parse_timeout_args(argv: Vec<str>, allow_dir: bool) -> Option<(str, u64)> needs { std.sys.Fs, std.sys.Stdio } {
+priv fn parse_timeout_args(argv: Vec<str>, allow_dir: bool) -> Option<(str, u64, bool)> needs { std.sys.Fs, std.sys.Stdio } {
     let base = if allow_dir { ".".clone() } else { find_workspace_root() }
     let timeout_ms: u64 = 1300u64
     let i: u64 = 0u64
@@ -788,7 +805,7 @@ priv fn parse_timeout_args(argv: Vec<str>, allow_dir: bool) -> Option<(str, u64)
             return .None
         }
     }
-    .Some((base, timeout_ms))
+    .Some((base, timeout_ms, have_dir))
 }
 
 priv fn u64_in_list_local(ids: Vec<u64>, id: u64) -> bool {
@@ -896,11 +913,19 @@ pub fn cmd_topic_list_active(argv: Vec<str>) -> u8 needs {
     }
     let base = parsed.0
     let timeout_ms = parsed.1
-    let pulses = match collect_pulses(base) {
+    let explicit_dir = parsed.2
+    let roots = if explicit_dir {
+        let only = Vec.new<str>()
+        only.push(base.clone())
+        only
+    } else {
+        workspace_roots(find_workspace_root())
+    }
+    let pulses = match collect_pulses_roots(roots) {
         .Some(p) => p,
         .None => return 1u8,
     }
-    let obs = match observe_session(base, timeout_ms) {
+    let obs = match observe_session_roots(roots, timeout_ms) {
         .Some(o) => o,
         .None => return 1u8,
     }
@@ -1052,16 +1077,16 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
         eprint("usage: flesh topic info <topic> [--timeout-ms N]\n")
         return 2u8
     }
-    let base = find_workspace_root()
-    let pulses = match collect_pulses(base) {
+    let roots = workspace_roots(find_workspace_root())
+    let pulses = match collect_pulses_roots(roots) {
         .Some(p) => p,
         .None => return 1u8,
     }
-    let static_topics = match collect_topics(base) {
+    let static_topics = match collect_topics_roots(roots) {
         .Some(t) => t,
         .None => return 1u8,
     }
-    let obs = match observe_session(base, timeout_ms) {
+    let obs = match observe_session_roots(roots, timeout_ms) {
         .Some(o) => o,
         .None => return 1u8,
     }
@@ -1328,8 +1353,8 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
             eprint("usage: flesh node info <name|id> [--timeout-ms N]\n")
             return 2u8
         }
-        let base = find_workspace_root()
-        let obs = match observe_session(base, timeout_ms) {
+        let roots = workspace_roots(find_workspace_root())
+        let obs = match observe_session_roots(roots, timeout_ms) {
             .Some(o) => o,
             .None => return 1u8,
         }
@@ -1377,7 +1402,7 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
                 return 1u8
             },
             .Some(n) => {
-                let pulses = match collect_pulses(base) {
+                let pulses = match collect_pulses_roots(roots) {
                     .Some(p) => p,
                     .None => Vec.new<PulseInfo>(),
                 }

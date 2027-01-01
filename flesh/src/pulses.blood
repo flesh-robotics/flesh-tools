@@ -60,7 +60,46 @@ pub fn collect_pulses(base: str) -> Option<Vec<PulseInfo>> needs { std.sys.Fs, s
     .Some(out)
 }
 
-pub fn cmd_list(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn pulse_in_list(pulses: Vec<PulseInfo>, package: str, name: str) -> bool {
+    let key = "${package}.${name}"
+    let i: u64 = 0u64
+    while i < pulses.len() {
+        if "${pulses[i].package}.${pulses[i].name}" == key {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn collect_pulses_roots(roots: Vec<str>) -> Option<Vec<PulseInfo>> needs { std.sys.Fs, std.sys.Stdio } {
+    let out = Vec.new<PulseInfo>()
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let found = match collect_pulses(roots[ri]) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+        let i: u64 = 0u64
+        while i < found.len() {
+            let p = found[i]
+            if !pulse_in_list(out, p.package, p.name) {
+                out.push(PulseInfo {
+                    package: p.package.clone(),
+                    name: p.name.clone(),
+                    path: p.path.clone(),
+                    schema_id: p.schema_id,
+                    fields: p.fields.clone(),
+                })
+            }
+            i += 1u64
+        }
+        ri += 1u64
+    }
+    .Some(out)
+}
+
+pub fn cmd_list(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if argv.len() > 0u64 && (argv[0] == "-h" || argv[0] == "--help" || argv[0] == "help") {
         eprint("usage: flesh list [DIR]\n")
         return 0u8
@@ -69,28 +108,40 @@ pub fn cmd_list(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         eprint("flesh: list takes at most one directory\n")
         return 2u8
     }
-    let base = if argv.len() == 1u64 { argv[0].clone() } else { ".".clone() }
-    let packages = match load_packages(base) {
-        .Some(p) => p,
-        .None => return 1u8,
+    let roots = if argv.len() == 1u64 {
+        let only = Vec.new<str>()
+        only.push(argv[0].clone())
+        only
+    } else {
+        workspace_roots(".")
     }
     let rows = Vec.new<Vec<str>>()
-    let i: u64 = 0u64
-    while i < packages.len() {
-        let p = packages[i]
-        let row = Vec.new<str>()
-        row.push(p.name.clone())
-        row.push(p.dir.clone())
-        rows.push(row)
-        i += 1u64
+    let total: u64 = 0u64
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        let packages = match load_packages(roots[ri]) {
+            .Some(p) => p,
+            .None => return 1u8,
+        }
+        let i: u64 = 0u64
+        while i < packages.len() {
+            let p = packages[i]
+            let row = Vec.new<str>()
+            row.push(p.name.clone())
+            row.push(p.dir.clone())
+            rows.push(row)
+            total += 1u64
+            i += 1u64
+        }
+        ri += 1u64
     }
     let headers: Vec<str> = ["PACKAGE".clone(), "PATH".clone()]
     say(table(headers, rows))
-    say("${dim("${packages.len()} package(s)")}\n")
+    say("${dim("${total} package(s)")}\n")
     0u8
 }
 
-pub fn cmd_pulse(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn cmd_pulse(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if argv.len() == 0u64 {
         eprint("usage: flesh pulse list [DIR]\n")
         eprint("       flesh pulse show <Message> [DIR]\n")
@@ -109,10 +160,16 @@ pub fn cmd_pulse(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             eprint("flesh: usage: flesh pulse list [DIR]\n")
             return 2u8
         }
-        let base = if argv.len() == 2u64 { argv[1].clone() } else { ".".clone() }
-        let pulses = match collect_pulses(base) {
-            .Some(p) => p,
-            .None => return 1u8,
+        let pulses = if argv.len() == 2u64 {
+            match collect_pulses(argv[1]) {
+                .Some(p) => p,
+                .None => return 1u8,
+            }
+        } else {
+            match collect_pulses_roots(workspace_roots(".")) {
+                .Some(p) => p,
+                .None => return 1u8,
+            }
         }
         let rows = Vec.new<Vec<str>>()
         let i: u64 = 0u64
@@ -137,10 +194,16 @@ pub fn cmd_pulse(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             return 2u8
         }
         let wanted = argv[1]
-        let base = if argv.len() == 3u64 { argv[2].clone() } else { ".".clone() }
-        let pulses = match collect_pulses(base) {
-            .Some(p) => p,
-            .None => return 1u8,
+        let pulses = if argv.len() == 3u64 {
+            match collect_pulses(argv[2]) {
+                .Some(p) => p,
+                .None => return 1u8,
+            }
+        } else {
+            match collect_pulses_roots(workspace_roots(".")) {
+                .Some(p) => p,
+                .None => return 1u8,
+            }
         }
         let idx = Vec.new<u64>()
         let i: u64 = 0u64

@@ -9,6 +9,7 @@
 ///   flesh pulse list [DIR]
 ///   flesh pulse show <Message> [DIR]
 ///   flesh topic list|pub|echo|hz ...
+///   flesh workspace add|list|remove|clear ...
 ///   flesh --version
 ///
 /// DIR defaults to `.` and is searched recursively for `package.blood` files.
@@ -701,6 +702,11 @@ priv fn usage() needs { std.sys.Stdio } {
     eprint("  ${cyan("flesh check")} [DIR] [blood check flags...]\n")
     eprint("  ${cyan("flesh test")}  [DIR] [blood test flags...]\n")
     eprint("  ${cyan("flesh run")}   [blood run flags...] <package> <node> [-- args...]\n")
+    eprint("\n${bold("Workspace")}\n")
+    eprint("  ${cyan("flesh workspace add")} <DIR>     load a workspace for this terminal\n")
+    eprint("  ${cyan("flesh workspace list")}          list this terminal's workspaces\n")
+    eprint("  ${cyan("flesh workspace remove")} <DIR>  unload one workspace\n")
+    eprint("  ${cyan("flesh workspace clear")}        unload all workspaces\n")
     eprint("\n${bold("Inspect")}\n")
     eprint("  ${cyan("flesh list")}  [DIR]              Flesh packages under DIR\n")
     eprint("  ${cyan("flesh pulse list")} [DIR]        Pulse messages in packages\n")
@@ -736,14 +742,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     }
     if command != "build" && command != "check" && command != "test" && command != "run"
         && command != "list" && command != "pulse" && command != "topic" && command != "node"
-        && command != "completion" && command != "__complete"
+        && command != "workspace" && command != "completion" && command != "__complete"
     {
         eprint("flesh: unknown command '${command}'\n")
         usage()
         return 2u8
     }
     if command == "list" || command == "pulse" || command == "topic" || command == "node"
-        || command == "completion" || command == "__complete"
+        || command == "workspace" || command == "completion" || command == "__complete"
     {
         let sub_argv = Vec.new<str>()
         let si: u64 = 1u64
@@ -762,6 +768,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         }
         if command == "node" {
             return cmd_node(sub_argv)
+        }
+        if command == "workspace" {
+            return cmd_workspace(sub_argv)
         }
         if command == "completion" {
             return cmd_completion(sub_argv)
@@ -829,23 +838,61 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             eprint("${red("error:")} usage: flesh run [blood run flags...] <package> <node> [-- args...]\n")
             return 2u8
         }
-        let ws = find_workspace_root()
-        let dirs = Vec.new<str>()
-        if !scan_package_dirs(ws, mut dirs) {
-            return 1u8
-        }
-        let packages = Vec.new<PackageInfo>()
-        let di: u64 = 0u64
-        while di < dirs.len() {
-            match load_package(dirs[di]) {
-                .Some(p) => packages.push(p),
+        let roots = workspace_roots(find_workspace_root())
+        let entry_symbol = legacy_entry.clone()
+        let selected_root = "".clone()
+        let searching_package = std.text.len(entry_symbol) == 0u64
+        let root_i: u64 = 0u64
+        while root_i < roots.len() && std.text.len(selected_root) == 0u64 {
+            let root = roots[root_i]
+            let packages = match load_packages(root) {
+                .Some(p) => p,
                 .None => return 1u8,
             }
-            di += 1u64
+            let pi: u64 = 0u64
+            while pi < packages.len() && std.text.len(selected_root) == 0u64 {
+                let pkg = packages[pi]
+                if searching_package {
+                    if pkg.name == pkg_arg {
+                        selected_root = root.clone()
+                    }
+                } else {
+                    match discover_entries(pkg) {
+                        .Some(entries) => {
+                            let ei: u64 = 0u64
+                            while ei < entries.len() && std.text.len(selected_root) == 0u64 {
+                                if entries[ei].symbol == entry_symbol {
+                                    selected_root = root.clone()
+                                }
+                                ei += 1u64
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                pi += 1u64
+            }
+            root_i += 1u64
         }
-        let entry_symbol = legacy_entry.clone()
-        if std.text.len(entry_symbol) == 0u64 {
+        if std.text.len(selected_root) == 0u64 {
+            if searching_package {
+                eprint("${red("error:")} package not found: ${pkg_arg}\n")
+                eprint("  run `${cyan("flesh list")}` to see available packages\n")
+                return 1u8
+            }
+            if roots.len() > 0u64 {
+                selected_root = roots[0].clone()
+            } else {
+                selected_root = ".".clone()
+            }
+        }
+        let packages = match load_packages(selected_root) {
+            .Some(p) => p,
+            .None => return 1u8,
+        }
+        if searching_package {
             let pkg_found: bool = false
+            let available = Vec.new<str>()
             let pi: u64 = 0u64
             while pi < packages.len() {
                 let pkg = packages[pi]
@@ -863,6 +910,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                                 {
                                     entry_symbol = e.symbol.clone()
                                 }
+                                available.push(e.out_name.clone())
                                 ei += 1u64
                             }
                         },
@@ -878,13 +926,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             }
             if std.text.len(entry_symbol) == 0u64 {
                 eprint("${red("error:")} node '${node_arg}' not found in package '${pkg_arg}'\n")
-                let targets = collect_run_targets(ws)
-                let ti: u64 = 0u64
-                while ti < targets.len() {
-                    if targets[ti].package == pkg_arg {
-                        eprint("  available: ${targets[ti].name}\n")
-                    }
-                    ti += 1u64
+                let ai: u64 = 0u64
+                while ai < available.len() {
+                    eprint("  available: ${available[ai]}\n")
+                    ai += 1u64
                 }
                 return 1u8
             }
@@ -908,7 +953,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                 ai += 1u64
             }
         }
-        if run_blood(run_args, ".") {
+        if run_blood(run_args, selected_root) {
             0u8
         } else {
             1u8
