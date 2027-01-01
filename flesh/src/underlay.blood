@@ -590,10 +590,17 @@ pub fn prepare_underlay(
             }
         } else {
             let msgs = join_path(sp.staged_dir, "messages")
-            if path_exists(msgs) {
+            let svcs = join_path(sp.staged_dir, "services")
+            if path_exists(msgs) || path_exists(svcs) {
                 let out = join_path(sp.staged_dir, "build/generated")
-                if pulsec.compile(sp.name, msgs, out) != 0u8 {
+                if !pulsec.validate_service_collisions(msgs, svcs) {
+                    return stage_fail(stage_root, "generated service/message name collision in package ${sp.name}")
+                }
+                if path_exists(msgs) && pulsec.compile(sp.name, msgs, out) != 0u8 {
                     return stage_fail(stage_root, "message generation failed for package ${sp.name}")
+                }
+                if path_exists(svcs) && pulsec.compile_services(sp.name, svcs, out) != 0u8 {
+                    return stage_fail(stage_root, "service generation failed for package ${sp.name}")
                 }
             }
         }

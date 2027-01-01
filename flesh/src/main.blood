@@ -671,7 +671,8 @@ priv fn generate_all(packages: Vec<PackageInfo>) -> bool needs { std.sys.Fs, std
     while i < packages.len() {
         let pkg = packages[i]
         let messages = join_path(pkg.dir, "messages")
-        if path_exists(messages) {
+        let services = join_path(pkg.dir, "services")
+        if path_exists(messages) || path_exists(services) {
             let out = join_path(pkg.dir, "build/generated")
             if path_exists(out) {
                 let removed = try {
@@ -687,8 +688,15 @@ priv fn generate_all(packages: Vec<PackageInfo>) -> bool needs { std.sys.Fs, std
                     return false
                 }
             }
-            if pulsec.compile(pkg.name, messages, out) != 0u8 {
+            if !pulsec.validate_service_collisions(messages, services) {
+                return false
+            }
+            if path_exists(messages) && pulsec.compile(pkg.name, messages, out) != 0u8 {
                 eprint("flesh: message generation failed for package ${pkg.name}\n")
+                return false
+            }
+            if path_exists(services) && pulsec.compile_services(pkg.name, services, out) != 0u8 {
+                eprint("flesh: service generation failed for package ${pkg.name}\n")
                 return false
             }
         }

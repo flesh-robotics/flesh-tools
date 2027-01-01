@@ -1596,6 +1596,87 @@ class CliTests(unittest.TestCase):
         self.assertIn("demo", list_out)
         self.assertIn("other", list_out)
 
+    def test_build_generates_service_types(self):
+        demo = self.ws / "demo"
+        services = demo / "services"
+        services.mkdir()
+        (services / "AddTwoInts.srv").write_text(
+            "# add two integers\n"
+            "int64 a\n"
+            "int64 b\n"
+            "---\n"
+            "int64 sum\n"
+        )
+        (services / "EmptyBoth.srv").write_text("---\n")
+        (services / "EmptyResp.srv").write_text("u64 id\n---\n")
+        bin_dir, log = install_fake_blood(self.ws)
+        out = run_cli(
+            ["build"],
+            cwd=self.ws,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        generated = demo / "build" / "generated"
+        self.assertTrue((generated / "ping.blood").exists())
+        add = (generated / "add_two_ints.blood").read_text()
+        self.assertIn("pub struct AddTwoIntsRequest", add)
+        self.assertIn("pub struct AddTwoIntsResponse", add)
+        self.assertIn("pub a: i64", add)
+        self.assertIn("pub b: i64", add)
+        self.assertIn("pub sum: i64", add)
+        self.assertIn("impl flesh.Message for AddTwoIntsRequest", add)
+        self.assertIn("impl flesh.Message for AddTwoIntsResponse", add)
+        self.assertIn("impl flesh.Service for AddTwoIntsRequest", add)
+        self.assertIn('fn service_type_name() -> str', add)
+        self.assertIn('"demo.AddTwoInts"', add)
+        self.assertRegex(add, r"0x[0-9a-f]{16}u64")
+        empty = (generated / "empty_both.blood").read_text()
+        self.assertIn("pub struct EmptyBothRequest", empty)
+        self.assertIn("pub struct EmptyBothResponse", empty)
+        self.assertIn("impl flesh.Service for EmptyBothRequest", empty)
+        resp_empty = (generated / "empty_resp.blood").read_text()
+        self.assertIn("pub id: u64", resp_empty)
+
+    def test_service_definition_errors_are_reported(self):
+        demo = self.ws / "demo"
+        services = demo / "services"
+        services.mkdir()
+        bin_dir, log = install_fake_blood(self.ws)
+        cases = [
+            ("missing", "Missing.srv", "u64 a\n", "separator"),
+            ("double", "Double.srv", "u64 a\n---\nu64 b\n---\n", "separator"),
+            ("duplicate", "Dup.srv", "u64 a\nu64 a\n---\n", "duplicate"),
+            ("badfield", "Bad.srv", "a b c\n---\n", "expected"),
+            ("lower", "lower.srv", "u64 a\n---\n", "Capitalized"),
+            ("collision", "PingRequest.srv", "u64 a\n---\n", ""),
+        ]
+        # Add a message whose generated name collides with Ping.srv request.
+        (demo / "messages" / "PingRequest.pulse").write_text("u64 x\n")
+        for label, name, content, needle in cases:
+            if label == "collision":
+                (services / "Ping.srv").write_text("u64 a\n---\n")
+                name = "Ping.srv"
+                needle = "collides"
+            else:
+                for f in services.glob("*.srv"):
+                    f.unlink()
+                (services / name).write_text(content)
+            out = run_cli(
+                ["build"],
+                cwd=self.ws,
+                env={
+                    "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                    "FAKE_BLOOD_LOG": str(log),
+                },
+            )
+            self.assertNotEqual(out.returncode, 0, (label, out.stdout, out.stderr))
+            self.assertIn(name, out.stderr)
+            if needle:
+                self.assertIn(needle.lower(), out.stderr.lower(), (label, out.stderr))
+
     def test_build_stages_active_workspace_underlay(self):
         self.runtime = self.ws / "runtime"
         target = self.ws / "target"

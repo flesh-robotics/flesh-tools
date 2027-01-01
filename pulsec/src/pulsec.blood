@@ -19,6 +19,12 @@ pub struct Message {
     pub fields: Vec<Field>,
 }
 
+pub struct ServiceDef {
+    pub name: str,
+    pub request_fields: Vec<Field>,
+    pub response_fields: Vec<Field>,
+}
+
 priv enum TypeMap {
     Ok { ty: str },
     FixedArray,
@@ -179,6 +185,43 @@ priv fn map_type(tok: str) -> TypeMap {
     .Unknown { tok: t }
 }
 
+priv fn parse_field_line(path: str, lineno: u64, line: str) -> Option<Field> needs { std.sys.Stdio } {
+    let fname = ""
+    let ftype = ""
+    if std.text.contains(line, ":") {
+        let p = try {
+            std.text.split_once(line, ":")?
+        } catch {
+            _ => std.text.Pair { before: "", after: "" },
+        }
+        fname = std.text.trim(p.before)
+        ftype = std.text.trim(p.after)
+    } else {
+        let parts = std.text.split_whitespace(line)
+        if parts.len() != 2u64 {
+            eprint("${path}:${lineno}: expected `type name` or `name: type`\n")
+            return .None
+        }
+        ftype = std.text.trim(parts[0])
+        fname = std.text.trim(parts[1])
+    }
+    if !is_ident(fname) {
+        eprint("${path}:${lineno}: bad field name '$fname'\n")
+        return .None
+    }
+    match map_type(ftype) {
+        .Ok { ty } => .Some(Field { name: fname, ty }),
+        .FixedArray => {
+            eprint("${path}:${lineno}: fixed-size arrays ([N]) are not supported; use []\n")
+            .None
+        },
+        .Unknown { tok } => {
+            eprint("${path}:${lineno}: unknown field type: ${tok}\n")
+            .None
+        },
+    }
+}
+
 priv fn parse_message(path: str, name: str, source: str) -> Option<Message> needs { std.sys.Stdio } {
     let lines = std.text.lines(source)
     let fields = Vec.new<Field>()
@@ -302,6 +345,275 @@ priv fn generate(ns: str, msg: Message, source: str) -> str {
     out
 }
 
+priv fn fields_canonical(fields: Vec<Field>) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < fields.len() {
+        out.push(fields[i].name)
+        out.push(":")
+        out.push(fields[i].ty)
+        out.push(";")
+        i += 1u64
+    }
+    out
+}
+
+priv fn service_canonical(ns: str, name: str, request_fields: Vec<Field>, response_fields: Vec<Field>) -> str {
+    let out = ""
+    out.push(ns)
+    out.push(".")
+    out.push(name)
+    out.push("{request:")
+    out.push(fields_canonical(request_fields))
+    out.push("response:")
+    out.push(fields_canonical(response_fields))
+    out.push("}")
+    out
+}
+
+pub fn service_request_schema_id(ns: str, svc: view ServiceDef) -> u64 {
+    fnv1a64(canonical(ns, "${svc.name}Request", svc.request_fields.clone()))
+}
+
+pub fn service_response_schema_id(ns: str, svc: view ServiceDef) -> u64 {
+    fnv1a64(canonical(ns, "${svc.name}Response", svc.response_fields.clone()))
+}
+
+pub fn service_schema_id(ns: str, svc: view ServiceDef) -> u64 {
+    fnv1a64(service_canonical(ns, svc.name, svc.request_fields.clone(), svc.response_fields.clone()))
+}
+
+priv fn parse_service(path: str, name: str, source: str) -> Option<ServiceDef> needs { std.sys.Stdio } {
+    let lines = std.text.lines(source)
+    let request_fields = Vec.new<Field>()
+    let response_fields = Vec.new<Field>()
+    let seen_req = Vec.new<str>()
+    let seen_resp = Vec.new<str>()
+    let section: u8 = 0u8
+    let separators: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let lineno = i + 1u64
+        let raw = lines[i]
+        let line = clean_line(without_comment(raw))
+        if std.text.len(line) > 0u64 {
+            if line == "---" {
+                if separators > 0u64 {
+                    eprint("${path}:${lineno}: duplicate '---' separator\n")
+                    return .None
+                }
+                separators += 1u64
+                section = 1u8
+            } else {
+                let field = match parse_field_line(path, lineno, line) {
+                    .Some(f) => f,
+                    .None => return .None,
+                }
+                let fname = field.name.clone()
+                if section == 0u8 {
+                    let duplicate: bool = false
+                    let j: u64 = 0u64
+                    while j < seen_req.len() {
+                        if seen_req[j] == fname {
+                            duplicate = true
+                        }
+                        j += 1u64
+                    }
+                    if duplicate {
+                        eprint("${path}:${lineno}: duplicate field '$fname'\n")
+                        return .None
+                    }
+                    seen_req.push(fname)
+                    request_fields.push(field)
+                } else {
+                    let duplicate: bool = false
+                    let j: u64 = 0u64
+                    while j < seen_resp.len() {
+                        if seen_resp[j] == fname {
+                            duplicate = true
+                        }
+                        j += 1u64
+                    }
+                    if duplicate {
+                        eprint("${path}:${lineno}: duplicate field '$fname'\n")
+                        return .None
+                    }
+                    seen_resp.push(fname)
+                    response_fields.push(field)
+                }
+            }
+        }
+        i += 1u64
+    }
+    if separators != 1u64 {
+        eprint("${path}: expected exactly one '---' separator\n")
+        return .None
+    }
+    .Some(ServiceDef {
+        name: name.clone(),
+        request_fields,
+        response_fields,
+    })
+}
+
+priv fn generate_service(ns: str, svc: view ServiceDef, source: str) -> str {
+    let request_schema = service_request_schema_id(ns, svc)
+    let response_schema = service_response_schema_id(ns, svc)
+    let schema = service_schema_id(ns, svc)
+    let out = ""
+    out.push("// Generated by pulsec from ")
+    out.push(source)
+    out.push(" -- do not edit by hand.\n")
+    out.push("namespace ")
+    out.push(ns)
+    out.push("\n\n")
+
+    out.push("@derive(bind.Pack, std.Eq, std.Show)\n")
+    out.push("pub struct ")
+    out.push(svc.name)
+    out.push("Request {\n")
+    let ri: u64 = 0u64
+    while ri < svc.request_fields.len() {
+        out.push("    pub ")
+        out.push(svc.request_fields[ri].name)
+        out.push(": ")
+        out.push(svc.request_fields[ri].ty)
+        out.push(",\n")
+        ri += 1u64
+    }
+    out.push("}\n\n")
+
+    out.push("@derive(bind.Pack, std.Eq, std.Show)\n")
+    out.push("pub struct ")
+    out.push(svc.name)
+    out.push("Response {\n")
+    let si: u64 = 0u64
+    while si < svc.response_fields.len() {
+        out.push("    pub ")
+        out.push(svc.response_fields[si].name)
+        out.push(": ")
+        out.push(svc.response_fields[si].ty)
+        out.push(",\n")
+        si += 1u64
+    }
+    out.push("}\n\n")
+
+    out.push("impl flesh.Message for ")
+    out.push(svc.name)
+    out.push("Request {\n    fn schema_id() -> u64 {\n        0x")
+    out.push(std.text.fmt_hex_u64(request_schema, 16u64))
+    out.push("u64\n    }\n}\n\n")
+
+    out.push("impl flesh.Message for ")
+    out.push(svc.name)
+    out.push("Response {\n    fn schema_id() -> u64 {\n        0x")
+    out.push(std.text.fmt_hex_u64(response_schema, 16u64))
+    out.push("u64\n    }\n}\n\n")
+
+    out.push("impl flesh.Service for ")
+    out.push(svc.name)
+    out.push("Request {\n")
+    out.push("    fn service_type_name() -> str {\n        \"")
+    out.push(ns)
+    out.push(".")
+    out.push(svc.name)
+    out.push("\".clone()\n    }\n")
+    out.push("    fn service_schema_id() -> u64 {\n        0x")
+    out.push(std.text.fmt_hex_u64(schema, 16u64))
+    out.push("u64\n    }\n")
+    out.push("    fn response_schema_id() -> u64 {\n        0x")
+    out.push(std.text.fmt_hex_u64(response_schema, 16u64))
+    out.push("u64\n    }\n")
+    out.push("}\n")
+    out
+}
+
+pub fn load_service_file(path: str, name: str) -> Option<ServiceDef> needs { std.sys.Fs, std.sys.Stdio } {
+    let source_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.Malformed { .. } => {
+            eprint("${path}: invalid UTF-8\n")
+            .None
+        },
+        std.sys.IoError { .. } => {
+            eprint("pulsec: cannot read ${path}\n")
+            .None
+        },
+    }
+    match source_opt {
+        .None => .None,
+        .Some(source) => parse_service(path, name, source),
+    }
+}
+
+pub fn validate_service_collisions(messages_dir: str, services_dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let has_messages: bool = try {
+        std.sys.Fs.exists(messages_dir)?
+    } catch {
+        _ => false,
+    }
+    let has_services: bool = try {
+        std.sys.Fs.exists(services_dir)?
+    } catch {
+        _ => false,
+    }
+    if !has_messages || !has_services {
+        return true
+    }
+    let m_entries = try {
+        std.sys.Fs.list(messages_dir)?
+    } catch {
+        _ => return false,
+    }
+    let s_entries = try {
+        std.sys.Fs.list(services_dir)?
+    } catch {
+        _ => return false,
+    }
+    let msg_names = Vec.new<str>()
+    let mi: u64 = 0u64
+    while mi < m_entries.len() {
+        let nm = m_entries[mi].name
+        if is_pulse_file(nm) {
+            let stem = try {
+                std.text.strip_suffix(nm, ".pulse")?
+            } catch {
+                _ => "",
+            }
+            if std.text.len(stem) > 0u64 {
+                msg_names.push(stem.clone())
+            }
+        }
+        mi += 1u64
+    }
+    let si: u64 = 0u64
+    while si < s_entries.len() {
+        let nm = s_entries[si].name
+        if std.text.ends_with(nm, ".srv") {
+            let stem = try {
+                std.text.strip_suffix(nm, ".srv")?
+            } catch {
+                _ => "",
+            }
+            if std.text.len(stem) > 0u64 {
+                let req_name = "${stem}Request"
+                let resp_name = "${stem}Response"
+                let k: u64 = 0u64
+                while k < msg_names.len() {
+                    if msg_names[k] == req_name || msg_names[k] == resp_name {
+                        eprint("${services_dir}/${nm}: generated service type '${msg_names[k]}' collides with message '${msg_names[k]}.pulse'\n")
+                        return false
+                    }
+                    k += 1u64
+                }
+            }
+        }
+        si += 1u64
+    }
+    true
+}
+
 priv fn snake_case(name: str) -> str {
     let v = std.bytes.of_str(name)
     let b = v.view_of()
@@ -321,6 +633,10 @@ priv fn snake_case(name: str) -> str {
 
 priv fn is_pulse_file(name: str) -> bool {
     std.text.ends_with(name, ".pulse")
+}
+
+priv fn is_service_file(name: str) -> bool {
+    std.text.ends_with(name, ".srv")
 }
 
 pub fn load_file(path: str, name: str) -> Option<Message> needs { std.sys.Fs, std.sys.Stdio } {
@@ -356,6 +672,80 @@ pub fn compile(ns: str, messages_dir: str, out_dir: str) -> u8 needs { std.sys.F
         },
     }
     code
+}
+
+pub fn compile_services(ns: str, services_dir: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let code = try {
+        run_services_dir(ns, services_dir, out_dir)?
+    } catch {
+        e => {
+            eprint("pulsec: $e\n")
+            1u8
+        },
+    }
+    code
+}
+
+priv fn run_services_dir(ns: str, services_dir: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(services_dir)? {
+        eprint("pulsec: services directory not found: ${services_dir}\n")
+        return 1u8
+    }
+    let entries = std.sys.Fs.list(services_dir)?
+    let files = Vec.new<str>()
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        if is_service_file(entries[ei].name) {
+            files.push(entries[ei].name.clone())
+        }
+        ei += 1u64
+    }
+    if files.len() == 0u64 {
+        eprint("pulsec: no .srv files in ${services_dir}\n")
+        return 1u8
+    }
+    std.sys.Fs.make_dir_all(out_dir)?
+    let i: u64 = 0u64
+    while i < files.len() {
+        let fname = files[i]
+        let stem = try {
+            std.text.strip_suffix(fname, ".srv")?
+        } catch {
+            _ => "",
+        }
+        let in_path = "${services_dir}/${fname}"
+        if !is_capitalized(stem) {
+            eprint("${in_path}: service file name must be a Capitalized identifier\n")
+            return 1u8
+        }
+        let source_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(in_path)?)
+        } catch {
+            std.Malformed { .. } => {
+                eprint("${in_path}: invalid UTF-8\n")
+                .None
+            },
+            std.sys.IoError { .. } => {
+                eprint("pulsec: cannot read ${in_path}\n")
+                .None
+            },
+        }
+        match source_opt {
+            .None => return 1u8,
+            .Some(source) => {
+                match parse_service(in_path, stem, source) {
+                    .None => return 1u8,
+                    .Some(svc) => {
+                        let content = generate_service(ns, svc, fname)
+                        let out_path = "${out_dir}/${snake_case(stem)}.blood"
+                        std.sys.Fs.write(out_path, std.bytes.of_str(content))?
+                    },
+                }
+            },
+        }
+        i += 1u64
+    }
+    0u8
 }
 
 priv fn run_dir(ns: str, messages_dir: str, out_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
