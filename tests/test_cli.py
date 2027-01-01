@@ -68,6 +68,7 @@ class CliTests(unittest.TestCase):
         env = os.environ.copy()
         if hasattr(self, "runtime"):
             env["XDG_RUNTIME_DIR"] = str(self.runtime)
+        env["PATH"] = f"{Path(FLESH).resolve().parent}:{env.get('PATH', '')}"
         env.update(extra)
         return env
 
@@ -444,6 +445,46 @@ class CliTests(unittest.TestCase):
         self.assertIn("chat", comp_topics)
         comp_pub = section("comp-pub-pulses")
         self.assertIn("demo.Ping", comp_pub)
+
+    def test_workspace_completion_works_through_command_substitution(self):
+        self.runtime = self.ws / "runtime"
+        completion = self.ws / "completion.bash"
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(self.ws))} >/dev/null
+            {q(FLESH)} completion bash > {q(str(completion))}
+            source {q(str(completion))}
+            out="$({q(FLESH)} __complete run "" 2>/dev/null)"
+            printf 'DIRECT\n%s\n' "$out"
+            echo FUNC
+            COMP_WORDS=(flesh run "")
+            COMP_CWORD=2
+            _flesh_complete || true
+            printf '%s\n' "${{COMPREPLY[@]}}"
+        """
+        out = self.run_shell(script, cwd="/tmp")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        direct = out.stdout.split("DIRECT\n", 1)[1].split("FUNC", 1)[0]
+        func = out.stdout.split("FUNC\n", 1)[1]
+        self.assertIn("demo", direct.splitlines())
+        self.assertIn("demo", func.splitlines())
+
+    def test_workspace_reads_legacy_per_pid_state_file(self):
+        self.runtime = self.ws / "runtime"
+        q = shlex.quote
+        script = f"""
+            set -eu
+            mkdir -p "$XDG_RUNTIME_DIR/flesh-workspaces"
+            ticks=$(sed 's/.*) //' /proc/$$/stat | awk '{{print $20}}')
+            printf 'starttime %s\n%s\n' "$ticks" {q(str(self.ws.resolve()))} > "$XDG_RUNTIME_DIR/flesh-workspaces/$$"
+            {q(FLESH)} workspace list
+            {q(FLESH)} __complete run ""
+        """
+        out = self.run_shell(script, cwd="/tmp")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn(str(self.ws.resolve()), out.stdout)
+        self.assertIn("demo", out.stdout.splitlines())
 
     def test_list_and_pulse_commands(self):
         listed = run_cli(["list", str(self.ws)])
