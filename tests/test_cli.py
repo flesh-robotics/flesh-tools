@@ -150,10 +150,15 @@ class CliTests(unittest.TestCase):
             "zsh": "#compdef flesh",
             "fish": "complete -c flesh",
         }
+        scripts = {}
         for shell, marker in expected.items():
             out = run_cli(["completion", shell])
             self.assertEqual(out.returncode, 0, out.stderr)
             self.assertIn(marker, out.stdout)
+            scripts[shell] = out.stdout
+        self.assertIn("compopt -o nospace", scripts["bash"])
+        self.assertIn("compadd -S ''", scripts["zsh"])
+        self.assertNotIn("_describe", scripts["zsh"])
         bad = run_cli(["completion", "tcsh"])
         self.assertEqual(bad.returncode, 2)
         self.assertIn("unknown shell", bad.stderr)
@@ -485,6 +490,41 @@ class CliTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn(str(self.ws.resolve()), out.stdout)
         self.assertIn("demo", out.stdout.splitlines())
+
+    def test_directory_completion_candidates(self):
+        root = Path(tempfile.mkdtemp(prefix="flesh-dirs-"))
+        self.addCleanup(shutil.rmtree, root, True)
+        (root / "alpha" / "nested").mkdir(parents=True)
+        (root / "beta").mkdir()
+        (root / ".hidden").mkdir()
+        (root / "file.txt").write_text("x")
+
+        def candidates(args, cwd=root):
+            out = run_cli(["__complete", *args], cwd=cwd)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return out.stdout.splitlines()
+
+        all_dirs = ["alpha/", "beta/"]
+        for args in (
+            ["build", ""],
+            ["check", ""],
+            ["test", ""],
+            ["list", ""],
+            ["workspace", "add", ""],
+            ["pulse", "list", ""],
+            ["pulse", "show", "demo.Ping", ""],
+            ["topic", "list", ""],
+        ):
+            names = candidates(args)
+            self.assertIn("alpha/", names, args)
+            self.assertIn("beta/", names, args)
+            self.assertNotIn("file.txt", names, args)
+            self.assertNotIn(".hidden/", names, args)
+        self.assertEqual(candidates(["build", "al"]), ["alpha/"])
+        self.assertEqual(candidates(["build", "alpha/"]), ["alpha/nested/"])
+        self.assertEqual(candidates(["workspace", "add", "alpha/"]), ["alpha/nested/"])
+        self.assertEqual(candidates(["build", "./al"]), ["./alpha/"])
+        self.assertEqual(candidates(["build", str(root) + "/al"]), [str(root) + "/alpha/"])
 
     def test_list_and_pulse_commands(self):
         listed = run_cli(["list", str(self.ws)])

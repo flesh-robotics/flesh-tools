@@ -199,6 +199,68 @@ priv fn count_positionals(words: Vec<str>, start: u64) -> u64 {
     count
 }
 
+priv fn expand_tilde_path(path: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(home) => {
+            if path == "~" {
+                return home
+            }
+            if std.text.starts_with(path, "~/") {
+                return "${home}${path[1u64..]}"
+            }
+            path.clone()
+        },
+        .None => path.clone(),
+    }
+}
+
+priv fn add_directory_candidates(prefix: str, mut out: Vec<str>) needs {
+    std.sys.Env,
+    std.sys.Fs,
+} {
+    let dir_prefix = "".clone()
+    let dir_path = ".".clone()
+    let base = prefix.clone()
+    let slash_opt: Option<u64> = try {
+        .Some(std.text.rfind(prefix, "/")?)
+    } catch {
+        _ => .None,
+    }
+    match slash_opt {
+        .Some(idx) => {
+            dir_prefix = prefix[0u64..idx + 1u64].clone()
+            if idx == 0u64 {
+                dir_path = "/".clone()
+            } else {
+                dir_path = prefix[0u64..idx].clone()
+            }
+            base = prefix[idx + 1u64..].clone()
+        },
+        .None => {},
+    }
+    let entries = try {
+        std.sys.Fs.list(expand_tilde_path(dir_path))?
+    } catch {
+        _ => return,
+    }
+    let allow_hidden = std.text.starts_with(base, ".")
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry = entries[i]
+        let is_dir = match entry.kind {
+            .Dir => true,
+            _ => false,
+        }
+        let hidden_entry = entry.hidden || std.text.starts_with(entry.name, ".")
+        if is_dir && entry.name != "." && entry.name != ".." {
+            if (!hidden_entry || allow_hidden) && std.text.starts_with(entry.name, base) {
+                add_candidate(mut out, "${dir_prefix}${entry.name}/")
+            }
+        }
+        i += 1u64
+    }
+}
+
 pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -269,6 +331,18 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             } else {
                 add_pulse_candidates(workspace_roots(find_workspace_root()), mut candidates)
             }
+        } else if words[1] == "show" {
+            if std.text.starts_with(prefix, "-") {
+                add_flags(mut candidates, ["--help".clone()])
+            } else if count_positionals(words, 2u64) == 1u64 {
+                add_directory_candidates(prefix, mut candidates)
+            }
+        } else if words[1] == "list" {
+            if std.text.starts_with(prefix, "-") {
+                add_flags(mut candidates, ["--help".clone()])
+            } else if count_positionals(words, 2u64) == 0u64 {
+                add_directory_candidates(prefix, mut candidates)
+            }
         } else {
             add_flags(mut candidates, ["--help".clone()])
         }
@@ -285,6 +359,8 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             if sub == "list" {
                 if std.text.starts_with(prefix, "-") {
                     add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
+                } else if count_positionals(words, 2u64) == 0u64 {
+                    add_directory_candidates(prefix, mut candidates)
                 }
             } else if sub == "pub" {
                 if std.text.starts_with(prefix, "-") {
@@ -372,6 +448,8 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             add_candidate(mut candidates, "help")
         } else if std.text.starts_with(prefix, "-") {
             add_flags(mut candidates, ["--help".clone()])
+        } else if words[1] == "add" && count_positionals(words, 2u64) == 0u64 {
+            add_directory_candidates(prefix, mut candidates)
         } else if words[1] == "remove" && count_positionals(words, 2u64) == 0u64 {
             add_active_workspace_candidates(mut candidates)
         }
@@ -387,10 +465,14 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                 "--dev".clone(), "--release".clone(), "--opt".clone(), "--lto".clone(),
                 "--pgo".clone(), "--target".clone(), "--symbols".clone(), "--help".clone(),
             ])
+        } else if count_positionals(words, 1u64) == 0u64 {
+            add_directory_candidates(prefix, mut candidates)
         }
     } else if words[0] == "check" {
         if std.text.starts_with(prefix, "-") {
             add_flags(mut candidates, ["--offline".clone(), "--help".clone()])
+        } else if count_positionals(words, 1u64) == 0u64 {
+            add_directory_candidates(prefix, mut candidates)
         }
     } else if words[0] == "test" {
         if std.text.starts_with(prefix, "-") {
@@ -398,10 +480,14 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                 "--dev".clone(), "--release".clone(), "--list".clone(), "--failed".clone(),
                 "--last".clone(), "--offline".clone(), "--help".clone(),
             ])
+        } else if count_positionals(words, 1u64) == 0u64 {
+            add_directory_candidates(prefix, mut candidates)
         }
     } else if words[0] == "list" {
         if std.text.starts_with(prefix, "-") {
             add_flags(mut candidates, ["--help".clone()])
+        } else if count_positionals(words, 1u64) == 0u64 {
+            add_directory_candidates(prefix, mut candidates)
         }
     }
     emit_candidates(candidates, prefix)
@@ -417,10 +503,19 @@ pub fn cmd_completion(argv: Vec<str>) -> u8 needs { std.sys.Stdio } {
     if shell == "bash" {
         say(r#"# bash completion for flesh
 _flesh_complete() {
-    local cur out
+    local cur out all_dirs reply
     cur="${COMP_WORDS[COMP_CWORD]}"
     out="$(flesh __complete "${COMP_WORDS[@]:1}" 2>/dev/null)"
     COMPREPLY=( $(compgen -W "$out" -- "$cur") )
+    if [[ ${#COMPREPLY[@]} -gt 0 ]]; then
+        all_dirs=1
+        for reply in "${COMPREPLY[@]}"; do
+            [[ "$reply" == */ ]] || all_dirs=0
+        done
+        if [[ $all_dirs -eq 1 ]]; then
+            compopt -o nospace
+        fi
+    fi
 }
 complete -o default -F _flesh_complete flesh
 "#)
@@ -431,7 +526,14 @@ complete -o default -F _flesh_complete flesh
 _flesh_complete() {
     local -a candidates
     candidates=(${(f)"$(flesh __complete "${words[@]:1}" 2>/dev/null)"})
-    _describe 'flesh' candidates
+    if (( ${#candidates} == 0 )); then
+        return 1
+    fi
+    if [[ "${candidates[1]}" == */ ]]; then
+        compadd -S '' -- "${candidates[@]}"
+    else
+        compadd -- "${candidates[@]}"
+    fi
 }
 compdef _flesh_complete flesh
 "#)
