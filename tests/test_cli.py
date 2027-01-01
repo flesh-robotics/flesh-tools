@@ -54,7 +54,7 @@ def make_workspace(root: Path, package="demo", node="talker") -> None:
     (pkg / "package.blood").write_text(
         f'Package {{\n    name: "{package}"\n    src: "."\n}}\n'
     )
-    (pkg / "messages" / "Ping.pulse").write_text("u64 seq\nstring data\n")
+    (pkg / "messages" / "Ping.msg").write_text("u64 seq\nstring data\n")
     (pkg / "src" / f"{node}.blood").write_text(
         f"namespace {package}.{node}\n\npub fn main() -> i32 {{\n    0\n}}\n"
     )
@@ -85,7 +85,7 @@ def make_package(
     )
     if messages:
         (pkg / "messages").mkdir()
-        (pkg / "messages" / "Ping.pulse").write_text("u64 seq\n")
+        (pkg / "messages" / "Ping.msg").write_text("u64 seq\n")
     if marker is not None:
         (pkg / "marker.txt").write_text(marker)
     return pkg
@@ -1035,7 +1035,7 @@ class CliTests(unittest.TestCase):
         remove = out.stdout.split("==remove==\n", 1)[1].splitlines()
         self.assertIn(str(self.ws.resolve()), remove)
 
-    def test_workspace_lookup_for_list_pulse_topic_and_completion(self):
+    def test_workspace_lookup_for_list_message_topic_and_completion(self):
         self.runtime = self.ws / "runtime"
         ws_b = Path(tempfile.mkdtemp(prefix="flesh-ws-b-"))
         self.addCleanup(shutil.rmtree, ws_b, True)
@@ -1065,17 +1065,17 @@ class CliTests(unittest.TestCase):
             {q(FLESH)} workspace add {q(str(ws_b))} >/dev/null
             echo '==list=='
             {q(FLESH)} list
-            echo '==pulse-list=='
-            {q(FLESH)} pulse list
-            echo '==pulse-show=='
-            {q(FLESH)} pulse show demo.Ping
+            echo '==message-list=='
+            {q(FLESH)} message list
+            echo '==message-show=='
+            {q(FLESH)} message show demo.Ping
             echo '==topic-cmd=='
             {q(FLESH)} topic info cmd --timeout-ms 1
             echo '==topic-chat=='
             {q(FLESH)} topic info chat --timeout-ms 1
-            echo '==comp-pulses=='
-            {q(FLESH)} __complete pulse show ""
-            echo '==comp-pub-pulses=='
+            echo '==comp-messages=='
+            {q(FLESH)} __complete message show ""
+            echo '==comp-pub-messages=='
             {q(FLESH)} __complete topic pub cmd ""
             echo '==svc-info=='
             {q(FLESH)} topic info svc_not_a_topic --timeout-ms 1 2>&1 || true
@@ -1090,20 +1090,20 @@ class CliTests(unittest.TestCase):
         listed = section("list")
         self.assertIn("demo", listed)
         self.assertIn("other", listed)
-        pulse_list = section("pulse-list")
-        self.assertIn("demo.Ping", pulse_list)
-        self.assertIn("other.Ping", pulse_list)
-        self.assertIn("Pulse demo.Ping", section("pulse-show"))
+        message_list = section("message-list")
+        self.assertIn("demo.Ping", message_list)
+        self.assertIn("other.Ping", message_list)
+        self.assertIn("Message demo.Ping", section("message-show"))
         cmd_info = section("topic-cmd")
         self.assertIn("Topic cmd", cmd_info)
         self.assertIn("demo.Ping", cmd_info)
         chat_info = section("topic-chat")
         self.assertIn("Topic chat", chat_info)
         self.assertIn("other.Ping", chat_info)
-        comp_pulses = section("comp-pulses")
-        self.assertIn("demo.Ping", comp_pulses)
-        self.assertIn("other.Ping", comp_pulses)
-        comp_pub = section("comp-pub-pulses")
+        comp_messages = section("comp-messages")
+        self.assertIn("demo.Ping", comp_messages)
+        self.assertIn("other.Ping", comp_messages)
+        comp_pub = section("comp-pub-messages")
         self.assertIn("demo.Ping", comp_pub)
         svc_info = section("svc-info")
         self.assertIn("topic not found", svc_info)
@@ -1169,8 +1169,8 @@ class CliTests(unittest.TestCase):
             ["test", ""],
             ["list", ""],
             ["workspace", "add", ""],
-            ["pulse", "list", ""],
-            ["pulse", "show", "demo.Ping", ""],
+            ["message", "list", ""],
+            ["message", "show", "demo.Ping", ""],
             ["topic", "list", ""],
         ):
             names = candidates(args)
@@ -1184,26 +1184,26 @@ class CliTests(unittest.TestCase):
         self.assertEqual(candidates(["build", "./al"]), ["./alpha/"])
         self.assertEqual(candidates(["build", str(root) + "/al"]), [str(root) + "/alpha/"])
 
-    def test_list_and_pulse_commands(self):
+    def test_list_and_message_commands(self):
         listed = run_cli(["list", str(self.ws)])
         self.assertEqual(listed.returncode, 0, listed.stderr)
         self.assertIn("demo", listed.stdout)
         self.assertIn("1 package(s)", listed.stdout)
 
-        pulses = run_cli(["pulse", "list", str(self.ws)])
-        self.assertEqual(pulses.returncode, 0, pulses.stderr)
-        self.assertIn("demo.Ping", pulses.stdout)
-        self.assertRegex(pulses.stdout, r"0x[0-9a-f]{16}")
-        self.assertIn("Ping.pulse", pulses.stdout)
+        messages = run_cli(["message", "list", str(self.ws)])
+        self.assertEqual(messages.returncode, 0, messages.stderr)
+        self.assertIn("demo.Ping", messages.stdout)
+        self.assertRegex(messages.stdout, r"0x[0-9a-f]{16}")
+        self.assertIn("Ping.msg", messages.stdout)
 
-        shown = run_cli(["pulse", "show", "demo.Ping", str(self.ws)])
+        shown = run_cli(["message", "show", "demo.Ping", str(self.ws)])
         self.assertEqual(shown.returncode, 0, shown.stderr)
-        self.assertIn("Pulse demo.Ping", shown.stdout)
+        self.assertIn("Message demo.Ping", shown.stdout)
         self.assertIn("0x", shown.stdout)
 
-        missing = run_cli(["pulse", "show", "Missing", str(self.ws)])
+        missing = run_cli(["message", "show", "Missing", str(self.ws)])
         self.assertEqual(missing.returncode, 1)
-        self.assertIn("pulse not found", missing.stderr)
+        self.assertIn("message not found", missing.stderr)
 
     def test_launch_list_reads_yaml_descriptions_and_packages(self):
         demo = self.ws / "demo"
@@ -2427,8 +2427,8 @@ class CliTests(unittest.TestCase):
             + '    let pub = node.advertise<demo.Ping>("json_static_topic", flesh.Lane.Critical)\n'
             + '}\n'
         )
-        (demo / "messages" / "Inner.pulse").write_text("u64 x\nbool flag\n")
-        (demo / "messages" / "Rich.pulse").write_text(
+        (demo / "messages" / "Inner.msg").write_text("u64 x\nbool flag\n")
+        (demo / "messages" / "Rich.msg").write_text(
             "u64 seq\n"
             "bool enabled\n"
             "Inner inner\n"
@@ -2618,7 +2618,7 @@ class CliTests(unittest.TestCase):
             + '    let pub = node.advertise<demo.Ping>("inactive_static", flesh.Lane.Critical)\n'
             + '}\n'
         )
-        (self.ws / "demo" / "messages" / "Other.pulse").write_text("u64 x\n")
+        (self.ws / "demo" / "messages" / "Other.msg").write_text("u64 x\n")
         ping_schema = fnv1a64("demo.Ping{seq:u64;data:str;}")
         cmd_id = fnv1a64("cmd") & 0xFFFFFFFF
         extra_id = fnv1a64("extra") & 0xFFFFFFFF
@@ -2741,7 +2741,7 @@ class CliTests(unittest.TestCase):
             ("collision", "PingRequest.srv", "u64 a\n---\n", ""),
         ]
         # Add a message whose generated name collides with Ping.srv request.
-        (demo / "messages" / "PingRequest.pulse").write_text("u64 x\n")
+        (demo / "messages" / "PingRequest.msg").write_text("u64 x\n")
         for label, name, content, needle in cases:
             if label == "collision":
                 (services / "Ping.srv").write_text("u64 a\n---\n")

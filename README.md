@@ -2,8 +2,8 @@
 
 Compiled Blood tools for Flesh:
 
-- `pulsec/` — Pulse (`.pulse`) message and service (`.srv`) compiler library
-- `flesh/` — `flesh` workspace CLI (`build`, `check`, `test`, `run`, `launch`, `list`, `pulse`, `topic`, `node`, `param`, `service`, `workspace`, `completion`, `version`)
+- `msgc/` — `.msg` message and `.srv` service compiler library
+- `flesh/` — `flesh` workspace CLI (`build`, `check`, `test`, `run`, `launch`, `list`, `message`, `topic`, `node`, `param`, `service`, `workspace`, `completion`, `version`)
 
 These tools are std-only (plus each other) and do not depend on the core
 `flesh` package. `workspace.blood` groups both packages.
@@ -43,7 +43,7 @@ The hidden `flesh completion` helper is not offered in help or tab
 completion; it only generates the scripts above. Active `node info` and
 `topic info` completion comes from live discovery metadata (with a short
 local cache). Directory arguments (`build`/`check`/`test`/`list`,
-`workspace add`, `pulse list`/`show`, and `topic list`) complete directories
+`workspace add`, `message list`/`show`, and `topic list`) complete directories
 and keep completing into subdirectories without inserting a space in bash,
 zsh, and fish.
 
@@ -63,7 +63,7 @@ The active list is keyed to the current shell process, so different terminal
 windows, tmux panes, or SSH sessions do not share it. When workspaces are
 loaded, `flesh run <package> <node>` searches them in priority order from any
 working directory and runs the matching entry in the workspace that owns the
-package. `flesh list`, `flesh pulse`, `flesh topic`, and completion use the
+package. `flesh list`, `flesh message`, `flesh topic`, and completion use the
 same active workspace list; with none loaded, behavior falls back to
 current-directory workspace discovery.
 

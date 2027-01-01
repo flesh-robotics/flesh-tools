@@ -6,8 +6,8 @@ pub struct ServiceInfo {
     pub name: str,
     pub path: str,
     pub schema_id: u64,
-    pub request_fields: Vec<pulsec.Field>,
-    pub response_fields: Vec<pulsec.Field>,
+    pub request_fields: Vec<msgc.Field>,
+    pub response_fields: Vec<msgc.Field>,
 }
 
 pub fn service_full_name(s: ServiceInfo) -> str {
@@ -43,9 +43,9 @@ pub fn collect_services(base: str) -> Option<Vec<ServiceInfo>> needs { std.sys.F
                         _ => "",
                     }
                     let path = join_path(services, fname)
-                    match pulsec.load_service_file(path, stem) {
+                    match msgc.load_service_file(path, stem) {
                         .Some(svc) => {
-                            let schema = pulsec.service_schema_id(pkg.name, svc)
+                            let schema = msgc.service_schema_id(pkg.name, svc)
                             out.push(ServiceInfo {
                                 package: pkg.name.clone(),
                                 name: svc.name,

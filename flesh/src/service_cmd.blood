@@ -405,10 +405,10 @@ pub fn cmd_service_info(argv: Vec<str>) -> u8 needs {
 }
 
 priv fn encode_service_fields(
-    fields: Vec<pulsec.Field>,
+    fields: Vec<msgc.Field>,
     json_text: str,
     package: str,
-    pulses: Vec<PulseInfo>,
+    messages: Vec<MessageInfo>,
 ) -> Option<Vec<u8>> needs { std.sys.Stdio } {
     let json_bytes = std.bytes.of_str(json_text)
     let cur = std.json.Cursor.new(json_bytes.view_of())
@@ -419,7 +419,7 @@ priv fn encode_service_fields(
         while i < fields.len() && good {
             let f = fields[i]
             let fc = cur.field(f.name)?
-            good = encode_value_into(f.ty, fc, package, pulses, mut out)?
+            good = encode_value_into(f.ty, fc, package, messages, mut out)?
             i += 1u64
         }
         good
@@ -437,17 +437,17 @@ priv fn encode_service_fields(
 }
 
 priv fn decode_service_fields(
-    fields: Vec<pulsec.Field>,
+    fields: Vec<msgc.Field>,
     data: [u8],
     package: str,
-    pulses: Vec<PulseInfo>,
+    messages: Vec<MessageInfo>,
 ) -> Option<str> needs { std.sys.Stdio } {
     let out = ""
     let cursor: u64 = 0u64
     let i: u64 = 0u64
     while i < fields.len() {
         let f = fields[i]
-        let item = match decode_value(f.ty, data, cursor, package, pulses) {
+        let item = match decode_value(f.ty, data, cursor, package, messages) {
             .Some(v) => v,
             .None => return .None,
         }
@@ -958,11 +958,11 @@ pub fn cmd_service_call(argv: Vec<str>) -> u8 needs {
         },
     }
     let svc = services[idx]
-    let pulses = match collect_pulses_roots(roots) {
+    let messages = match collect_messages_roots(roots) {
         .Some(p) => p,
         .None => return 1u8,
     }
-    let packed = match encode_service_fields(svc.request_fields, json_text, svc.package, pulses) {
+    let packed = match encode_service_fields(svc.request_fields, json_text, svc.package, messages) {
         .Some(v) => v,
         .None => return 1u8,
     }
@@ -974,7 +974,7 @@ pub fn cmd_service_call(argv: Vec<str>) -> u8 needs {
         .Some(v) => v,
         .None => return 1u8,
     }
-    let text = match decode_service_fields(svc.response_fields, response.view_of(), svc.package, pulses) {
+    let text = match decode_service_fields(svc.response_fields, response.view_of(), svc.package, messages) {
         .Some(t) => t,
         .None => {
             eprint("${red("error:")} malformed service response\n")

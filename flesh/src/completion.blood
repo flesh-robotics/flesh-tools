@@ -151,8 +151,8 @@ priv fn first_run_package(words: Vec<str>) -> str {
     "".clone()
 }
 
-priv fn add_pulse_candidates(roots: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
-    match collect_pulses_roots(roots) {
+priv fn add_message_candidates(roots: Vec<str>, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    match collect_messages_roots(roots) {
         .Some(ps) => {
             let j: u64 = 0u64
             while j < ps.len() {
@@ -214,15 +214,15 @@ priv fn add_topic_message_candidates(
         }
         ci += 1u64
     }
-    let pulses = match collect_pulses_roots(roots.clone()) {
+    let messages = match collect_messages_roots(roots.clone()) {
         .Some(ps) => ps,
-        .None => Vec.new<PulseInfo>(),
+        .None => Vec.new<MessageInfo>(),
     }
     if schemas.len() == 0u64 {
         match collect_topics_roots(roots) {
             .Some(ts) => {
                 let ti: u64 = 0u64
-                let ps_view = pulses.clone()
+                let ps_view = messages.clone()
                 while ti < ts.len() {
                     let st = ts[ti]
                     if st.name == topic_name && std.text.len(st.message) > 0u64 {
@@ -230,9 +230,9 @@ priv fn add_topic_message_candidates(
                         if !std.text.contains(mut_name, ".") {
                             mut_name = "${st.package}.${mut_name}"
                         }
-                        match json_find_pulse_index(ps_view.clone(), mut_name) {
+                        match json_find_message_index(ps_view.clone(), mut_name) {
                             .Some(pi) => {
-                                let sid = pulses[pi].schema_id
+                                let sid = messages[pi].schema_id
                                 if !u64_in_list_unique(schemas.clone(), sid) {
                                     schemas.push(sid)
                                 }
@@ -246,7 +246,7 @@ priv fn add_topic_message_candidates(
             .None => {},
         }
     }
-    let pv = pulses.view_of()
+    let pv = messages.view_of()
     let i: u64 = 0u64
     while i < pv.len() {
         let p = pv[i]
@@ -592,7 +592,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         add_candidate(mut candidates, "run")
         add_candidate(mut candidates, "launch")
         add_candidate(mut candidates, "list")
-        add_candidate(mut candidates, "pulse")
+        add_candidate(mut candidates, "message")
         add_candidate(mut candidates, "topic")
         add_candidate(mut candidates, "node")
         add_candidate(mut candidates, "param")
@@ -607,14 +607,14 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         add_candidate(mut candidates, "run")
         add_candidate(mut candidates, "launch")
         add_candidate(mut candidates, "list")
-        add_candidate(mut candidates, "pulse")
+        add_candidate(mut candidates, "message")
         add_candidate(mut candidates, "topic")
         add_candidate(mut candidates, "node")
         add_candidate(mut candidates, "param")
         add_candidate(mut candidates, "service")
         add_candidate(mut candidates, "workspace")
         add_candidate(mut candidates, "version")
-    } else if words[0] == "pulse" {
+    } else if words[0] == "message" {
         if words.len() == 1u64 {
             add_candidate(mut candidates, "list")
             add_candidate(mut candidates, "show")
@@ -623,7 +623,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             if std.text.starts_with(prefix, "-") {
                 add_flags(mut candidates, ["--help".clone()])
             } else {
-                add_pulse_candidates(workspace_roots(find_workspace_root()), mut candidates)
+                add_message_candidates(workspace_roots(find_workspace_root()), mut candidates)
             }
         } else if words[1] == "show" {
             if std.text.starts_with(prefix, "-") {
@@ -674,9 +674,9 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                         )
                     } else if posargs.len() == 2u64 {
                         let msg_name = posargs[1].clone()
-                        match collect_pulses_roots(workspace_roots(find_workspace_root())) {
+                        match collect_messages_roots(workspace_roots(find_workspace_root())) {
                             .Some(ps) => {
-                                match json_find_pulse_index(ps, msg_name) {
+                                match json_find_message_index(ps, msg_name) {
                                     .Some(pi) => {
                                         let msg = ps[pi]
                                         let fields = msg.fields.clone()
@@ -866,15 +866,15 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                                         let svc = ss[si]
                                         let req_fields = svc.request_fields.clone()
                                         let pkg = svc.package.clone()
-                                        let pulses = match collect_pulses_roots(workspace_roots(find_workspace_root())) {
+                                        let messages = match collect_messages_roots(workspace_roots(find_workspace_root())) {
                                             .Some(p) => p,
-                                            .None => Vec.new<PulseInfo>(),
+                                            .None => Vec.new<MessageInfo>(),
                                         }
                                         let json_out = json_complete(
                                             prefix.clone(),
                                             req_fields,
                                             pkg,
-                                            pulses,
+                                            messages,
                                             shell_mode,
                                         )
                                         emit_raw_candidates(json_out)

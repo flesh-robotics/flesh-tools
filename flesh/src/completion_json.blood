@@ -15,7 +15,7 @@ priv struct JsonFrame {
     pending_type: str,
 }
 
-priv fn json_convert_fields(fields: Vec<pulsec.Field>) -> Vec<JsonField> {
+priv fn json_convert_fields(fields: Vec<msgc.Field>) -> Vec<JsonField> {
     let out = Vec.new<JsonField>()
     let i: u64 = 0u64
     while i < fields.len() {
@@ -26,12 +26,12 @@ priv fn json_convert_fields(fields: Vec<pulsec.Field>) -> Vec<JsonField> {
     out
 }
 
-priv fn json_find_pulse_index(pulses: Vec<PulseInfo>, wanted: str) -> Option<u64> {
+priv fn json_find_message_index(messages: Vec<MessageInfo>, wanted: str) -> Option<u64> {
     let found: Option<u64> = .None
     let count: u64 = 0u64
     let i: u64 = 0u64
-    while i < pulses.len() {
-        let p = pulses[i]
+    while i < messages.len() {
+        let p = messages[i]
         if wanted == "${p.package}.${p.name}" || wanted == p.name {
             found = .Some(i)
             count += 1u64
@@ -45,14 +45,14 @@ priv fn json_find_pulse_index(pulses: Vec<PulseInfo>, wanted: str) -> Option<u64
     }
 }
 
-priv fn json_pulse_fields_for_type(
+priv fn json_message_fields_for_type(
     ty: str,
     package: str,
-    pulses: Vec<PulseInfo>,
+    messages: Vec<MessageInfo>,
 ) -> Vec<JsonField> {
     let i: u64 = 0u64
-    while i < pulses.len() {
-        let p = pulses[i]
+    while i < messages.len() {
+        let p = messages[i]
         if "${package}.${ty}" == "${p.package}.${p.name}" || ty == "${p.package}.${p.name}"
             || ty == p.name
         {
@@ -173,7 +173,7 @@ priv fn json_find_string_end(b: [u8], start: u64) -> Option<u64> {
 priv fn json_template_object(
     fields: Vec<JsonField>,
     package: str,
-    pulses: Vec<PulseInfo>,
+    messages: Vec<MessageInfo>,
     depth: u64,
 ) -> str {
     let out = "{"
@@ -186,7 +186,7 @@ priv fn json_template_object(
         out.push("\"")
         out.push(f.name.clone())
         out.push("\": ")
-        out.push(json_template_for_type(f.ty.clone(), package.clone(), pulses, depth + 1u64))
+        out.push(json_template_for_type(f.ty.clone(), package.clone(), messages, depth + 1u64))
         i += 1u64
     }
     out.push("}")
@@ -196,7 +196,7 @@ priv fn json_template_object(
 priv fn json_template_for_type(
     ty: str,
     package: str,
-    pulses: Vec<PulseInfo>,
+    messages: Vec<MessageInfo>,
     depth: u64,
 ) -> str {
     if ty == "bool" {
@@ -220,11 +220,11 @@ priv fn json_template_for_type(
     if depth >= 6u64 {
         return "{}".clone()
     }
-    let fields = json_pulse_fields_for_type(ty, package, pulses)
+    let fields = json_message_fields_for_type(ty, package, messages)
     if fields.len() == 0u64 {
         return "{}".clone()
     }
-    json_template_object(fields, package, pulses, depth)
+    json_template_object(fields, package, messages, depth)
 }
 
 priv fn json_back_has_unterminated_quote() -> bool {
@@ -233,9 +233,9 @@ priv fn json_back_has_unterminated_quote() -> bool {
 
 pub fn json_complete(
     prefix: str,
-    fields: Vec<pulsec.Field>,
+    fields: Vec<msgc.Field>,
     package: str,
-    pulses: Vec<PulseInfo>,
+    messages: Vec<MessageInfo>,
     shell_mode: bool,
 ) -> Vec<str> {
     let out = Vec.new<str>()
@@ -255,7 +255,7 @@ pub fn json_complete(
     let core = prefix[start..std.text.len(prefix)].clone()
     if std.text.len(core) == 0u64 {
         let root_fields = json_convert_fields(fields.clone())
-        let template = json_template_object(root_fields, package.clone(), pulses, 0u64)
+        let template = json_template_object(root_fields, package.clone(), messages, 0u64)
         if shell_mode {
             out.push("'${template}'")
         } else {
@@ -337,7 +337,7 @@ pub fn json_complete(
                 } else if expect == 2u8 {
                     let pending_ty = frames[top].pending_type.clone()
                     if b[i] == 123u8 {
-                        let nested = json_pulse_fields_for_type(pending_ty, package.clone(), pulses)
+                        let nested = json_message_fields_for_type(pending_ty, package.clone(), messages)
                         frames[top].expect = 3u8
                         frames.push(JsonFrame {
                             is_array: false,
@@ -413,7 +413,7 @@ pub fn json_complete(
                         }
                         i += 1u64
                     } else if b[i] == 123u8 {
-                        let nested = json_pulse_fields_for_type(elem_ty, package.clone(), pulses)
+                        let nested = json_message_fields_for_type(elem_ty, package.clone(), messages)
                         frames[top].expect = 1u8
                         frames.push(JsonFrame {
                             is_array: false,

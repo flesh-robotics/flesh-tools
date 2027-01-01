@@ -1,8 +1,8 @@
 # `flesh` CLI reference
 
 The `flesh` binary is the workspace CLI shipped by `flesh-tools`. It wraps
-Blood builds/runs, compiles `.pulse` messages and `.srv` services through
-`pulsec`, manages per-terminal workspace underlays, and provides live
+Blood builds/runs, compiles `.msg` messages and `.srv` services through
+`msgc`, manages per-terminal workspace underlays, and provides live
 node/topic/parameter/service inspection and calls.
 
 Global exit status: `0` success, `1` build/runtime/lookup failure, `2` invalid
@@ -37,7 +37,7 @@ flesh list  [DIR]
 ```
 
 - `build`/`check`/`test` discover packages recursively under `DIR` (default
-  `.`), regenerate `.pulse` messages and `.srv` services into each package's
+  `.`), regenerate `.msg` messages and `.srv` services into each package's
   `build/generated/`, order packages by dependencies, and invoke Blood from
   the package directory. `.srv` files generate CamelCase
   `<Name>Request`/`<Name>Response` types with `flesh.Message` and
@@ -116,14 +116,14 @@ flesh launch [blood build flags...] <package> <launch> [--arg name=value ...]
   canonical values at most 256 bytes, with at most 4096 bytes of encoded
   parameter section (and 8192 bytes total discovery metadata).
 
-## Pulse commands
+## Message commands
 
 ```sh
-flesh pulse list [DIR]
-flesh pulse show <Message> [DIR]
+flesh message list [DIR]
+flesh message show <Message> [DIR]
 ```
 
-Lists or prints `.pulse` definitions and their computed schema ids. With no
+Lists or prints `.msg` definitions and their computed schema ids. With no
 `DIR`, active workspaces are searched (or `.` when none are loaded).
 `<Message>` may be `Package.Message` or an unambiguous bare message name.
 
@@ -212,7 +212,7 @@ flesh topic echo <topic> [--once | --count N] [--timeout-ms N]
 flesh topic hz <topic> [--count N] [--timeout-ms N]
 ```
 
-- `pub` encodes a Pulse JSON object using the message schema and sends
+- `pub` encodes a message JSON object using the message schema and sends
   control-plane UDP frames continuously at `--rate` (default 1 Hz) until
   interrupted, unless `--count N` limits the number of messages (`--count 1`
   publishes once). Each publish prints a trace line
@@ -220,7 +220,7 @@ flesh topic hz <topic> [--count N] [--timeout-ms N]
   reported per peer. `--lane` defaults to the lane inferred from source
   `advertise`/`subscribe` calls (or `critical`). Peers come from `--peer`,
   `FLESH_PEERS`, or discovery.
-- `echo` listens for matching topic frames, decodes known Pulse schemas, and
+- `echo` listens for matching topic frames, decodes known message schemas, and
   prints fields (or raw hex for unknown schemas).
 - `hz` prints average receive rate for a topic.
 - These tools use the control plane; bulk tensor topics are not published or
@@ -242,7 +242,7 @@ generated scripts call the hidden `__complete` command, which returns:
   `type`, `info`, `call`);
 - `run` packages/nodes and `--param`, plus `launch` packages and launch file
   names (from visible workspaces);
-- Pulse/message names (including `topic pub <topic>` message types filtered
+- Message names (including `topic pub <topic>` message types filtered
   to the selected active topic's schema id, falling back to the static
   source-declared topic type when no live schema is cached);
 - active node names/ids, active topic names for `topic info`/`echo`/`hz`/
@@ -252,7 +252,7 @@ generated scripts call the hidden `__complete` command, which returns:
   `service type/info/call` (from live discovery metadata with a short local
   cache); local `Package.Service` type names for the second `service call`
   positional;
-- partial JSON request payloads for `flesh topic pub` (from the local `.pulse`
+- partial JSON request payloads for `flesh topic pub` (from the local `.msg`
   message fields) and `flesh service call` (from the local `.srv` request
   fields): with an empty current word immediately after the message/service
   type it offers a complete JSON template with default values (numbers `0`,
@@ -263,7 +263,7 @@ generated scripts call the hidden `__complete` command, which returns:
   names; shell completion mode emits full replacement tokens (including a
   complete single-quoted template) so arguments stay valid shell/JSON;
 - directory candidates for directory arguments (`build/check/test/list`,
-  `workspace add`, `pulse list/show`, `topic list`).
+  `workspace add`, `message list/show`, `topic list`).
 
 Install examples:
 

@@ -6,15 +6,15 @@
 ///   flesh test  [DIR] [blood test flags...]
 ///   flesh run   [blood run args...]
 ///   flesh list  [DIR]
-///   flesh pulse list [DIR]
-///   flesh pulse show <Message> [DIR]
+///   flesh message list [DIR]
+///   flesh message show <Message> [DIR]
 ///   flesh topic list|pub|echo|hz ...
 ///   flesh service list|type|info|call ...
 ///   flesh workspace add|list|remove|clear ...
 ///   flesh --version
 ///
 /// DIR defaults to `.` and is searched recursively for `package.blood` files.
-/// Every package's `.pulse` messages are regenerated into
+/// Every package's `.msg` messages are regenerated into
 /// `<package>/build/generated` before building. Packages are ordered from the
 /// `deps` declared in `package.blood`; all `pub fn main` entries in a package
 /// are built to `<package>/build/<entry>`.
@@ -689,14 +689,14 @@ priv fn generate_all(packages: Vec<PackageInfo>) -> bool needs { std.sys.Fs, std
                     return false
                 }
             }
-            if !pulsec.validate_service_collisions(messages, services) {
+            if !msgc.validate_service_collisions(messages, services) {
                 return false
             }
-            if path_exists(messages) && pulsec.compile(pkg.name, messages, out) != 0u8 {
+            if path_exists(messages) && msgc.compile_messages(pkg.name, messages, out) != 0u8 {
                 eprint("flesh: message generation failed for package ${pkg.name}\n")
                 return false
             }
-            if path_exists(services) && pulsec.compile_services(pkg.name, services, out) != 0u8 {
+            if path_exists(services) && msgc.compile_services(pkg.name, services, out) != 0u8 {
                 eprint("flesh: service generation failed for package ${pkg.name}\n")
                 return false
             }
@@ -929,8 +929,8 @@ priv fn usage() needs { std.sys.Stdio } {
     eprint("  ${cyan("flesh workspace clear")}        unload all workspaces\n")
     eprint("\n${bold("Inspect")}\n")
     eprint("  ${cyan("flesh list")}  [DIR]              Flesh packages under DIR\n")
-    eprint("  ${cyan("flesh pulse list")} [DIR]        Pulse messages in packages\n")
-    eprint("  ${cyan("flesh pulse show")} <Message>    show one Pulse definition/schema\n")
+    eprint("  ${cyan("flesh message list")} [DIR]        Messages in packages\n")
+    eprint("  ${cyan("flesh message show")} <Message>    show one message definition/schema\n")
     eprint("  ${cyan("flesh node list")} [--timeout-ms N]\n")
     eprint("  ${cyan("flesh node info")} <name|id> [--timeout-ms N]\n")
     eprint("  ${cyan("flesh topic list")} [DIR] [--timeout-ms N]  active topics only\n")
@@ -969,7 +969,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         return 0u8
     }
     if command != "build" && command != "check" && command != "test" && command != "run"
-        && command != "list" && command != "pulse" && command != "topic" && command != "node"
+        && command != "list" && command != "message" && command != "topic" && command != "node"
         && command != "param" && command != "service" && command != "launch" && command != "workspace"
         && command != "completion" && command != "__complete"
     {
@@ -977,7 +977,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         usage()
         return 2u8
     }
-    if command == "list" || command == "pulse" || command == "topic" || command == "node"
+    if command == "list" || command == "message" || command == "topic" || command == "node"
         || command == "param" || command == "service" || command == "launch" || command == "workspace"
         || command == "completion" || command == "__complete"
     {
@@ -990,8 +990,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         if command == "list" {
             return cmd_list(sub_argv)
         }
-        if command == "pulse" {
-            return cmd_pulse(sub_argv)
+        if command == "message" {
+            return cmd_message(sub_argv)
         }
         if command == "topic" {
             return cmd_topic(sub_argv)

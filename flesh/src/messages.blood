@@ -1,20 +1,20 @@
-/// Package listing and Pulse inspection commands.
+/// Package listing and message inspection commands.
 namespace flesh
 
-pub struct PulseInfo {
+pub struct MessageInfo {
     pub package: str,
     pub name: str,
     pub path: str,
     pub schema_id: u64,
-    pub fields: Vec<pulsec.Field>,
+    pub fields: Vec<msgc.Field>,
 }
 
-pub fn collect_pulses(base: str) -> Option<Vec<PulseInfo>> needs { std.sys.Fs, std.sys.Stdio } {
+pub fn collect_messages(base: str) -> Option<Vec<MessageInfo>> needs { std.sys.Fs, std.sys.Stdio } {
     let packages = match load_packages(base) {
         .Some(p) => p,
         .None => return .None,
     }
-    let out = Vec.new<PulseInfo>()
+    let out = Vec.new<MessageInfo>()
     let pi: u64 = 0u64
     while pi < packages.len() {
         let pkg = packages[pi]
@@ -31,17 +31,17 @@ pub fn collect_pulses(base: str) -> Option<Vec<PulseInfo>> needs { std.sys.Fs, s
             let ei: u64 = 0u64
             while ei < entries.len() {
                 let fname = entries[ei].name
-                if std.text.ends_with(fname, ".pulse") {
+                if std.text.ends_with(fname, ".msg") {
                     let stem = try {
-                        std.text.strip_suffix(fname, ".pulse")?
+                        std.text.strip_suffix(fname, ".msg")?
                     } catch {
                         _ => "",
                     }
                     let path = join_path(messages, fname)
-                    match pulsec.load_file(path, stem) {
+                    match msgc.load_message_file(path, stem) {
                         .Some(msg) => {
-                            let schema = pulsec.schema_id_of(pkg.name, msg.name, msg.fields)
-                            out.push(PulseInfo {
+                            let schema = msgc.message_schema_id(pkg.name, msg.name, msg.fields)
+                            out.push(MessageInfo {
                                 package: pkg.name.clone(),
                                 name: msg.name,
                                 path,
@@ -60,11 +60,11 @@ pub fn collect_pulses(base: str) -> Option<Vec<PulseInfo>> needs { std.sys.Fs, s
     .Some(out)
 }
 
-priv fn pulse_in_list(pulses: Vec<PulseInfo>, package: str, name: str) -> bool {
+priv fn message_in_list(messages: Vec<MessageInfo>, package: str, name: str) -> bool {
     let key = "${package}.${name}"
     let i: u64 = 0u64
-    while i < pulses.len() {
-        if "${pulses[i].package}.${pulses[i].name}" == key {
+    while i < messages.len() {
+        if "${messages[i].package}.${messages[i].name}" == key {
             return true
         }
         i += 1u64
@@ -72,19 +72,19 @@ priv fn pulse_in_list(pulses: Vec<PulseInfo>, package: str, name: str) -> bool {
     false
 }
 
-pub fn collect_pulses_roots(roots: Vec<str>) -> Option<Vec<PulseInfo>> needs { std.sys.Fs, std.sys.Stdio } {
-    let out = Vec.new<PulseInfo>()
+pub fn collect_messages_roots(roots: Vec<str>) -> Option<Vec<MessageInfo>> needs { std.sys.Fs, std.sys.Stdio } {
+    let out = Vec.new<MessageInfo>()
     let ri: u64 = 0u64
     while ri < roots.len() {
-        let found = match collect_pulses(roots[ri]) {
+        let found = match collect_messages(roots[ri]) {
             .Some(p) => p,
             .None => return .None,
         }
         let i: u64 = 0u64
         while i < found.len() {
             let p = found[i]
-            if !pulse_in_list(out, p.package, p.name) {
-                out.push(PulseInfo {
+            if !message_in_list(out, p.package, p.name) {
+                out.push(MessageInfo {
                     package: p.package.clone(),
                     name: p.name.clone(),
                     path: p.path.clone(),
@@ -141,40 +141,40 @@ pub fn cmd_list(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
     0u8
 }
 
-pub fn cmd_pulse(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn cmd_message(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if argv.len() == 0u64 {
-        eprint("usage: flesh pulse list [DIR]\n")
-        eprint("       flesh pulse show <Message> [DIR]\n")
+        eprint("usage: flesh message list [DIR]\n")
+        eprint("       flesh message show <Message> [DIR]\n")
         return 2u8
     }
     let sub = argv[0]
     if sub == "-h" || sub == "--help" || sub == "help" {
-        eprint("usage: flesh pulse list [DIR]\n")
-        eprint("       flesh pulse show <Message> [DIR]\n")
-        eprint("  list  packages' .pulse messages (package.Message  path  schema)\n")
+        eprint("usage: flesh message list [DIR]\n")
+        eprint("       flesh message show <Message> [DIR]\n")
+        eprint("  list  packages' .msg messages (package.Message  path  schema)\n")
         eprint("  show  print one message definition (Package.Message or Message)\n")
         return 0u8
     }
     if sub == "list" {
         if argv.len() > 2u64 {
-            eprint("flesh: usage: flesh pulse list [DIR]\n")
+            eprint("flesh: usage: flesh message list [DIR]\n")
             return 2u8
         }
-        let pulses = if argv.len() == 2u64 {
-            match collect_pulses(argv[1]) {
+        let messages = if argv.len() == 2u64 {
+            match collect_messages(argv[1]) {
                 .Some(p) => p,
                 .None => return 1u8,
             }
         } else {
-            match collect_pulses_roots(workspace_roots(".")) {
+            match collect_messages_roots(workspace_roots(".")) {
                 .Some(p) => p,
                 .None => return 1u8,
             }
         }
         let rows = Vec.new<Vec<str>>()
         let i: u64 = 0u64
-        while i < pulses.len() {
-            let p = pulses[i]
+        while i < messages.len() {
+            let p = messages[i]
             let hex = std.text.fmt_hex_u64(p.schema_id, 16u64)
             let row = Vec.new<str>()
             row.push("${p.package}.${p.name}")
@@ -185,30 +185,30 @@ pub fn cmd_pulse(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         }
         let headers: Vec<str> = ["MESSAGE".clone(), "SCHEMA".clone(), "PATH".clone()]
         say(table(headers, rows))
-        say("${dim("${pulses.len()} pulse(s)")}\n")
+        say("${dim("${messages.len()} message(s)")}\n")
         return 0u8
     }
     if sub == "show" {
         if argv.len() < 2u64 || argv.len() > 3u64 {
-            eprint("flesh: usage: flesh pulse show <Message> [DIR]\n")
+            eprint("flesh: usage: flesh message show <Message> [DIR]\n")
             return 2u8
         }
         let wanted = argv[1]
-        let pulses = if argv.len() == 3u64 {
-            match collect_pulses(argv[2]) {
+        let messages = if argv.len() == 3u64 {
+            match collect_messages(argv[2]) {
                 .Some(p) => p,
                 .None => return 1u8,
             }
         } else {
-            match collect_pulses_roots(workspace_roots(".")) {
+            match collect_messages_roots(workspace_roots(".")) {
                 .Some(p) => p,
                 .None => return 1u8,
             }
         }
         let idx = Vec.new<u64>()
         let i: u64 = 0u64
-        while i < pulses.len() {
-            let p = pulses[i]
+        while i < messages.len() {
+            let p = messages[i]
             let full = "${p.package}.${p.name}"
             if wanted == full || wanted == p.name {
                 idx.push(i)
@@ -216,22 +216,22 @@ pub fn cmd_pulse(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             i += 1u64
         }
         if idx.len() == 0u64 {
-            eprint("flesh: pulse not found: ${wanted}\n")
+            eprint("flesh: message not found: ${wanted}\n")
             return 1u8
         }
         if idx.len() > 1u64 {
-            eprint("flesh: ambiguous pulse '${wanted}', use Package.Message:\n")
+            eprint("flesh: ambiguous message '${wanted}', use Package.Message:\n")
             let j: u64 = 0u64
             while j < idx.len() {
-                let p = pulses[idx[j]]
+                let p = messages[idx[j]]
                 eprint("  ${p.package}.${p.name}\n")
                 j += 1u64
             }
             return 1u8
         }
-        let p = pulses[idx[0]]
+        let p = messages[idx[0]]
         let hex = std.text.fmt_hex_u64(p.schema_id, 16u64)
-        say(section("Pulse ${p.package}.${p.name}"))
+        say(section("Message ${p.package}.${p.name}"))
         say(kv("Package", p.package))
         say(kv("Message", p.name))
         say(kv("Schema", "0x${hex}"))
@@ -249,6 +249,6 @@ pub fn cmd_pulse(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
         say(raw)
         return 0u8
     }
-    eprint("flesh: unknown pulse command '${sub}'\n")
+    eprint("flesh: unknown message command '${sub}'\n")
     2u8
 }
