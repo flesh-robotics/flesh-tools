@@ -5197,6 +5197,33 @@ class CliTests(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("unknown field type", bad.stderr.lower())
 
+    def test_build_escapes_reserved_message_names(self):
+        demo = self.ws / "demo"
+        (demo / "messages" / "String.msg").write_text("string data\n")
+        (demo / "messages" / "HasString.msg").write_text(
+            "String value\nstd_msgs.String other\n"
+        )
+        bin_dir, log = install_fake_blood(self.ws)
+        out = run_cli(
+            ["build"],
+            cwd=self.ws,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        generated = demo / "build" / "generated"
+        string_code = (generated / "string.blood").read_text()
+        self.assertIn("pub struct r#String {", string_code)
+        self.assertIn("impl flesh.Message for r#String {", string_code)
+        self.assertIn(f"0x{fnv1a64('demo.String{data:str;}'):016x}u64", string_code)
+        has_code = (generated / "has_string.blood").read_text()
+        self.assertIn("pub value: r#String,", has_code)
+        self.assertIn("pub other: std_msgs.r#String,", has_code)
+        canonical = "demo.HasString{value:String;other:std_msgs.String;}"
+        self.assertIn(f"0x{fnv1a64(canonical):016x}u64", has_code)
+
     def test_build_generates_empty_message(self):
         demo = self.ws / "demo"
         (demo / "messages" / "Empty.msg").write_text("# an empty message\n")

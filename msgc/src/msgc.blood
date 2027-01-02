@@ -358,6 +358,43 @@ priv fn canonical(ns: str, name: str, fields: Vec<Field>) -> str {
     out
 }
 
+priv fn reserved_type_name(name: str) -> bool {
+    name == "String"
+}
+
+priv fn blood_type_name(name: str) -> str {
+    if reserved_type_name(name) {
+        "r#${name}"
+    } else {
+        name.clone()
+    }
+}
+
+priv fn blood_field_type(ty: str) -> str {
+    if std.text.starts_with(ty, "Vec<") && std.text.ends_with(ty, ">") {
+        let inner = ty[4u64..std.text.len(ty) - 1u64].clone()
+        return "Vec<${blood_field_type(inner)}>"
+    }
+    if std.text.contains(ty, ".") {
+        let parts = std.text.split(ty, ".")
+        let out = ""
+        let i: u64 = 0u64
+        while i < parts.len() {
+            if i > 0u64 {
+                out.push(".")
+            }
+            if i + 1u64 == parts.len() {
+                out.push(blood_type_name(parts[i]))
+            } else {
+                out.push(parts[i])
+            }
+            i += 1u64
+        }
+        return out
+    }
+    blood_type_name(ty)
+}
+
 priv fn generate(ns: str, msg: Message, source: str) -> str {
     let schema = fnv1a64(canonical(ns, msg.name, msg.fields))
     let out = ""
@@ -369,20 +406,20 @@ priv fn generate(ns: str, msg: Message, source: str) -> str {
     out.push("\n\n")
     out.push("@derive(bind.Pack, std.Eq, std.Show)\n")
     out.push("pub struct ")
-    out.push(msg.name)
+    out.push(blood_type_name(msg.name))
     out.push(" {\n")
     let i: u64 = 0u64
     while i < msg.fields.len() {
         out.push("    pub ")
         out.push(msg.fields[i].name)
         out.push(": ")
-        out.push(msg.fields[i].ty)
+        out.push(blood_field_type(msg.fields[i].ty))
         out.push(",\n")
         i += 1u64
     }
     out.push("}\n\n")
     out.push("impl flesh.Message for ")
-    out.push(msg.name)
+    out.push(blood_type_name(msg.name))
     out.push(" {\n")
     out.push("    fn schema_id() -> u64 {\n")
     out.push("        0x")
@@ -562,20 +599,20 @@ priv fn action_struct_source(type_name: str, fields: Vec<Field>, schema: u64) ->
     let out = ""
     out.push("@derive(bind.Pack, std.Eq, std.Show)\n")
     out.push("pub struct ")
-    out.push(type_name)
+    out.push(blood_type_name(type_name))
     out.push(" {\n")
     let i: u64 = 0u64
     while i < fields.len() {
         out.push("    pub ")
         out.push(fields[i].name)
         out.push(": ")
-        out.push(fields[i].ty)
+        out.push(blood_field_type(fields[i].ty))
         out.push(",\n")
         i += 1u64
     }
     out.push("}\n\n")
     out.push("impl flesh.Message for ")
-    out.push(type_name)
+    out.push(blood_type_name(type_name))
     out.push(" {\n    fn schema_id() -> u64 {\n        0x")
     out.push(std.text.fmt_hex_u64(schema, 16u64))
     out.push("u64\n    }\n}\n\n")
@@ -712,7 +749,7 @@ priv fn generate_service(ns: str, svc: view ServiceDef, source: str) -> str {
         out.push("    pub ")
         out.push(svc.request_fields[ri].name)
         out.push(": ")
-        out.push(svc.request_fields[ri].ty)
+        out.push(blood_field_type(svc.request_fields[ri].ty))
         out.push(",\n")
         ri += 1u64
     }
@@ -727,7 +764,7 @@ priv fn generate_service(ns: str, svc: view ServiceDef, source: str) -> str {
         out.push("    pub ")
         out.push(svc.response_fields[si].name)
         out.push(": ")
-        out.push(svc.response_fields[si].ty)
+        out.push(blood_field_type(svc.response_fields[si].ty))
         out.push(",\n")
         si += 1u64
     }
