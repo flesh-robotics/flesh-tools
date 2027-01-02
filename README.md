@@ -8,6 +8,14 @@ Compiled Blood tools for Flesh:
 These tools are std-only (plus each other) and do not depend on the core
 `flesh` package. `workspace.blood` groups both packages.
 
+`msgc` supports cross-package field types in `.msg`/`.srv`/`.action`
+definitions (`std_msgs.Header` or `std_msgs/Header`, normalized to the dotted
+form in generated Blood code and schema ids) and zero-field messages such as
+`Empty`. `flesh message list/show` search active workspaces, so standard
+packages from `flesh-msgs` (`std_msgs`, `std_srvs`, `geometry_msgs`,
+`sensor_msgs`, `nav_msgs`) are discovered once loaded with `flesh workspace
+add`.
+
 ## Build / install
 
 Requires Blood 0.0.28 on `PATH` and Clang 16 or newer.

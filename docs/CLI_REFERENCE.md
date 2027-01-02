@@ -41,8 +41,10 @@ flesh list  [DIR]
   `build/generated/`, order packages by dependencies, and invoke Blood from
   the package directory. `.srv` files generate CamelCase
   `<Name>Request`/`<Name>Response` types with `flesh.Message` and
-  `flesh.Service` impls; invalid or colliding definitions fail with
-  `path:line:column: message` diagnostics.
+  `flesh.Service` impls; qualified cross-package field types (`pkg.Type` or
+  `pkg/Type`, arrays supported) are normalized to dotted `pkg.Type`, and
+  zero-field `.msg` files generate empty structs. Invalid or colliding
+  definitions fail with `path:line:column: message` diagnostics.
 - `run` resolves `<package> <node>` from active workspaces (or the current
   workspace when none are loaded), runs run-flag parsing, stages underlays when
   needed, and launches the entry with the remaining arguments.
@@ -169,8 +171,12 @@ flesh message show <Message> [DIR]
 ```
 
 Lists or prints `.msg` definitions and their computed schema ids. With no
-`DIR`, active workspaces are searched (or `.` when none are loaded).
-`<Message>` may be `Package.Message` or an unambiguous bare message name.
+`DIR`, active workspaces are searched (or `.` when none are loaded), including
+standard packages from `flesh-msgs` loaded with `flesh workspace add`.
+Schema computation accepts qualified cross-package field types (`pkg.Type` /
+`pkg/Type`) and zero-field messages. `list` prints name, schema and path;
+`show` prints the raw `.msg` source. `<Message>` may be `Package.Message` or
+an unambiguous bare message name.
 
 ## Live inspection
 
