@@ -4,6 +4,10 @@ namespace flesh
 priv const SERVICE_HEADER_BYTES: u64 = 52u64;
 priv const SERVICE_MAX_PAYLOAD: u64 = 60_000u64;
 priv const SERVICE_RETRY_NS: u64 = 100_000_000u64;
+priv const SERVICE_MESSAGE_LIMIT: u64 = 1_048_576u64;
+priv const SERVICE_FRAGMENT_TAG: u8 = 0x7Fu8;
+priv const SERVICE_FRAGMENT_HEADER: u64 = 17u64;
+priv const SERVICE_FRAGMENT_CHUNK: u64 = SERVICE_MAX_PAYLOAD - SERVICE_FRAGMENT_HEADER;
 
 priv struct ServiceServerView {
     robot_id: u64,
@@ -651,7 +655,7 @@ priv fn decode_service_wire(data: [u8]) -> Option<ServiceWireHeader> {
         return .None
     }
     let payload_len = std.bytes.load_u32_le(data, 44u64).to_u64()
-    if data.len() != SERVICE_HEADER_BYTES + payload_len {
+    if payload_len > SERVICE_MAX_PAYLOAD || data.len() != SERVICE_HEADER_BYTES + payload_len {
         return .None
     }
     let want_crc = std.bytes.load_u32_le(data, 48u64)
@@ -665,6 +669,209 @@ priv fn decode_service_wire(data: [u8]) -> Option<ServiceWireHeader> {
         schema_id: std.bytes.load_u64_le(data, 20u64),
         seq: std.bytes.load_u64_le(data, 28u64),
     })
+}
+
+priv struct CliFragmentAssembly {
+    sender_id: u64,
+    topic_id: u32,
+    schema_id: u64,
+    seq: u64,
+    message_id: u64,
+    total_len: u64,
+    total_chunks: u64,
+    data: Vec<u8>,
+    chunks: Vec<bool>,
+    received: u64,
+}
+
+priv struct CliFragmentAssembler {
+    entries: Vec<CliFragmentAssembly>,
+}
+
+priv fn cli_fragment_assembler_new() -> CliFragmentAssembler {
+    CliFragmentAssembler { entries: Vec.new<CliFragmentAssembly>() }
+}
+
+priv fn cli_fragment_find(
+    a: CliFragmentAssembler,
+    sender_id: u64,
+    topic_id: u32,
+    schema_id: u64,
+    seq: u64,
+    message_id: u64,
+) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < a.entries.len() {
+        let e = a.entries[i]
+        if e.sender_id == sender_id && e.topic_id == topic_id && e.schema_id == schema_id
+            && e.seq == seq && e.message_id == message_id
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cli_fragment_push(
+    mut a: CliFragmentAssembler,
+    sender_id: u64,
+    topic_id: u32,
+    schema_id: u64,
+    seq: u64,
+    message_id: u64,
+    offset: u64,
+    total_len: u64,
+    chunk: [u8],
+) -> Option<Vec<u8>> {
+    if total_len == 0u64 || total_len > SERVICE_MESSAGE_LIMIT || offset >= total_len {
+        return .None
+    }
+    if offset % SERVICE_FRAGMENT_CHUNK != 0u64 || chunk.len() == 0u64
+        || chunk.len() > SERVICE_FRAGMENT_CHUNK
+    {
+        return .None
+    }
+    let remain = total_len - offset
+    let want = if remain < SERVICE_FRAGMENT_CHUNK { remain } else { SERVICE_FRAGMENT_CHUNK }
+    if chunk.len() != want {
+        return .None
+    }
+    let total_chunks = (total_len + SERVICE_FRAGMENT_CHUNK - 1u64) / SERVICE_FRAGMENT_CHUNK
+    let idx: u64 = 0u64
+    match cli_fragment_find(a, sender_id, topic_id, schema_id, seq, message_id) {
+        .Some(i) => {
+            if a.entries[i].total_len != total_len {
+                return .None
+            }
+            idx = i
+        },
+        .None => {
+            if a.entries.len() >= 16u64 {
+                let _ = try { Vec.remove<CliFragmentAssembly>(mut a.entries, 0u64)?; true } catch { _ => false }
+            }
+            let data = Vec.filled<u8>(total_len, 0u8)
+            let chunks = Vec.filled<bool>(total_chunks, false)
+            a.entries.push(CliFragmentAssembly {
+                sender_id,
+                topic_id,
+                schema_id,
+                seq,
+                message_id,
+                total_len,
+                total_chunks,
+                data,
+                chunks,
+                received: 0u64,
+            })
+            idx = a.entries.len() - 1u64
+        },
+    }
+    let chunk_index = offset / SERVICE_FRAGMENT_CHUNK
+    if chunk_index >= total_chunks {
+        return .None
+    }
+    if !a.entries[idx].chunks[chunk_index] {
+        let dst = a.entries[idx].data.view_of_mut()
+        let i: u64 = 0u64
+        while i < chunk.len() {
+            dst[offset + i] = chunk[i]
+            i += 1u64
+        }
+        a.entries[idx].chunks[chunk_index] = true
+        a.entries[idx].received += 1u64
+    }
+    if a.entries[idx].received == a.entries[idx].total_chunks {
+        let done: Option<CliFragmentAssembly> = try {
+            .Some(Vec.remove<CliFragmentAssembly>(mut a.entries, idx)?)
+        } catch {
+            _ => .None
+        }
+        match done {
+            .Some(part) => {
+                let CliFragmentAssembly { data, .. } = move part
+                return .Some(data)
+            },
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+priv fn encode_service_frames(
+    sender_id: u64,
+    topic_id: u32,
+    schema_id: u64,
+    seq: u64,
+    message_id: u64,
+    send_ts_ns: u64,
+    body: [u8],
+) -> Option<Vec<Vec<u8>>> {
+    let frames = Vec.new<Vec<u8>>()
+    if body.len() > SERVICE_MESSAGE_LIMIT {
+        return .None
+    }
+    if body.len() <= SERVICE_MAX_PAYLOAD {
+        frames.push(encode_service_wire(
+            sender_id,
+            topic_id,
+            schema_id,
+            seq,
+            send_ts_ns,
+            body,
+        ))
+        return .Some(frames)
+    }
+    let total_len = body.len().to_u32()
+    let offset: u64 = 0u64
+    while offset < body.len() {
+        let remain = body.len() - offset
+        let chunk_len = if remain < SERVICE_FRAGMENT_CHUNK { remain } else { SERVICE_FRAGMENT_CHUNK }
+        let frag = Vec.with_capacity_u8(SERVICE_FRAGMENT_HEADER + chunk_len)
+        frag.push_byte(SERVICE_FRAGMENT_TAG)
+        frag.push_u64_le(message_id)
+        frag.push_u32_le(offset.to_u32())
+        frag.push_u32_le(total_len)
+        frag.push_bytes(body[offset..offset + chunk_len])
+        frames.push(encode_service_wire(
+            sender_id,
+            topic_id,
+            schema_id,
+            seq,
+            send_ts_ns,
+            frag.view_of(),
+        ))
+        offset += chunk_len
+    }
+    .Some(frames)
+}
+
+/// Returns a complete body for either one non-fragment message or a reassembled one.
+priv fn service_fragment_feed(
+    mut asm: CliFragmentAssembler,
+    h: ServiceWireHeader,
+    body: [u8],
+) -> Option<Vec<u8>> {
+    if body.len() >= 1u64 && body[0] != SERVICE_FRAGMENT_TAG {
+        return .Some(body.to_vec())
+    }
+    if body.len() < SERVICE_FRAGMENT_HEADER {
+        return .None
+    }
+    let message_id = std.bytes.load_u64_le(body, 1u64)
+    let offset = std.bytes.load_u32_le(body, 9u64).to_u64()
+    let total_len = std.bytes.load_u32_le(body, 13u64).to_u64()
+    cli_fragment_push(
+        mut asm,
+        h.sender_id,
+        h.topic_id,
+        h.schema_id,
+        h.seq,
+        message_id,
+        offset,
+        total_len,
+        body[SERVICE_FRAGMENT_HEADER..],
+    )
 }
 
 priv fn find_server_for_service(
@@ -942,8 +1149,8 @@ pub fn call_service_at(
     let payload = Vec.with_capacity_u8(request_bytes.len() + 1u64)
     payload.push_byte(1u8)
     payload.push_bytes(request_bytes.view_of())
-    if payload.len() > SERVICE_MAX_PAYLOAD {
-        eprint("${red("error:")} service request exceeds ${SERVICE_MAX_PAYLOAD} bytes\n")
+    if payload.len() > SERVICE_MESSAGE_LIMIT {
+        eprint("${red("error:")} service request exceeds ${SERVICE_MESSAGE_LIMIT} bytes\n")
         return .None
     }
     let my_id = client_id()
@@ -952,22 +1159,34 @@ pub fn call_service_at(
         ^ (topic_id.to_u64() << 17u64)
         ^ schema_id
     let request_id: u64 = if seed == 0u64 { 1u64 } else { seed }
-    let frame = encode_service_wire(
+    let frames = match encode_service_frames(
         my_id,
         topic_id,
         schema_id,
         request_id,
+        request_id,
         std.time.wall_ns().to_u64(),
         payload.view_of(),
-    )
+    ) {
+        .Some(f) => f,
+        .None => {
+            eprint("${red("error:")} service request exceeds ${SERVICE_MESSAGE_LIMIT} bytes\n")
+            return .None
+        },
+    }
     let cbuf = std.bytes.Bytes.with_capacity(SERVICE_HEADER_BYTES + SERVICE_MAX_PAYLOAD)
+    let fragments = cli_fragment_assembler_new()
     let next_send: u64 = 0u64
     let reply: Option<Vec<u8>> = .None
     while reply is .None && std.perf.now_ns() < deadline {
         let now = std.perf.now_ns()
         if next_send == 0u64 || now >= next_send {
             let sent: bool = try {
-                let _ = std.sys.Net.send_to(ctl_fd, dest, frame.view_of())?
+                let fi: u64 = 0u64
+                while fi < frames.len() {
+                    let _ = std.sys.Net.send_to(ctl_fd, dest, frames[fi].view_of())?
+                    fi += 1u64
+                }
                 true
             } catch {
                 _ => false,
@@ -999,10 +1218,16 @@ pub fn call_service_at(
                                     && h.schema_id == schema_id
                                     && h.seq == request_id
                                 {
-                                    let body = bytes[SERVICE_HEADER_BYTES..info.len]
-                                    if body.len() >= 1u64 && body[0] == 2u8 {
-                                        reply = .Some(body[1u64..].to_vec())
-                                        draining = false
+                                    let raw_body = bytes[SERVICE_HEADER_BYTES..info.len]
+                                    let complete = service_fragment_feed(mut fragments, h, raw_body)
+                                    match complete {
+                                        .Some(body) => {
+                                            if body.len() >= 1u64 && body[0] == 2u8 {
+                                                reply = .Some(body[1u64..].to_vec())
+                                                draining = false
+                                            }
+                                        },
+                                        .None => {},
                                     }
                                 }
                             },
@@ -1111,8 +1336,8 @@ pub fn cmd_service_call(argv: Vec<str>) -> u8 needs {
         .Some(v) => v,
         .None => return 1u8,
     }
-    if packed.len() + 1u64 > SERVICE_MAX_PAYLOAD {
-        eprint("${red("error:")} service request exceeds ${SERVICE_MAX_PAYLOAD} bytes\n")
+    if packed.len() + 1u64 > SERVICE_MESSAGE_LIMIT {
+        eprint("${red("error:")} service request exceeds ${SERVICE_MESSAGE_LIMIT} bytes\n")
         return 1u8
     }
     let response = match call_service_wire(service_name, svc.schema_id, packed, deadline) {

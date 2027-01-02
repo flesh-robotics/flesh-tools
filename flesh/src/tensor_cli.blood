@@ -1,0 +1,927 @@
+/// Tensor CLI helpers: JSON codec, bulk publish, and live tensor echo.
+namespace flesh
+
+priv const TENSOR_SCHEMA_CANONICAL: str = "flesh.Tensor.v1";
+priv const TENSOR_MAX_PAYLOAD: u64 = 16_777_216u64;
+priv const TENSOR_MAX_META: u64 = 4096u64;
+
+priv fn tensor_dtype_from_name(name: str) -> Option<(u8, u64)> {
+    if std.text.eq_ignore_ascii_case(name, "f32") {
+        .Some((1u8, 4u64))
+    } else if std.text.eq_ignore_ascii_case(name, "f16") {
+        .Some((2u8, 2u64))
+    } else if std.text.eq_ignore_ascii_case(name, "bf16") {
+        .Some((3u8, 2u64))
+    } else if std.text.eq_ignore_ascii_case(name, "i8") {
+        .Some((4u8, 1u64))
+    } else if std.text.eq_ignore_ascii_case(name, "u8") {
+        .Some((5u8, 1u64))
+    } else if std.text.eq_ignore_ascii_case(name, "i32") {
+        .Some((6u8, 4u64))
+    } else if std.text.eq_ignore_ascii_case(name, "i64") {
+        .Some((7u8, 8u64))
+    } else if std.text.eq_ignore_ascii_case(name, "bool") {
+        .Some((8u8, 1u64))
+    } else {
+        .None
+    }
+}
+
+priv fn tensor_dtype_name(tag: u8) -> str {
+    match tag {
+        1u8 => "f32".clone(),
+        2u8 => "f16".clone(),
+        3u8 => "bf16".clone(),
+        4u8 => "i8".clone(),
+        5u8 => "u8".clone(),
+        6u8 => "i32".clone(),
+        7u8 => "i64".clone(),
+        8u8 => "bool".clone(),
+        _ => "unknown".clone(),
+    }
+}
+
+priv fn tensor_dtype_size(tag: u8) -> u64 {
+    match tag {
+        1u8 => 4u64,
+        2u8 => 2u64,
+        3u8 => 2u64,
+        4u8 => 1u64,
+        5u8 => 1u64,
+        6u8 => 4u64,
+        7u8 => 8u64,
+        8u8 => 1u64,
+        _ => 0u64,
+    }
+}
+
+priv fn tensor_numel_bytes(numel: u64, elem_size: u64) -> Option<u64> {
+    if elem_size == 0u64 || numel > std.u64.MAX / elem_size {
+        return .None
+    }
+    .Some(numel * elem_size)
+}
+
+priv fn tensor_shape_numel(shape: Vec<u64>) -> Option<u64> {
+    if shape.len() == 0u64 || shape.len() > 4u64 {
+        return .None
+    }
+    let n: u64 = 1u64
+    let i: u64 = 0u64
+    while i < shape.len() {
+        let d = shape[i]
+        if d > 0u64 && n > std.u64.MAX / d {
+            return .None
+        }
+        n *= d
+        i += 1u64
+    }
+    .Some(n)
+}
+
+priv fn tensor_push_f32_le(mut out: Vec<u8>, value: f64) {
+    out.push_u32_le(std.f32.to_bits(value.to_f32()))
+}
+
+priv fn tensor_push_f16_le(mut out: Vec<u8>, value: f64) {
+    let bits: u16 = std.f16.to_bits(std.f32.to_f16(value.to_f32()))
+    out.push_u16_le(bits)
+}
+
+priv fn tensor_push_bf16_le(mut out: Vec<u8>, value: f64) {
+    let bits = std.f32.to_bits(value.to_f32()) >> 16u32
+    out.push_u16_le(bits.to_u16())
+}
+
+priv fn tensor_push_element(tag: u8, elem: std.json.Cursor, mut out: Vec<u8>) -> bool fails { std.json.Bad } {
+    if tag == 1u8 {
+        let v = elem.as_f64()?
+        if !std.f64.is_finite(v) {
+            return false
+        }
+        tensor_push_f32_le(mut out, v)
+        return true
+    }
+    if tag == 2u8 {
+        let v = elem.as_f64()?
+        if !std.f64.is_finite(v) {
+            return false
+        }
+        tensor_push_f16_le(mut out, v)
+        return true
+    }
+    if tag == 3u8 {
+        let v = elem.as_f64()?
+        if !std.f64.is_finite(v) {
+            return false
+        }
+        tensor_push_bf16_le(mut out, v)
+        return true
+    }
+    if tag == 4u8 {
+        let v = elem.as_i64()?
+        if v < -128i64 || v > 127i64 {
+            return false
+        }
+        out.push_byte(v.to_i8().to_u8())
+        return true
+    }
+    if tag == 5u8 {
+        let v = elem.as_u64()?
+        if v > 255u64 {
+            return false
+        }
+        out.push_byte(v.to_u8())
+        return true
+    }
+    if tag == 6u8 {
+        let v = elem.as_i64()?
+        if v < -2_147_483_648i64 || v > 2_147_483_647i64 {
+            return false
+        }
+        out.push_u32_le(v.to_i32().to_u32())
+        return true
+    }
+    if tag == 7u8 {
+        let v = elem.as_i64()?
+        out.push_u64_le(v.to_u64())
+        return true
+    }
+    if tag == 8u8 {
+        let bopt: Option<bool> = try {
+            .Some(elem.as_bool()?)
+        } catch {
+            _ => .None
+        }
+        match bopt {
+            .Some(b) => {
+                out.push_byte(if b { 1u8 } else { 0u8 })
+                return true
+            },
+            .None => {
+                let n = elem.as_u64()?
+                if n > 1u64 {
+                    return false
+                }
+                out.push_byte(n.to_u8())
+                return true
+            },
+        }
+    }
+    false
+}
+
+/// Parse {"dtype":"f32","shape":[2,3],"data":[...]}; shape defaults to [len(data)].
+priv fn parse_tensor_json(json_text: str) -> Option<(u8, Vec<u64>, Vec<u8>)> needs { std.sys.Stdio } {
+    let json_bytes = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(json_bytes.view_of())
+    let kind_ok: bool = try {
+        let k = cur.kind()?
+        let ok = match k {
+            std.json.Kind.Object => true,
+            _ => false,
+        }
+        ok
+    } catch {
+        _ => false
+    }
+    if !kind_ok {
+        eprint("${red("error:")} tensor JSON must be an object\n")
+        return .None
+    }
+    let dtype_name: Option<str> = try {
+        cur.opt_str("dtype")?
+    } catch {
+        _ => .None
+    }
+    let dtype_text = match dtype_name {
+        .Some(s) => s,
+        .None => "f32".clone(),
+    }
+    let dtype_opt = tensor_dtype_from_name(dtype_text)
+    let (tag, elem_size) = match dtype_opt {
+        .Some(v) => v,
+        .None => {
+            eprint("${red("error:")} unknown tensor dtype '${dtype_text}'\n")
+            return .None
+        },
+    }
+    let shape_field: Option<std.json.Cursor> = try {
+        cur.opt_field("shape")?
+    } catch {
+        _ => .None
+    }
+    let shape = Vec.new<u64>()
+    let have_shape = shape_field is .Some(_)
+    match shape_field {
+        .Some(sc) => {
+            let scanner = sc
+            let scanning = true
+            while scanning {
+                let next = try { scanner.next_elem()? } catch { _ => return .None }
+                match next {
+                    .Some(e) => {
+                        let d_opt: Option<u64> = try { .Some(e.as_u64()?) } catch { _ => .None }
+                        match d_opt {
+                            .Some(d) => shape.push(d),
+                            .None => {
+                                eprint("${red("error:")} tensor shape entries must be unsigned integers\n")
+                                return .None
+                            },
+                        }
+                    },
+                    .None => scanning = false,
+                }
+            }
+            if shape.len() == 0u64 || shape.len() > 4u64 {
+                eprint("${red("error:")} tensor shape rank must be 1..4\n")
+                return .None
+            }
+        },
+        .None => {},
+    }
+    let data_field: Option<std.json.Cursor> = try {
+        cur.opt_field("data")?
+    } catch {
+        _ => .None
+    }
+    let data = Vec.with_capacity_u8(1024u64)
+    let count: u64 = 0u64
+    let have_data = data_field is .Some(_)
+    match data_field {
+        .Some(dc) => {
+            let scanner = dc
+            let scanning = true
+            while scanning {
+                let next = try { scanner.next_elem()? } catch { _ => return .None }
+                match next {
+                    .Some(e) => {
+                        let ok: bool = try {
+                            tensor_push_element(tag, e, mut data)?
+                        } catch {
+                            _ => false
+                        }
+                        if !ok {
+                            eprint("${red("error:")} tensor data element does not match dtype '${dtype_text}'\n")
+                            return .None
+                        }
+                        count += 1u64
+                    },
+                    .None => scanning = false,
+                }
+            }
+        },
+        .None => {},
+    }
+    if have_data && !have_shape {
+        shape.push(count)
+    }
+    if shape.len() == 0u64 {
+        eprint("${red("error:")} tensor JSON requires shape or data\n")
+        return .None
+    }
+    let numel = match tensor_shape_numel(shape.clone()) {
+        .Some(n) => n,
+        .None => {
+            eprint("${red("error:")} invalid or overflowing tensor shape\n")
+            return .None
+        },
+    }
+    if have_data {
+        if count != numel {
+            eprint("${red("error:")} tensor data has ${count} elements but shape requires ${numel}\n")
+            return .None
+        }
+    } else {
+        let bytes_len = match tensor_numel_bytes(numel, elem_size) {
+            .Some(n) => n,
+            .None => {
+                eprint("${red("error:")} tensor is too large\n")
+                return .None
+            },
+        }
+        let zeros = Vec.filled<u8>(bytes_len, 0u8)
+        data.push_bytes(zeros.view_of())
+    }
+    let want_len = match tensor_numel_bytes(numel, elem_size) {
+        .Some(n) => n,
+        .None => {
+            eprint("${red("error:")} tensor is too large\n")
+            return .None
+        },
+    }
+    if data.len() != want_len {
+        eprint("${red("error:")} tensor byte size mismatch\n")
+        return .None
+    }
+    let meta_len = 2u64 + shape.len() * 8u64
+    if meta_len > TENSOR_MAX_META || 4u64 + meta_len + data.len() > TENSOR_MAX_PAYLOAD {
+        eprint("${red("error:")} tensor exceeds the ${TENSOR_MAX_PAYLOAD}-byte bulk limit\n")
+        return .None
+    }
+    .Some((tag, shape, data))
+}
+
+priv fn tensor_encode_meta(tag: u8, shape: Vec<u64>) -> Vec<u8> {
+    let meta = Vec.with_capacity_u8(2u64 + shape.len() * 8u64)
+    meta.push_byte(tag)
+    meta.push_byte(shape.len().to_u8())
+    let i: u64 = 0u64
+    while i < shape.len() {
+        meta.push_u64_le(shape[i])
+        i += 1u64
+    }
+    meta
+}
+
+priv fn tensor_build_frame(
+    topic: str,
+    sender_id: u64,
+    seq: u64,
+    tag: u8,
+    shape: Vec<u64>,
+    data: Vec<u8>,
+) -> Vec<u8> needs { std.sys.Clock } {
+    let meta = tensor_encode_meta(tag, shape.clone())
+    let payload_len = 4u64 + meta.len() + data.len()
+    let out = Vec.with_capacity_u8(52u64 + payload_len)
+    out.push_byte(0x46u8)
+    out.push_byte(0x4Cu8)
+    out.push_byte(0x53u8)
+    out.push_byte(0x48u8)
+    out.push_byte(1u8)
+    out.push_byte(2u8)
+    out.push_byte(3u8)
+    out.push_byte(0u8)
+    out.push_u64_le(sender_id)
+    out.push_u32_le(topic_id_of_name(topic))
+    out.push_u64_le(fnv1a64_str(TENSOR_SCHEMA_CANONICAL))
+    out.push_u64_le(seq)
+    out.push_u64_le(std.time.wall_ns().to_u64())
+    out.push_u32_le(payload_len.to_u32())
+    out.push_u32_le(0u32)
+    let payload = Vec.with_capacity_u8(payload_len)
+    payload.push_u32_le(meta.len().to_u32())
+    payload.push_bytes(meta.view_of())
+    payload.push_bytes(data.view_of())
+    let view = out.view_of()
+    let crc = frame_checksum(view[5u64..48u64], payload.view_of())
+    out.put_u32_le(48u64, crc)
+    out.push_bytes(payload.view_of())
+    out
+}
+
+priv fn discover_bulk_peers(timeout_ms: u64) -> Vec<std.sys.SocketAddr> needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.os.Libc,
+    std.sys.Stdio,
+} {
+    let out = Vec.new<std.sys.SocketAddr>()
+    let sock_opt = bind_reusable_udp(DEV_DISCOVERY_PORT)
+    let fd = match sock_opt {
+        .Some(f) => f,
+        .None => {
+            eprint("flesh: could not open discovery socket on UDP ${DEV_DISCOVERY_PORT}\n")
+            return out
+        },
+    }
+    let group = std.sys.Ipv4Addr.from_octets([239u8, 255u8, 77u8, 77u8])
+    let joined = try {
+        std.sys.Net.join_multicast_v4(fd, group, std.sys.Ipv4Addr.UNSPECIFIED)?
+        true
+    } catch {
+        _ => false
+    }
+    if !joined {
+        std.sys.Net.close_quiet(move fd)
+        eprint("flesh: could not join discovery multicast group\n")
+        return out
+    }
+    let nb = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch {
+        _ => false
+    }
+    if !nb {
+        std.sys.Net.close_quiet(move fd)
+        return out
+    }
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let buf = std.bytes.Bytes.with_capacity(8192u64)
+    let going = true
+    while going && std.perf.now_ns() < deadline {
+        buf.clear()
+        let got: Option<std.sys.DatagramInfo> = try {
+            .Some(std.sys.Net.recv_from(fd, mut buf, 8192u64)?)
+        } catch {
+            _ => .None
+        }
+        match got {
+            .Some(info) => {
+                let data = buf.view_of()
+                if info.len >= 18u64 && data[0] == 0x46u8 && data[1] == 0x4Cu8
+                    && data[2] == 0x42u8 && data[3] == 0x45u8 && data[4] == 1u8 && data[5] == 1u8
+                {
+                    let bulk_port = std.bytes.load_u16_le(data, 16u64)
+                    if bulk_port != 0u16 {
+                        match info.addr {
+                            .V4 { ip, .. } => {
+                                add_peer_unique(mut out, std.sys.SocketAddr.v4(ip, bulk_port))
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            },
+            .None => std.time.sleep(std.time.millis(5)),
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    out
+}
+
+priv fn collect_env_bulk_peers(mut peers: Vec<std.sys.SocketAddr>) -> bool needs { std.sys.Env } {
+    let found: bool = false
+    let raw = match std.sys.Env.var_non_empty("FLESH_PEERS") {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let entries = std.text.split(raw, ";")
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry = std.text.trim(entries[i])
+        if std.text.len(entry) > 0u64 {
+            let parts = std.text.split(entry, ":")
+            let pv = parts.view_of()
+            if pv.len() >= 2u64 {
+                let port_idx: u64 = if pv.len() >= 3u64 { 2u64 } else { 1u64 }
+                let pu: Option<u64> = try { .Some(std.num.parse_u64(std.text.trim(pv[port_idx]))?) } catch { _ => .None }
+                match pu {
+                    .Some(port_u) => {
+                        if port_u <= 65535u64 {
+                            let host = std.text.trim(pv[0])
+                            if host == "localhost" {
+                                add_peer_unique(mut peers, std.sys.SocketAddr.localhost(port_u.to_u16()))
+                                found = true
+                            } else {
+                                let a: Option<std.sys.SocketAddr> = try {
+                                    .Some(std.sys.SocketAddr.parse_ip(host, port_u.to_u16())?)
+                                } catch {
+                                    _ => .None
+                                }
+                                match a {
+                                    .Some(addr) => {
+                                        add_peer_unique(mut peers, addr)
+                                        found = true
+                                    },
+                                    .None => {},
+                                }
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn tensor_send_tcp(dest: std.sys.SocketAddr, frame: Vec<u8>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec { sec: 0i64, nsec: 100_000_000i64 })
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.connect(dest, timeout)?)
+    } catch {
+        _ => .None
+    }
+    let fd = match fd_opt {
+        .Some(f) => f,
+        .None => return false,
+    }
+    let bytes = std.bytes.Bytes.from_vec(frame.clone())
+    let off: u64 = 0u64
+    let ok: bool = true
+    while ok && off < bytes.len() {
+        let moved: Option<u64> = try {
+            .Some(std.sys.Net.send_from(fd, bytes, off)?)
+        } catch {
+            _ => .None,
+        }
+        match moved {
+            .Some(n) => {
+                if n == 0u64 {
+                    ok = false
+                } else {
+                    off += n
+                }
+            },
+            .None => ok = false,
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    ok
+}
+
+priv fn topic_pub_tensor(
+    topic: str,
+    json_text: str,
+    rate: f64,
+    count: u64,
+    quiet: bool,
+    mut peers: Vec<std.sys.SocketAddr>,
+    discovery_ms: u64,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    let parsed = match parse_tensor_json(json_text) {
+        .Some(v) => v,
+        .None => return 1u8,
+    }
+    let (tag, shape, data) = parsed
+    let _ = collect_env_bulk_peers(mut peers)
+    if peers.len() == 0u64 {
+        let discovered = discover_bulk_peers(discovery_ms)
+        let di: u64 = 0u64
+        while di < discovered.len() {
+            add_peer_unique(mut peers, discovered[di])
+            di += 1u64
+        }
+    }
+    if peers.len() == 0u64 {
+        eprint("flesh: no bulk peers found (run a tensor subscriber with discovery, set FLESH_PEERS, or pass --peer HOST:PORT)\n")
+        return 1u8
+    }
+    let sender_id = client_id()
+    let sent: u64 = 0u64
+    let seq: u64 = 0u64
+    let running = true
+    while running {
+        seq += 1u64
+        let frame1 = tensor_build_frame(topic.clone(), sender_id, seq, tag, shape.clone(), data.clone())
+        let bytes_len = frame1.len() - 52u64
+        let delivered: u64 = 0u64
+        let pi: u64 = 0u64
+        while pi < peers.len() {
+            if tensor_send_tcp(peers[pi], frame1.clone()) {
+                delivered += 1u64
+            } else {
+                eprint("flesh: failed to send tensor to ${peers[pi].text()}\n")
+            }
+            pi += 1u64
+        }
+        if !quiet {
+            say("${dim("pub")} ${cyan(topic)} seq=${seq} peers=${delivered}/${peers.len()} bytes=${bytes_len}\n")
+        }
+        sent += 1u64
+        if delivered > 0u64 {
+            // Count a publish attempt even when some peers fail, matching topic pub.
+            let _ = delivered
+        }
+        if count != 0u64 && sent >= count {
+            running = false
+        } else {
+            let period_ns = (1_000_000_000.0f64 / rate).to_u64()
+            std.time.sleep(std.time.nanos(period_ns))
+        }
+    }
+    say("${green("OK")} published ${bold("${sent}")} tensor(s) on ${cyan(topic)}\n")
+    0u8
+}
+
+priv fn tensor_decode_meta(meta: [u8]) -> Option<(u8, Vec<u64>)> {
+    if meta.len() < 2u64 {
+        return .None
+    }
+    let tag = meta[0]
+    if tensor_dtype_size(tag) == 0u64 {
+        return .None
+    }
+    let rank = meta[1].to_u64()
+    if rank == 0u64 || rank > 4u64 || meta.len() != 2u64 + rank * 8u64 {
+        return .None
+    }
+    let dims = Vec.with_capacity<u64>(rank)
+    let i: u64 = 0u64
+    while i < rank {
+        dims.push(std.bytes.load_u64_le(meta, 2u64 + i * 8u64))
+        i += 1u64
+    }
+    .Some((tag, dims))
+}
+
+priv fn tensor_format_element(tag: u8, data: [u8], index: u64) -> str {
+    if tag == 1u8 {
+        let bits = std.bytes.load_u32_le(data, index * 4u64)
+        let v = std.f32.from_bits(bits)
+        let x: f64 = v.to_f64()
+        let out = ""
+        std.text.push_f64_shortest(mut out, x)
+        out
+    } else if tag == 2u8 {
+        let bits = std.bytes.load_u16_le(data, index * 2u64)
+        let v = std.f16.from_bits(bits)
+        let x: f64 = v.to_f32().to_f64()
+        let out = ""
+        std.text.push_f64_shortest(mut out, x)
+        out
+    } else if tag == 3u8 {
+        let bits = std.bytes.load_u16_le(data, index * 2u64).to_u32() << 16u32
+        let v = std.f32.from_bits(bits)
+        let x: f64 = v.to_f64()
+        let out = ""
+        std.text.push_f64_shortest(mut out, x)
+        out
+    } else if tag == 4u8 {
+        let v = data[index].to_i8()
+        "${v}"
+    } else if tag == 5u8 {
+        let v = data[index]
+        "${v}"
+    } else if tag == 6u8 {
+        let v = std.bytes.load_u32_le(data, index * 4u64).to_i32()
+        "${v}"
+    } else if tag == 7u8 {
+        let v = std.bytes.load_u64_le(data, index * 8u64).to_i64()
+        "${v}"
+    } else if tag == 8u8 {
+        if data[index] == 0u8 { "false".clone() } else { "true".clone() }
+    } else {
+        "?".clone()
+    }
+}
+
+priv fn tensor_shape_text(shape: Vec<u64>) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < shape.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push("${shape[i]}")
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn tensor_data_text(tag: u8, data: [u8], numel: u64, full: bool) -> str {
+    let out = "["
+    let limit: u64 = if full || numel <= 16u64 { numel } else { 16u64 }
+    let i: u64 = 0u64
+    while i < limit {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(tensor_format_element(tag, data, i))
+        i += 1u64
+    }
+    if limit < numel {
+        out.push(", ... (+${numel - limit} more)")
+    }
+    out.push("]")
+    out
+}
+
+priv fn tensor_print_frame(
+    topic: str,
+    frame: [u8],
+    full: bool,
+) -> bool needs { std.sys.Stdio } {
+    if frame.len() < 56u64 {
+        return false
+    }
+    let payload_len = std.bytes.load_u32_le(frame, 44u64).to_u64()
+    if payload_len < 4u64 || frame.len() != 52u64 + payload_len {
+        return false
+    }
+    let meta_len = std.bytes.load_u32_le(frame, 52u64).to_u64()
+    if meta_len > TENSOR_MAX_META || 4u64 + meta_len > payload_len {
+        return false
+    }
+    let meta = frame[56u64..56u64 + meta_len]
+    let (tag, shape) = match tensor_decode_meta(meta) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let data_len = payload_len - 4u64 - meta_len
+    let numel = match tensor_shape_numel(shape.clone()) {
+        .Some(n) => n,
+        .None => return false,
+    }
+    let want = match tensor_numel_bytes(numel, tensor_dtype_size(tag)) {
+        .Some(n) => n,
+        .None => return false,
+    }
+    if want != data_len {
+        return false
+    }
+    let data = frame[56u64 + meta_len..52u64 + payload_len]
+    let seq = std.bytes.load_u64_le(frame, 28u64)
+    let sender = std.bytes.load_u64_le(frame, 8u64)
+    say("${bold("tensor")}: ${cyan(topic)}\n")
+    say("  dtype: ${tensor_dtype_name(tag)}\n")
+    say("  shape: ${tensor_shape_text(shape)}\n")
+    say("  numel: ${numel}\n")
+    say("  bytes: ${data_len}\n")
+    say("  seq: ${seq}\n")
+    say("  sender: ${sender}\n")
+    say("  data: ${tensor_data_text(tag, data, numel, full)}\n")
+    say("${dim("---")}\n")
+    true
+}
+
+priv fn topic_tensor_echo(
+    topic: str,
+    count: u64,
+    timeout_ms: u64,
+    full: bool,
+) -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Clock,
+    std.os.Libc,
+} {
+    let listener_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.listen(std.sys.SocketAddr.unspecified(0u16), std.sys.ListenOptions {})?)
+    } catch {
+        _ => .None
+    }
+    let listener = match listener_opt {
+        .Some(f) => f,
+        .None => {
+            eprint("${red("error:")} could not open bulk tensor listener\n")
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let lnb: bool = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        _ => false
+    }
+    if !lnb {
+        eprint("${red("error:")} could not configure bulk tensor listener\n")
+        return 1u8
+    }
+    let tensor_port: u16 = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        _ => 0u16
+    }
+    let udp_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?)
+    } catch {
+        _ => .None
+    }
+    let udp = match udp_opt {
+        .Some(f) => f,
+        .None => {
+            eprint("${red("error:")} could not open discovery beacon socket\n")
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move udp)
+    let udp_port: u16 = try {
+        std.sys.Net.local_port(udp)?
+    } catch {
+        _ => 0u16
+    }
+    let start = std.perf.now_ns()
+    let last_beacon: u64 = 0u64
+    let received: u64 = 0u64
+    let running = true
+    let conns = Vec.new<TensorEchoConn>()
+    while running {
+        let now = std.perf.now_ns()
+        if last_beacon == 0u64 || now >= last_beacon + 300_000_000u64 {
+            let _ = send_beacon_full(udp, 1u8, udp_port, tensor_port)
+            last_beacon = now
+        }
+        if timeout_ms > 0u64 && now >= start + timeout_ms * 1_000_000u64 {
+            let _ = send_beacon_full(udp, 2u8, udp_port, tensor_port)
+            eprint("${red("error:")} timeout waiting for tensor topic ${topic}\n")
+            let ci: u64 = 0u64
+            while ci < conns.len() {
+                let f = std.os.from_raw(conns[ci].raw)
+                std.sys.Net.close_quiet(move f)
+                ci += 1u64
+            }
+            return 1u8
+        }
+        // accept any pending bulk connections
+        let accepting = true
+        while accepting {
+            let accepted: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.accept_nonblocking(listener)?)
+            } catch {
+                _ => .None
+            }
+            match accepted {
+                .None => accepting = false,
+                .Some(c) => {
+                    let nb: bool = try { std.sys.Net.set_nonblocking(c, true)?; true } catch { _ => false }
+                    if nb {
+                        conns.push(TensorEchoConn {
+                            raw: std.os.into_raw(move c),
+                            buf: std.bytes.Bytes.with_capacity(8192u64),
+                        })
+                    } else {
+                        std.sys.Net.close_quiet(move c)
+                    }
+                },
+            }
+        }
+        let ci: u64 = 0u64
+        while ci < conns.len() && running {
+            let f = std.os.from_raw(conns[ci].raw)
+            let reading = true
+            while reading {
+                let got: Option<u64> = try {
+                    .Some(std.sys.Net.recv_upto(f, mut conns[ci].buf, 65536u64)?)
+                } catch {
+                    err => match err.kind {
+                        std.sys.IoKind.WouldBlock => .Some(0u64),
+                        _ => .None,
+                    },
+                }
+                match got {
+                    .None => reading = false,
+                    .Some(n) => {
+                        if n == 0u64 {
+                            reading = false
+                        }
+                    },
+                }
+            }
+            let _ = std.os.into_raw(move f)
+            let parsing = true
+            while parsing && running {
+                let avail = conns[ci].buf.len()
+                if avail < 52u64 {
+                    parsing = false
+                } else {
+                    let view = conns[ci].buf.view_of()
+                    if view[0] != 0x46u8 || view[1] != 0x4Cu8 || view[2] != 0x53u8 || view[3] != 0x48u8
+                        || view[4] != 1u8 || view[5] != 2u8 || view[6] != 3u8
+                    {
+                        parsing = false
+                    } else {
+                        let plen = std.bytes.load_u32_le(view, 44u64).to_u64()
+                        if plen > TENSOR_MAX_PAYLOAD || avail < 52u64 + plen {
+                            parsing = false
+                        } else {
+                            let frame_end = 52u64 + plen
+                            let crc = frame_checksum(view[5u64..48u64], view[52u64..frame_end])
+                            let want_crc = std.bytes.load_u32_le(view, 48u64)
+                            let frame_copy = view[0u64..frame_end].to_vec()
+                            if crc != want_crc {
+                                parsing = false
+                            } else {
+                                if tensor_print_frame(topic.clone(), frame_copy.view_of(), full) {
+                                    received += 1u64
+                                } else {
+                                    eprint("${red("error:")} malformed tensor frame\n")
+                                }
+                                let rest = std.bytes.Bytes.with_capacity(avail - frame_end)
+                                if avail > frame_end {
+                                    rest.push_bytes(view[frame_end..avail])
+                                }
+                                conns[ci].buf = move rest
+                                if count > 0u64 && received >= count {
+                                    running = false
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ci += 1u64
+        }
+        if running {
+            std.time.sleep(std.time.millis(4))
+        }
+    }
+    let _ = send_beacon_full(udp, 2u8, udp_port, tensor_port)
+    let ci2: u64 = 0u64
+    while ci2 < conns.len() {
+        let f = std.os.from_raw(conns[ci2].raw)
+        std.sys.Net.close_quiet(move f)
+        ci2 += 1u64
+    }
+    0u8
+}
+
+priv struct TensorEchoConn {
+    raw: i32,
+    buf: std.bytes.Bytes,
+}

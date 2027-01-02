@@ -941,8 +941,8 @@ priv fn usage() needs { std.sys.Stdio } {
     eprint("  ${cyan("flesh node info")} <name|id> [--timeout-ms N]\n")
     eprint("  ${cyan("flesh topic list")} [DIR] [--timeout-ms N]  active topics only\n")
     eprint("  ${cyan("flesh topic info")} <topic> [--timeout-ms N]\n")
-    eprint("  ${cyan("flesh topic pub")} <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT] [--discovery-ms N] [--quiet]\n")
-    eprint("  ${cyan("flesh topic echo")} <topic> [--count N] [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh topic pub")} <topic> <Message|Tensor> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT] [--discovery-ms N] [--quiet]\n")
+    eprint("  ${cyan("flesh topic echo")} <topic> [--count N] [--timeout-ms N] [--tensor] [--full]\n")
     eprint("  ${cyan("flesh topic hz")} <topic> [--count N] [--timeout-ms N]\n")
     eprint("  ${cyan("flesh param get")} <node-name|id> <param-name> [--timeout-ms N]\n")
     eprint("  ${cyan("flesh param watch")} <node-name|id> <param-name> [--count N] [--timeout-ms N]\n")
@@ -956,6 +956,7 @@ priv fn usage() needs { std.sys.Stdio } {
     eprint("  ${cyan("flesh action list")} [--timeout-ms N]\n")
     eprint("  ${cyan("flesh action info")} <action> [--timeout-ms N]\n")
     eprint("  ${cyan("flesh action call")} <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N]\n")
+    eprint("  ${cyan("flesh action cancel")} <action> <goal-id> [--timeout-ms N]\n")
     eprint("\n${bold("Other")}\n")
     eprint("  ${cyan("flesh version")} / ${cyan("--version")} / ${cyan("-V")}\n")
     eprint("  ${cyan("flesh help")} / ${cyan("--help")} / ${cyan("-h")}\n")
@@ -1039,7 +1040,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         let param_overrides = Vec.new<ParamEntry>()
         let pkg_arg = ""
         let node_arg = ""
-        let legacy_entry = ""
         let collecting: bool = false
         let pass_through: bool = false
         let ri: u64 = 1u64
@@ -1109,14 +1109,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                 eprint("${red("error:")} unknown run option '${a}'\n")
                 return 2u8
             } else if std.text.len(pkg_arg) == 0u64 {
-                if std.text.contains(a, ".") {
-                    legacy_entry = a.clone()
-                    collecting = true
-                    ri += 1u64
-                } else {
-                    pkg_arg = a.clone()
-                    ri += 1u64
-                }
+                pkg_arg = a.clone()
+                ri += 1u64
             } else if std.text.len(node_arg) == 0u64 {
                 node_arg = a.clone()
                 collecting = true
@@ -1125,7 +1119,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                 ri += 1u64
             }
         }
-        if std.text.len(legacy_entry) == 0u64 && (std.text.len(pkg_arg) == 0u64 || std.text.len(node_arg) == 0u64) {
+        if std.text.len(pkg_arg) == 0u64 || std.text.len(node_arg) == 0u64 {
             eprint("${red("error:")} usage: flesh run [--dev|--release] [--symbols] [--offline] [--target TRIPLE] [--param name=value]... <package> <node> [-- args...] [--help]\n")
             return 2u8
         }
@@ -1178,9 +1172,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             }
             lri += 1u64
         }
-        let entry_symbol = legacy_entry.clone()
+        let entry_symbol = "".clone()
         let selected_root = "".clone()
-        let searching_package = std.text.len(entry_symbol) == 0u64
         let root_i: u64 = 0u64
         while root_i < roots.len() && std.text.len(selected_root) == 0u64 {
             let root = roots[root_i]
@@ -1191,87 +1184,63 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             let pi: u64 = 0u64
             while pi < packages.len() && std.text.len(selected_root) == 0u64 {
                 let pkg = packages[pi]
-                if searching_package {
-                    if pkg.name == pkg_arg {
-                        selected_root = root.clone()
-                    }
-                } else {
-                    match discover_entries(pkg) {
-                        .Some(entries) => {
-                            let ei: u64 = 0u64
-                            while ei < entries.len() && std.text.len(selected_root) == 0u64 {
-                                if entries[ei].symbol == entry_symbol {
-                                    selected_root = root.clone()
-                                }
-                                ei += 1u64
-                            }
-                        },
-                        .None => {},
-                    }
+                if pkg.name == pkg_arg {
+                    selected_root = root.clone()
                 }
                 pi += 1u64
             }
             root_i += 1u64
         }
         if std.text.len(selected_root) == 0u64 {
-            if searching_package {
-                eprint("${red("error:")} package not found: ${pkg_arg}\n")
-                eprint("  run `${cyan("flesh list")}` to see available packages\n")
-                return 1u8
-            }
-            if roots.len() > 0u64 {
-                selected_root = roots[0].clone()
-            } else {
-                selected_root = ".".clone()
-            }
+            eprint("${red("error:")} package not found: ${pkg_arg}\n")
+            eprint("  run `${cyan("flesh list")}` to see available packages\n")
+            return 1u8
         }
         let packages = match load_packages(selected_root) {
             .Some(p) => p,
             .None => return 1u8,
         }
-        if searching_package {
-            let pkg_found: bool = false
-            let available = Vec.new<str>()
-            let pi: u64 = 0u64
-            while pi < packages.len() {
-                let pkg = packages[pi]
-                if pkg.name == pkg_arg {
-                    pkg_found = true
-                    match discover_entries(pkg) {
-                        .Some(entries) => {
-                            let single = entries.len() == 1u64
-                            let ei: u64 = 0u64
-                            while ei < entries.len() {
-                                let e = entries[ei]
-                                if e.out_name == node_arg || e.symbol == node_arg
-                                    || e.symbol == "${pkg_arg}.${node_arg}.main"
-                                    || (node_arg == "main" && single)
-                                {
-                                    entry_symbol = e.symbol.clone()
-                                }
-                                available.push(e.out_name.clone())
-                                ei += 1u64
+        let pkg_found: bool = false
+        let available = Vec.new<str>()
+        let pi: u64 = 0u64
+        while pi < packages.len() {
+            let pkg = packages[pi]
+            if pkg.name == pkg_arg {
+                pkg_found = true
+                match discover_entries(pkg) {
+                    .Some(entries) => {
+                        let single = entries.len() == 1u64
+                        let ei: u64 = 0u64
+                        while ei < entries.len() {
+                            let e = entries[ei]
+                            if e.out_name == node_arg || e.symbol == node_arg
+                                || e.symbol == "${pkg_arg}.${node_arg}.main"
+                                || (node_arg == "main" && single)
+                            {
+                                entry_symbol = e.symbol.clone()
                             }
-                        },
-                        .None => return 1u8,
-                    }
+                            available.push(e.out_name.clone())
+                            ei += 1u64
+                        }
+                    },
+                    .None => return 1u8,
                 }
-                pi += 1u64
             }
-            if !pkg_found {
-                eprint("${red("error:")} package not found: ${pkg_arg}\n")
-                eprint("  run `${cyan("flesh list")}` to see available packages\n")
-                return 1u8
+            pi += 1u64
+        }
+        if !pkg_found {
+            eprint("${red("error:")} package not found: ${pkg_arg}\n")
+            eprint("  run `${cyan("flesh list")}` to see available packages\n")
+            return 1u8
+        }
+        if std.text.len(entry_symbol) == 0u64 {
+            eprint("${red("error:")} node '${node_arg}' not found in package '${pkg_arg}'\n")
+            let ai: u64 = 0u64
+            while ai < available.len() {
+                eprint("  available: ${available[ai]}\n")
+                ai += 1u64
             }
-            if std.text.len(entry_symbol) == 0u64 {
-                eprint("${red("error:")} node '${node_arg}' not found in package '${pkg_arg}'\n")
-                let ai: u64 = 0u64
-                while ai < available.len() {
-                    eprint("  available: ${available[ai]}\n")
-                    ai += 1u64
-                }
-                return 1u8
-            }
+            return 1u8
         }
         if !generate_all(packages) {
             return 1u8

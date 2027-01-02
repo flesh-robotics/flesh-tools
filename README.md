@@ -43,9 +43,14 @@ The hidden `flesh completion` helper is not offered in help or tab
 completion; it only generates the scripts above. Active `node info`,
 `topic info`, `param`, `service`, and `action` completion comes from live
 discovery metadata, including client-only services and actions (with a short
-local cache). `flesh param watch` observes runtime parameter changes, `flesh
-action` drives streaming actions, and live metadata v6 adds service latency/
-client counters, action activity and active action clients.
+local cache). `flesh param watch` receives event-driven parameter changes, `flesh action`
+drives streaming actions and active-goal cancellation, `flesh topic pub/echo`
+handles control messages and bulk `Tensor` JSON, and live metadata v7 adds
+service latency/client counters, action activity, active action clients,
+active goals and action client counters. Service/action calls fragment
+payloads above 60,000 bytes up to 1 MiB. Launch v2 supports boolean
+conditions, lifecycle/readiness hooks, log levels/redirection, per-exit
+respawn policies and graceful shutdown windows.
 `flesh topic pub --quiet` suppresses per-publish trace lines. Directory
 arguments (`build`/`check`/`test`/`list`, `workspace add`, `message list`/
 `show`, and `topic list`) complete directories and keep completing into

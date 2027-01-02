@@ -338,6 +338,50 @@ priv fn param_set_remote(
     0u8
 }
 
+priv const PARAM_EVENT_TOPIC: str = "flesh/parameter_event";
+priv const PARAM_EVENT_SCHEMA_CANONICAL: str = "flesh.ParameterEvent{name:str;value:str;version:u64;}";
+
+priv fn decode_param_event(payload: [u8]) -> Option<(str, str, u64)> {
+    let p = payload
+    let n1 = match read_varint(p, 0u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if n1.0 > p.len() || n1.1 + n1.0 > p.len() {
+        return .None
+    }
+    let name = try { std.bytes.to_str(p[n1.1..n1.1 + n1.0])? } catch { _ => return .None }
+    let after_name = n1.1 + n1.0
+    let n2 = match read_varint(p, after_name) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if n2.0 > p.len() || n2.1 + n2.0 > p.len() {
+        return .None
+    }
+    let value = try { std.bytes.to_str(p[n2.1..n2.1 + n2.0])? } catch { _ => return .None }
+    let after_value = n2.1 + n2.0
+    let n3 = match read_varint(p, after_value) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if n3.1 != p.len() {
+        return .None
+    }
+    .Some((name, value, n3.0))
+}
+
+priv fn vec_has_u64(values: Vec<u64>, want: u64) -> bool {
+    let i: u64 = 0u64
+    while i < values.len() {
+        if values[i] == want {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn param_watch_remote(
     target: str,
     param_name: str,
@@ -346,6 +390,7 @@ priv fn param_watch_remote(
 ) -> u8 needs {
     std.sys.Net,
     std.sys.Clock,
+    std.sys.Process,
     std.os.Libc,
     std.sys.Stdio,
 } {
@@ -358,109 +403,234 @@ priv fn param_watch_remote(
         )
     }
     let id_opt = parse_param_target_id(target)
+    let ev_fd = try {
+        std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+    } catch {
+        _ => {
+            eprint("${red("error:")} could not open event UDP socket\n")
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move ev_fd)
+    let ev_nb = try {
+        std.sys.Net.set_nonblocking(ev_fd, true)?
+        true
+    } catch {
+        _ => false
+    }
+    if !ev_nb {
+        eprint("${red("error:")} could not configure event UDP socket\n")
+        return 1u8
+    }
+    let ev_port: u16 = try {
+        std.sys.Net.local_port(ev_fd)?
+    } catch {
+        _ => 0u16
+    }
+    if ev_port == 0u16 {
+        eprint("${red("error:")} could not read event UDP port\n")
+        return 1u8
+    }
+    let dfd_opt = bind_reusable_udp(7401u16)
+    let dfd = match dfd_opt {
+        .Some(f) => f,
+        .None => {
+            eprint("${red("error:")} could not open discovery socket on UDP 7401\n")
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move dfd)
+    let group = std.sys.Ipv4Addr.from_octets([239u8, 255u8, 77u8, 77u8])
+    let joined = try {
+        std.sys.Net.join_multicast_v4(dfd, group, std.sys.Ipv4Addr.UNSPECIFIED)?
+        true
+    } catch {
+        _ => false
+    }
+    if !joined {
+        eprint("${red("error:")} could not join discovery multicast group\n")
+        return 1u8
+    }
+    let dnb = try {
+        std.sys.Net.set_nonblocking(dfd, true)?
+        true
+    } catch {
+        _ => false
+    }
+    if !dnb {
+        eprint("${red("error:")} could not configure discovery socket\n")
+        return 1u8
+    }
+    let nodes = Vec.new<NodeInfo>()
+    let meta_ids = Vec.new<u64>()
+    let dbuf = std.bytes.Bytes.with_capacity(8192u64)
+    let ebuf = std.bytes.Bytes.with_capacity(2048u64)
+    let next_beacon: u64 = 0u64
     let have_baseline = false
-    let last_value = ""
+    let target_id: u64 = 0u64
+    let last_value = "".clone()
     let changes: u64 = 0u64
-    let running: bool = true
-    let timed_out: bool = false
     let failed: bool = false
+    let timed_out: bool = false
+    let running: bool = true
     while running && !failed {
-        let slice_ms: u64 = 250u64
-        if deadline != 0u64 {
-            let now = std.perf.now_ns()
-            if now >= deadline {
-                timed_out = true
-                running = false
+        let now = std.perf.now_ns()
+        if deadline != 0u64 && now >= deadline {
+            timed_out = true
+            running = false
+        } else {
+            if next_beacon == 0u64 || now >= next_beacon {
+                let _ = send_beacon(ev_fd, 1u8, ev_port)
+                next_beacon = std.u64.saturating_add(now, 150_000_000u64)
+            }
+            if !have_baseline {
+                let draining = true
+                while draining {
+                    dbuf.clear()
+                    let got: Option<std.sys.DatagramInfo> = try {
+                        .Some(std.sys.Net.recv_from(dfd, mut dbuf, 8192u64)?)
+                    } catch {
+                        _ => .None,
+                    }
+                    match got {
+                        .None => draining = false,
+                        .Some(info) => {
+                            let data = dbuf.view_of()
+                            match beacon_fields(data, info.len) {
+                                .Some((kind, id, cp, bp)) => {
+                                    if id != client_id() {
+                                        nodes = update_nodes(
+                                            nodes,
+                                            kind,
+                                            id,
+                                            socket_host(info.addr),
+                                            cp,
+                                            bp,
+                                            std.perf.now_ns(),
+                                        )
+                                    }
+                                },
+                                .None => {
+                                    match parse_metadata(data, info.len) {
+                                        .Some(meta) => {
+                                            if meta.robot_id != client_id() {
+                                                if !vec_has_u64(meta_ids, meta.robot_id) {
+                                                    meta_ids.push(meta.robot_id)
+                                                }
+                                                nodes = update_node_meta(
+                                                    nodes,
+                                                    meta,
+                                                    socket_host(info.addr),
+                                                    std.perf.now_ns(),
+                                                )
+                                            }
+                                        },
+                                        .None => {},
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+                let matches = Vec.new<u64>()
+                let ni: u64 = 0u64
+                while ni < nodes.len() {
+                    let n = nodes[ni]
+                    let has_meta = vec_has_u64(meta_ids, n.robot_id)
+                    let matched = match id_opt {
+                        .Some(want) => n.robot_id == want && has_meta,
+                        .None => param_node_name_matches(n.name, target),
+                    }
+                    if matched {
+                        matches.push(ni)
+                    }
+                    ni += 1u64
+                }
+                if matches.len() > 1u64 {
+                    eprint("${red("error:")} ambiguous node name '${target}' (use a node id):\n")
+                    let mi: u64 = 0u64
+                    while mi < matches.len() {
+                        let n = nodes[matches[mi]]
+                        eprint("  ${n.name} id=${n.robot_id}\n")
+                        mi += 1u64
+                    }
+                    failed = true
+                } else if matches.len() == 1u64 {
+                    let n = nodes[matches[0]]
+                    let pfound = false
+                    let value = "".clone()
+                    let pi: u64 = 0u64
+                    while pi < n.params.len() {
+                        if n.params[pi].name == param_name {
+                            pfound = true
+                            value = n.params[pi].value.clone()
+                        }
+                        pi += 1u64
+                    }
+                    if !pfound {
+                        let label = if std.text.len(n.name) > 0u64 {
+                            n.name.clone()
+                        } else {
+                            "${n.robot_id}".clone()
+                        }
+                        eprint("${red("error:")} parameter '${param_name}' not found on node ${label}\n")
+                        failed = true
+                    } else {
+                        say("${value}\n")
+                        last_value = value
+                        target_id = n.robot_id
+                        have_baseline = true
+                    }
+                }
             } else {
-                let remain_ms = (deadline - now) / 1_000_000u64
-                if remain_ms == 0u64 {
-                    slice_ms = 1u64
-                } else if remain_ms < slice_ms {
-                    slice_ms = remain_ms
+                let draining_ev = true
+                while draining_ev && running {
+                    ebuf.clear()
+                    let got: Option<std.sys.DatagramInfo> = try {
+                        .Some(std.sys.Net.recv_from(ev_fd, mut ebuf, 2048u64)?)
+                    } catch {
+                        _ => .None,
+                    }
+                    match got {
+                        .None => draining_ev = false,
+                        .Some(info) => {
+                            if info.len >= 52u64 {
+                                let data = ebuf.view_of()[0u64..info.len]
+                                match decode_control_frame(data) {
+                                    .Some(meta) => {
+                                        if meta.sender_id == target_id
+                                            && meta.topic_id == topic_id_of_name(PARAM_EVENT_TOPIC)
+                                            && meta.schema_id == fnv1a64_str(PARAM_EVENT_SCHEMA_CANONICAL)
+                                        {
+                                            let payload = data[52u64..52u64 + meta.payload_len]
+                                            match decode_param_event(payload) {
+                                                .Some(ev) => {
+                                                    if ev.0 == param_name && ev.1 != last_value {
+                                                        say("${ev.1}\n")
+                                                        last_value = ev.1.clone()
+                                                        changes += 1u64
+                                                        if count > 0u64 && changes >= count {
+                                                            running = false
+                                                        }
+                                                    }
+                                                },
+                                                .None => {},
+                                            }
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            }
+                        },
+                    }
                 }
             }
         }
         if running {
-            let nodes = discover_nodes(slice_ms)
-            let id_count: u64 = 0u64
-            let id_idx: u64 = 0u64
-            let name_count: u64 = 0u64
-            let name_idx: u64 = 0u64
-            let ni: u64 = 0u64
-            while ni < nodes.len() {
-                let n = nodes[ni]
-                match id_opt {
-                    .Some(want) => {
-                        if n.robot_id == want {
-                            id_count += 1u64
-                            id_idx = ni
-                        }
-                    },
-                    .None => {
-                        if param_node_name_matches(n.name, target) {
-                            name_count += 1u64
-                            name_idx = ni
-                            if name_count > 1u64 {
-                                eprint("${red("error:")} ambiguous node name '${target}' (use a node id):\n")
-                                let nk: u64 = 0u64
-                                while nk < nodes.len() {
-                                    if param_node_name_matches(nodes[nk].name, target) {
-                                        eprint("  ${nodes[nk].name} id=${nodes[nk].robot_id}\n")
-                                    }
-                                    nk += 1u64
-                                }
-                                failed = true
-                            }
-                        }
-                    },
-                }
-                ni += 1u64
-            }
-            if !failed {
-                let found_idx: Option<u64> = if id_opt is .Some(_) {
-                    if id_count == 1u64 { .Some(id_idx) } else { .None }
-                } else {
-                    if name_count == 1u64 { .Some(name_idx) } else { .None }
-                };
-                match found_idx {
-                    .Some(idx) => {
-                        let n = nodes[idx]
-                        let pfound = false
-                        let value = ""
-                        let pi: u64 = 0u64
-                        while pi < n.params.len() {
-                            if n.params[pi].name == param_name {
-                                pfound = true
-                                value = n.params[pi].value.clone()
-                            }
-                            pi += 1u64
-                        }
-                        if !pfound {
-                            let label = if std.text.len(n.name) > 0u64 {
-                                n.name.clone()
-                            } else {
-                                "${n.robot_id}".clone()
-                            }
-                            eprint("${red("error:")} parameter '${param_name}' not found on node ${label}\n")
-                            failed = true
-                        } else if !have_baseline {
-                            say("${value}\n")
-                            last_value = value
-                            have_baseline = true
-                        } else if value != last_value {
-                            say("${value}\n")
-                            last_value = value
-                            changes += 1u64
-                            if count > 0u64 && changes >= count {
-                                running = false
-                            }
-                        }
-                    },
-                    .None => {},
-                }
-            }
+            std.time.sleep(std.time.millis(2))
         }
     }
+    let _ = send_beacon(ev_fd, 2u8, ev_port)
     if failed {
         return 1u8
     }

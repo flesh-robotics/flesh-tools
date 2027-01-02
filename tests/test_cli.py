@@ -217,6 +217,8 @@ def log_event(event, **extra):
 
 def on_term(signum, frame):
     log_event("term", signal=signum)
+    if os.environ.get("FAKE_IGNORE_TERM") == "1":
+        return
     raise SystemExit(0)
 
 signal.signal(signal.SIGTERM, on_term)
@@ -233,6 +235,18 @@ if spec.get("lines", True):
     sys.stdout.flush()
     sys.stderr.write("err:" + ENTRY + " tag=" + os.environ.get("NODE_TAG", "") + "\n")
     sys.stderr.flush()
+for line in spec.get("emit", []):
+    if line.startswith("err:"):
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+    else:
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+ready_line = spec.get("ready_line")
+if ready_line:
+    time.sleep(float(spec.get("ready_delay", 0.05)))
+    sys.stdout.write(ready_line + "\n")
+    sys.stdout.flush()
 delay = float(spec.get("delay", 0.0))
 end = time.monotonic() + delay
 while time.monotonic() < end:
@@ -275,6 +289,8 @@ def metadata_packet(
     action_activity=(),
     client_activity=(),
     action_clients=(),
+    action_goals=(),
+    action_client_activity=(),
 ) -> bytes:
     out = b"FLMD" + bytes([version, 0]) + struct.pack("<Q", robot_id)
     out += _discovery_str(name)
@@ -284,21 +300,21 @@ def metadata_packet(
         out += bytes([flags, lane_tag])
         out += struct.pack("<IQ", topic_id, schema_id)
         out += _discovery_str(topic_name)
-    if version in (2, 3, 4, 5, 6):
+    if version in (2, 3, 4, 5, 6, 7):
         out += struct.pack("<H", len(params))
         for param_name, type_tag, value in params:
             nb = param_name.encode("utf-8")
             vb = value.encode("utf-8")
             out += struct.pack("<H", len(nb)) + bytes([type_tag]) + struct.pack("<H", len(vb))
             out += nb + vb
-    if version in (3, 4, 5, 6):
+    if version in (3, 4, 5, 6, 7):
         out += struct.pack("<H", len(services))
         for service_name, service_id, schema_id, type_name in services:
             nb = service_name.encode("utf-8")
             tb = type_name.encode("utf-8")
             out += struct.pack("<IQHH", service_id, schema_id, len(nb), len(tb))
             out += nb + tb
-    if version in (4, 5, 6):
+    if version in (4, 5, 6, 7):
         out += struct.pack("<H", len(clients))
         for client_name, service_id, schema_id, type_name in clients:
             nb = client_name.encode("utf-8")
@@ -336,7 +352,7 @@ def metadata_packet(
                 out += struct.pack(
                     "<IQQQQ", service_id, schema_id, calls, retries, last_client_id
                 )
-    if version in (5, 6):
+    if version in (5, 6, 7):
         out += struct.pack("<H", len(actions))
         for action_name, action_id, schema_id, type_name in actions:
             nb = action_name.encode("utf-8")
@@ -368,13 +384,41 @@ def metadata_packet(
                 timeouts,
                 inflight,
             )
-    if version == 6:
+    if version in (6, 7):
         out += struct.pack("<H", len(action_clients))
         for action_name, action_id, schema_id, type_name in action_clients:
             nb = action_name.encode("utf-8")
             tb = type_name.encode("utf-8")
             out += struct.pack("<IQHH", action_id, schema_id, len(nb), len(tb))
             out += nb + tb
+    if version == 7:
+        out += struct.pack("<H", len(action_goals))
+        for action_id, schema_id, goal_id, client_id, status_tag, age_ms in action_goals:
+            out += struct.pack("<IQQQBQ", action_id, schema_id, goal_id, client_id, status_tag, age_ms)
+        out += struct.pack("<H", len(action_client_activity))
+        for (
+            action_id,
+            schema_id,
+            attempts,
+            successes,
+            failures,
+            timeouts,
+            inflight,
+            last_latency_us,
+            max_latency_us,
+        ) in action_client_activity:
+            out += struct.pack(
+                "<IQQQQQQQQ",
+                action_id,
+                schema_id,
+                attempts,
+                successes,
+                failures,
+                timeouts,
+                inflight,
+                last_latency_us,
+                max_latency_us,
+            )
     return out
 
 
@@ -469,6 +513,25 @@ def service_frame_packet(
     return bytes(header) + payload
 
 
+def send_fragmented_service_frame(
+    sock, robot_id, topic_id, schema_id, seq, body, message_id, addr
+):
+    if len(body) <= 60000:
+        sock.sendto(
+            service_frame_packet(robot_id, topic_id, schema_id, seq, body), addr
+        )
+        return
+    chunk = 60000 - 17
+    offset = 0
+    while offset < len(body):
+        part = body[offset : offset + chunk]
+        payload = b"\x7f" + struct.pack("<QII", message_id, offset, len(body)) + part
+        sock.sendto(
+            service_frame_packet(robot_id, topic_id, schema_id, seq, payload), addr
+        )
+        offset += len(part)
+
+
 def decode_service_frame_packet(data: bytes):
     if len(data) < 52 or data[:4] != b"FLSH" or data[4] != 1 or data[5] != 3 or data[6] != 4:
         return None
@@ -521,6 +584,86 @@ def push_varint(value: int) -> bytes:
             return bytes(out)
 
 
+class FakeParamEvents:
+    """Sends parameter-change event frames to watchers that beacon on discovery."""
+
+    def __init__(self, robot_id, events, delay=0.25):
+        self.robot_id = robot_id
+        self.events = list(events)
+        self.delay = delay
+        self.stop = threading.Event()
+        self.sources = set()
+        self.first_seen = None
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        self.sock.bind(("", 7401))
+        mreq = struct.pack(
+            "4s4s",
+            socket.inet_aton("239.255.77.77"),
+            socket.inet_aton("0.0.0.0"),
+        )
+        self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+        self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+        self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+        self.sock.setblocking(False)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _event_payload(self, name, value, version):
+        nb = name.encode("utf-8")
+        vb = value.encode("utf-8")
+        return (
+            push_varint(len(nb))
+            + nb
+            + push_varint(len(vb))
+            + vb
+            + push_varint(version)
+        )
+
+    def _run(self):
+        topic_id = fnv1a64("flesh/parameter_event") & 0xFFFFFFFF
+        schema_id = fnv1a64("flesh.ParameterEvent{name:str;value:str;version:u64;}")
+        next_send = 0.0
+        while not self.stop.is_set():
+            while True:
+                try:
+                    data, addr = self.sock.recvfrom(8192)
+                except OSError:
+                    break
+                if len(data) >= 18 and data[:4] == b"FLBE" and data[4] == 1 and data[5] == 1:
+                    self.sources.add(addr)
+                    if self.first_seen is None:
+                        self.first_seen = time.monotonic()
+            now = time.monotonic()
+            if (
+                self.sources
+                and self.first_seen is not None
+                and now - self.first_seen >= self.delay
+                and now >= next_send
+            ):
+                payload = self._event_payload(*self.events[0])
+                frame = control_frame_packet(
+                    self.robot_id, topic_id, schema_id, 1, lane_tag=2, payload=payload
+                )
+                for addr in list(self.sources):
+                    try:
+                        self.sock.sendto(frame, addr)
+                    except OSError:
+                        pass
+                next_send = now + 0.05
+            time.sleep(0.01)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop.set()
+        self.thread.join(timeout=2)
+        self.sock.close()
+
+
 class FakeServiceResponder:
     def __init__(self, robot_id: int, handler):
         self.robot_id = robot_id
@@ -533,7 +676,32 @@ class FakeServiceResponder:
         self.sock.settimeout(0.05)
         self.thread = threading.Thread(target=self._run, daemon=True)
 
+    def _send_body(self, topic_id, schema_id, seq, addr, body, message_id):
+        if len(body) <= 60000:
+            try:
+                self.sock.sendto(
+                    service_frame_packet(self.robot_id, topic_id, schema_id, seq, body),
+                    addr,
+                )
+            except OSError:
+                pass
+            return
+        chunk = 60000 - 17
+        offset = 0
+        while offset < len(body):
+            part = body[offset : offset + chunk]
+            payload = b"\x7f" + struct.pack("<QII", message_id, offset, len(body)) + part
+            try:
+                self.sock.sendto(
+                    service_frame_packet(self.robot_id, topic_id, schema_id, seq, payload),
+                    addr,
+                )
+            except OSError:
+                pass
+            offset += len(part)
+
     def _run(self):
+        fragments = {}
         while not self.stop.is_set():
             try:
                 data, addr = self.sock.recvfrom(65535)
@@ -544,7 +712,29 @@ class FakeServiceResponder:
             parsed = decode_service_frame_packet(data)
             if parsed is None:
                 continue
-            _sender, topic_id, schema_id, seq, payload = parsed
+            sender, topic_id, schema_id, seq, payload = parsed
+            if not payload:
+                continue
+            if payload[0] == 0x7F:
+                if len(payload) < 17:
+                    continue
+                message_id, offset, total = struct.unpack_from("<QII", payload, 1)
+                key = (sender, topic_id, schema_id, seq, message_id)
+                state = fragments.get(key)
+                if state is None or state[0] != total:
+                    state = (total, bytearray(total))
+                    fragments[key] = state
+                state[1][offset : offset + len(payload) - 17] = payload[17:]
+                # Count chunks by checking a sparse chunk bitmap.
+                if not hasattr(self, "_fragments_bits"):
+                    self._fragments_bits = {}
+                bits = self._fragments_bits.setdefault(key, set())
+                bits.add(offset // (60000 - 17))
+                total_chunks = (total + (60000 - 17) - 1) // (60000 - 17)
+                if len(bits) != total_chunks:
+                    continue
+                payload = bytes(state[1])
+                self._fragments_bits.pop(key, None)
             if not payload or payload[0] != 1:
                 continue
             req = payload[1:]
@@ -552,17 +742,8 @@ class FakeServiceResponder:
             response = self.handler(req)
             if response is None:
                 continue
-            packet = service_frame_packet(
-                self.robot_id,
-                topic_id,
-                schema_id,
-                seq,
-                b"\x02" + response,
-            )
-            try:
-                self.sock.sendto(packet, addr)
-            except OSError:
-                pass
+            body = b"\x02" + response
+            self._send_body(topic_id, schema_id, seq, addr, body, seq)
 
     def __enter__(self):
         self.thread.start()
@@ -595,6 +776,7 @@ class FakeActionServer:
         self.wait_cancel = wait_cancel
         self.saw_cancel = False
         self.saw_goal = False
+        self.saw_admin_cancel = []
         self.stop = threading.Event()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         self.sock.bind(("0.0.0.0", 0))
@@ -653,6 +835,8 @@ class FakeActionServer:
                     seq,
                     b"\x04\x02" + push_varint(0),
                 )
+            elif tag == 6:
+                self.saw_admin_cancel.append(seq)
 
     def __enter__(self):
         self.thread.start()
@@ -736,6 +920,89 @@ class FakeTopicNode:
                     except OSError:
                         pass
             self.stop.wait(0.03)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.stop.set()
+        self.thread.join(timeout=2)
+        self.sock.close()
+
+
+TENSOR_SCHEMA = fnv1a64("flesh.Tensor.v1")
+
+
+def tensor_frame(topic, sender_id, seq, dtype_tag, shape, data):
+    tid = fnv1a64(topic) & 0xFFFFFFFF
+    meta = bytes([dtype_tag, len(shape)]) + b"".join(struct.pack("<Q", d) for d in shape)
+    payload = struct.pack("<I", len(meta)) + meta + data
+    header = bytearray(52)
+    header[0:4] = b"FLSH"
+    header[4] = 1
+    header[5] = 2
+    header[6] = 3
+    struct.pack_into("<Q", header, 8, sender_id)
+    struct.pack_into("<I", header, 16, tid)
+    struct.pack_into("<Q", header, 20, TENSOR_SCHEMA)
+    struct.pack_into("<Q", header, 28, seq)
+    struct.pack_into("<Q", header, 36, time.time_ns())
+    struct.pack_into("<I", header, 44, len(payload))
+    crc = zlib.crc32(bytes(header[5:48]) + payload) & 0xFFFFFFFF
+    struct.pack_into("<I", header, 48, crc)
+    return bytes(header) + payload
+
+
+class FakeTensorPublisher:
+    """Watches echo beacons and sends one tensor frame to the advertised TCP port."""
+
+    def __init__(self, topic_name, shape, values, dtype_tag=1):
+        self.topic_name = topic_name
+        self.shape = shape
+        self.values = values
+        self.dtype_tag = dtype_tag
+        self.stop = threading.Event()
+        self.sent = False
+        self.error = None
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        self.sock.bind(("", 7401))
+        mreq = struct.pack(
+            "4s4s",
+            socket.inet_aton("239.255.77.77"),
+            socket.inet_aton("0.0.0.0"),
+        )
+        self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+        self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 1)
+        self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+        self.sock.setblocking(False)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        while not self.stop.is_set() and not self.sent:
+            try:
+                data, addr = self.sock.recvfrom(8192)
+            except OSError:
+                time.sleep(0.005)
+                continue
+            if len(data) >= 18 and data[:4] == b"FLBE" and data[4] == 1 and data[5] == 1:
+                bulk = struct.unpack_from("<H", data, 16)[0]
+                if not bulk:
+                    continue
+                data_bytes = struct.pack("<" + "f" * len(self.values), *self.values)
+                frame = tensor_frame(
+                    self.topic_name, 321, 7, self.dtype_tag, self.shape, data_bytes
+                )
+                try:
+                    conn = socket.create_connection(("127.0.0.1", bulk), timeout=1.0)
+                    conn.sendall(frame)
+                    conn.close()
+                    self.sent = True
+                except OSError as exc:
+                    self.error = str(exc)
 
     def __enter__(self):
         self.thread.start()
@@ -905,6 +1172,81 @@ class CliTests(unittest.TestCase):
         self.assertEqual(bad.returncode, 2)
         self.assertIn("unknown shell", bad.stderr)
 
+    def test_shell_completion_scripts_execute_in_shells(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            os.symlink(FLESH, bin_dir / "flesh")
+            shell_env = os.environ.copy()
+            shell_env["PATH"] = str(bin_dir) + os.pathsep + shell_env.get("PATH", "")
+            shell_env["XDG_RUNTIME_DIR"] = str(root / "runtime")
+
+            bash = shutil.which("bash")
+            self.assertIsNotNone(bash)
+            bash_script = root / "flesh.bash"
+            bash_script.write_text(run_cli(["completion", "bash"]).stdout)
+            bash_cmd = (
+                f"source {shlex.quote(str(bash_script))}; "
+                "COMP_WORDS=(flesh param ''); COMP_CWORD=2; _flesh_complete; "
+                "printf '%s\n' \"${COMPREPLY[@]}\""
+            )
+            out = subprocess.run(
+                [bash, "-c", bash_cmd],
+                env=shell_env,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10,
+            )
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("get", out.stdout.splitlines())
+            self.assertIn("watch", out.stdout.splitlines())
+
+            zsh = shutil.which("zsh")
+            if zsh:
+                zsh_script = root / "flesh.zsh"
+                zsh_script.write_text(run_cli(["completion", "zsh"]).stdout)
+                zsh_cmd = (
+                    "compdef() { :; }; "
+                    "compadd() { while (( $# )); do "
+                    "if [[ \"$1\" == \"--\" ]]; then shift; break; fi; shift; done; "
+                    "print -rl -- \"$@\"; }; "
+                    f"source {shlex.quote(str(zsh_script))}; "
+                    "words=(flesh param ''); _flesh_complete"
+                )
+                out = subprocess.run(
+                    [zsh, "-fc", zsh_cmd],
+                    env=shell_env,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=10,
+                )
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn("get", out.stdout.splitlines())
+                self.assertIn("set", out.stdout.splitlines())
+
+            fish = shutil.which("fish")
+            if fish:
+                fish_script = root / "flesh.fish"
+                fish_script.write_text(run_cli(["completion", "fish"]).stdout)
+                fish_cmd = (
+                    f"source {shlex.quote(str(fish_script))}; "
+                    "complete -C 'flesh param '"
+                )
+                out = subprocess.run(
+                    [fish, "-c", fish_cmd],
+                    env=shell_env,
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=10,
+                )
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn("get", out.stdout)
+                self.assertIn("watch", out.stdout)
+
     def test_top_level_completion_candidates(self):
         out = run_cli(["__complete", ""], cwd=self.ws)
         self.assertEqual(out.returncode, 0, out.stderr)
@@ -967,6 +1309,55 @@ class CliTests(unittest.TestCase):
         )
         self.assertEqual(missing_node.returncode, 1)
         self.assertIn("node", missing_node.stderr)
+
+    def test_malformed_metadata_and_json_are_rejected_safely(self):
+        valid = metadata_packet(4242, "fuzz_node", [("rate_hz", 2, "10")])
+        malformed = [
+            b"FLMD",
+            valid[:8],
+            valid[:-1],
+            valid + b"junk",
+            b"FLMD" + bytes([0, 0]) + valid[6:],
+            b"FLMD" + bytes([8, 0]) + valid[6:],
+            b"FLMD" + bytes([255, 0]) + valid[6:],
+            b"FLMD" + bytes([7, 0]) + valid[6:],
+            b"not-a-metadata-packet",
+            b"\x00" * 64,
+            b"FLMD" + bytes(range(32)),
+        ]
+        with FakeDiscovery(malformed + [beacon_packet(4242), valid]):
+            nodes = run_cli(["node", "list", "--timeout-ms", "300"], cwd=self.ws)
+        self.assertEqual(nodes.returncode, 0, nodes.stderr)
+        self.assertIn("fuzz_node", nodes.stdout)
+
+        bad_tensors = [
+            "",
+            "{",
+            "[]",
+            '{"shape":[2],"data":[1]}',
+            '{"dtype":"nope","shape":[1]}',
+            '{"shape":[-1]}',
+            '{"shape":[1,2,3,4,5]}',
+            '{"dtype":"i8","shape":[1],"data":[999]}',
+            '{"dtype":"f32","shape":[2],"data":"bad"}',
+        ]
+        for payload in bad_tensors:
+            out = run_cli(
+                [
+                    "topic",
+                    "pub",
+                    "camera",
+                    "Tensor",
+                    payload,
+                    "--count",
+                    "1",
+                    "--peer",
+                    "127.0.0.1:1",
+                ],
+                cwd=self.ws,
+            )
+            self.assertEqual(out.returncode, 1, (payload, out.stdout, out.stderr))
+            self.assertNotIn("Traceback", out.stderr)
 
     def test_param_commands_accept_v1_metadata_without_params(self):
         packets = [
@@ -2273,6 +2664,219 @@ class CliTests(unittest.TestCase):
         terms3 = {e["entry"] for e in events3 if e["event"] == "term"}
         self.assertIn("app.listener.main", terms3)
 
+    def test_launch_v2_conditions_hooks_readiness_logs_policies_and_shutdown(self):
+        target, app, under, blood_log, env = self._launch_fixture()
+        # Richer boolean condition expressions on node and include enabled.
+        (app / "launch" / "cond.yaml").write_text(
+            "arguments:\n"
+            "  mode: sim\n"
+            "  extra: false\n"
+            "nodes:\n"
+            "  - name: talker\n"
+            "    package: app\n"
+            "    executable: talker\n"
+            "    enabled: \"${mode} == sim and not ${extra}\"\n"
+            "  - name: listener\n"
+            "    package: app\n"
+            "    executable: listener\n"
+        )
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} launch app cond --arg mode=sim --arg extra=false
+        """
+        out = self.run_shell(script, cwd=target, env=env)
+        self.assertEqual(out.returncode, 0, (out.stdout, out.stderr))
+        events = read_blood_log(self.ws / "launch-events.log")
+        entries = {e["entry"] for e in events if e["event"] == "start"}
+        self.assertEqual(entries, {"app.talker.main", "app.listener.main"})
+
+        (self.ws / "launch-events.log").unlink()
+        out = self.run_shell(
+            script.replace("--arg extra=false", "--arg extra=true"), cwd=target, env=env
+        )
+        self.assertEqual(out.returncode, 0, (out.stdout, out.stderr))
+        events = read_blood_log(self.ws / "launch-events.log")
+        entries = {e["entry"] for e in events if e["event"] == "start"}
+        self.assertEqual(entries, {"app.listener.main"})
+
+        # Conditional include with false condition skips a missing file.
+        (app / "launch" / "condinc.yaml").write_text(
+            "arguments:\n"
+            "  use_extra: false\n"
+            "include:\n"
+            "  - file: missing_include\n"
+            "    enabled: \"${use_extra} == true\"\n"
+            "nodes:\n"
+            "  - package: app\n"
+            "    executable: listener\n"
+        )
+        out = self.run_shell(
+            f"set -eu; {q(FLESH)} workspace add {q(str(under))} >/dev/null; cd {q(str(target))}; {q(FLESH)} launch app condinc",
+            cwd=target,
+            env=env,
+        )
+        self.assertEqual(out.returncode, 0, (out.stdout, out.stderr))
+
+        # Readiness hook, lifecycle hooks, log level and log file redirection.
+        (self.ws / "launch-events.log").unlink()
+        hook_log = self.ws / "hooks.log"
+        app_log = app / "logs" / "talker.log"
+        (app / "launch" / "hooks.yaml").write_text(
+            """nodes:
+  - name: talker
+    package: app
+    executable: talker
+    readiness:
+      log: READY-MARK
+      timeout_ms: 1000
+    log_level: warn
+    log_file: logs/talker.log
+    log_console: false
+    hooks:
+      on_start: 'echo start:$FLESH_EVENT:$FLESH_NODE >> "$HOOK_LOG"'
+      on_ready: 'echo ready:$FLESH_EVENT:$FLESH_NODE >> "$HOOK_LOG"'
+      on_exit: 'echo exit:$FLESH_EVENT:$FLESH_NODE:$FLESH_EXIT_CODE >> "$HOOK_LOG"'
+"""
+        )
+        env_hooks = dict(env)
+        env_hooks["HOOK_LOG"] = str(hook_log)
+        cfg = self.ws / "launch-hooks.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "app.talker.main": {
+                        "delay": 0.3,
+                        "lines": False,
+                        "ready_line": "READY-MARK",
+                        "emit": ["debug: hidden-dbg", "warn: shown-warn", "error: shown-err"],
+                    }
+                }
+            )
+        )
+        env_hooks["FAKE_LAUNCH_CONFIG"] = str(cfg)
+        out = self.run_shell(
+            f"set -eu; {q(FLESH)} workspace add {q(str(under))} >/dev/null; cd {q(str(target))}; {q(FLESH)} launch app hooks",
+            cwd=target,
+            env=env_hooks,
+        )
+        self.assertEqual(out.returncode, 0, (out.stdout, out.stderr))
+        self.assertIn("[talker] ready", out.stdout)
+        self.assertNotIn("ready", out.stderr)
+        self.assertNotIn("hidden-dbg", out.stdout)
+        hooks_text = hook_log.read_text()
+        self.assertIn("start:on_start:talker", hooks_text)
+        self.assertIn("ready:on_ready:talker", hooks_text)
+        self.assertIn("exit:on_exit:talker:0", hooks_text)
+        self.assertTrue(app_log.exists(), out.stderr)
+        log_text = app_log.read_text()
+        self.assertIn("[talker] warn: shown-warn", log_text)
+        self.assertIn("[talker] error: shown-err", log_text)
+        self.assertNotIn("hidden-dbg", log_text)
+        self.assertFalse(any("hidden-dbg" in line for line in out.stdout.splitlines()))
+
+        # Readiness timeout stops the launch with a failure.
+        (app / "launch" / "readytimeout.yaml").write_text(
+            "nodes:\n"
+            "  - name: talker\n"
+            "    package: app\n"
+            "    executable: talker\n"
+            "    readiness:\n"
+            "      log: NEVER-COMES\n"
+            "      timeout_ms: 80\n"
+            "    env:\n"
+            "      FAKE_IGNORE_TERM: \"1\"\n"
+            "    shutdown_timeout_ms: 60\n"
+        )
+        cfg_rt = self.ws / "launch-readytimeout.json"
+        cfg_rt.write_text(json.dumps({"app.talker.main": {"delay": 30.0, "lines": False}}))
+        env_rt = dict(env)
+        env_rt["FAKE_LAUNCH_CONFIG"] = str(cfg_rt)
+        out = self.run_shell(
+            f"set -eu; {q(FLESH)} workspace add {q(str(under))} >/dev/null; cd {q(str(target))}; {q(FLESH)} launch app readytimeout",
+            cwd=target,
+            env=env_rt,
+        )
+        self.assertEqual(out.returncode, 1, (out.stdout, out.stderr))
+        self.assertIn("readiness timeout", out.stdout)
+
+        # Per-exit respawn policy: success respawns, failure does not.
+        (self.ws / "launch-events.log").unlink()
+        (app / "launch" / "respawnon.yaml").write_text(
+            "nodes:\n"
+            "  - name: talker\n"
+            "    package: app\n"
+            "    executable: talker\n"
+            "    respawn: true\n"
+            "    respawn_max: 1\n"
+            "    respawn_on: success\n"
+            "    respawn_delay_ms: 10\n"
+        )
+        cfg_ok = self.ws / "launch-respawnon.json"
+        cfg_ok.write_text(json.dumps({"app.talker.main": {"delay": 0.01, "code": 0}}))
+        env_ok = dict(env)
+        env_ok["FAKE_LAUNCH_CONFIG"] = str(cfg_ok)
+        out = self.run_shell(
+            f"set -eu; {q(FLESH)} workspace add {q(str(under))} >/dev/null; cd {q(str(target))}; {q(FLESH)} launch app respawnon",
+            cwd=target,
+            env=env_ok,
+        )
+        self.assertEqual(out.returncode, 0, (out.stdout, out.stderr))
+        starts = [e for e in read_blood_log(self.ws / "launch-events.log") if e["event"] == "start"]
+        self.assertEqual(len(starts), 2)
+        (self.ws / "launch-events.log").unlink()
+        cfg_fail = self.ws / "launch-respawnon-fail.json"
+        cfg_fail.write_text(json.dumps({"app.talker.main": {"delay": 0.01, "code": 2}}))
+        env_fail = dict(env)
+        env_fail["FAKE_LAUNCH_CONFIG"] = str(cfg_fail)
+        out = self.run_shell(
+            f"set -eu; {q(FLESH)} workspace add {q(str(under))} >/dev/null; cd {q(str(target))}; {q(FLESH)} launch app respawnon",
+            cwd=target,
+            env=env_fail,
+        )
+        self.assertEqual(out.returncode, 1, (out.stdout, out.stderr))
+        starts = [e for e in read_blood_log(self.ws / "launch-events.log") if e["event"] == "start"]
+        self.assertEqual(len(starts), 1)
+
+        # Graceful shutdown window kills a TERM-ignoring node promptly.
+        (app / "launch" / "shutdownwin.yaml").write_text(
+            "shutdown_timeout_ms: 80\n"
+            "nodes:\n"
+            "  - name: talker\n"
+            "    package: app\n"
+            "    executable: talker\n"
+            "    env:\n"
+            "      FAKE_IGNORE_TERM: \"1\"\n"
+        )
+        cfg_sw = self.ws / "launch-shutdownwin.json"
+        cfg_sw.write_text(json.dumps({"app.talker.main": {"delay": 30.0, "lines": False}}))
+        env_sw = dict(env)
+        env_sw["FAKE_LAUNCH_CONFIG"] = str(cfg_sw)
+        run_env = self.shell_env()
+        run_env.update(env_sw)
+        proc = subprocess.Popen(
+            [FLESH, "launch", "app", "shutdownwin"],
+            cwd=target,
+            env=run_env,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            time.sleep(0.25)
+            t0 = time.monotonic()
+            proc.send_signal(signal.SIGINT)
+            stdout, stderr = proc.communicate(timeout=1.5)
+            dt = time.monotonic() - t0
+            self.assertEqual(proc.returncode, 130, (stdout, stderr))
+            self.assertLess(dt, 1.0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
     def test_launch_completion_candidates(self):
         app = self.ws / "demo"
         (app / "launch").mkdir()
@@ -2735,6 +3339,168 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(out.stdout, "")
                 self.assertGreaterEqual(len(responder.calls), 1)
 
+    def test_service_call_fragments_large_payloads(self):
+        svc_dir = self.ws / "demo" / "services"
+        svc_dir.mkdir()
+        (svc_dir / "Big.srv").write_text("string data\n---\nstring data\n")
+        service_name = "big_echo"
+        service_id = fnv1a64(service_name) & 0xFFFFFFFF
+        schema = fnv1a64("demo.Big{request:data:str;response:data:str;}")
+        big = "x" * 70000
+
+        def handler(req):
+            n = read_varint(req, 0)[0]
+            got = req[read_varint(req, 0)[1] :][:n].decode("utf-8")
+            assert got == big
+            encoded = big.encode("utf-8")
+            return push_varint(len(encoded)) + encoded
+
+        with FakeServiceResponder(9310, handler) as responder:
+            packets = [
+                beacon_packet(9310, responder.port, responder.port + 1),
+                metadata_packet(
+                    9310,
+                    "big_node",
+                    version=6,
+                    services=[(service_name, service_id, schema, "demo.Big")],
+                ),
+            ]
+            with FakeDiscovery(packets):
+                out = run_cli(
+                    [
+                        "service",
+                        "call",
+                        service_name,
+                        "demo.Big",
+                        json.dumps({"data": big}),
+                        "--timeout-ms",
+                        "4000",
+                    ],
+                    cwd=self.ws,
+                )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("data:", out.stdout)
+        self.assertIn("x" * 1000, out.stdout)
+        self.assertEqual(len(responder.calls), 1)
+        self.assertGreater(len(responder.calls[0][3]), 70000)
+
+    def test_action_call_fragments_goal_feedback_and_result(self):
+        act_dir = self.ws / "demo" / "actions"
+        act_dir.mkdir()
+        (act_dir / "Big.action").write_text("string data\n---\nstring data\n---\nstring data\n")
+        action_name = "big_action"
+        action_id = fnv1a64(action_name) & 0xFFFFFFFF
+        action_schema = fnv1a64(
+            "demo.Big{goal:data:str;result:data:str;feedback:data:str;}"
+        )
+        feedback_schema = fnv1a64("demo.BigFeedback{data:str;}")
+        big = "z" * 70000
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        sock.bind(("0.0.0.0", 0))
+        port = sock.getsockname()[1]
+        sock.settimeout(0.05)
+        stop = threading.Event()
+        seen = {"goal": None, "feedback": False, "result": False}
+
+        def encode_str(text):
+            raw = text.encode("utf-8")
+            return push_varint(len(raw)) + raw
+
+        def decode_str(data):
+            n, pos = read_varint(data, 0)
+            return data[pos : pos + n].decode("utf-8")
+
+        def run_server():
+            fragments = {}
+            while not stop.is_set():
+                try:
+                    data, addr = sock.recvfrom(65535)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                parsed = decode_service_frame_packet(data)
+                if parsed is None:
+                    continue
+                sender, topic_id, schema_id, seq, payload = parsed
+                if not payload:
+                    continue
+                if payload[0] == 0x7F:
+                    msg_id, offset, total = struct.unpack_from("<QII", payload, 1)
+                    key = (sender, topic_id, schema_id, seq, msg_id)
+                    if key not in fragments:
+                        fragments[key] = [bytearray(total), set()]
+                    state = fragments[key]
+                    state[0][offset : offset + len(payload) - 17] = payload[17:]
+                    state[1].add(offset // (60000 - 17))
+                    total_chunks = (total + (60000 - 17) - 1) // (60000 - 17)
+                    if len(state[1]) != total_chunks:
+                        continue
+                    payload = bytes(state[0])
+                    fragments.pop(key, None)
+                if len(payload) < 2 or payload[0] != 1:
+                    continue
+                req = payload[1:]
+                seen["goal"] = decode_str(req)
+                send_fragmented_service_frame(
+                    sock,
+                    9410,
+                    topic_id,
+                    feedback_schema,
+                    seq,
+                    b"\x03" + encode_str(big),
+                    11,
+                    addr,
+                )
+                seen["feedback"] = True
+                send_fragmented_service_frame(
+                    sock,
+                    9410,
+                    topic_id,
+                    action_schema,
+                    seq,
+                    b"\x04\x01" + encode_str(big),
+                    12,
+                    addr,
+                )
+                seen["result"] = True
+
+        thread = threading.Thread(target=run_server, daemon=True)
+        thread.start()
+        try:
+            packets = [
+                beacon_packet(9410, port, port + 1),
+                metadata_packet(
+                    9410,
+                    "big_action_node",
+                    version=6,
+                    actions=[(action_name, action_id, action_schema, "demo.Big")],
+                ),
+            ]
+            with FakeDiscovery(packets):
+                out = run_cli(
+                    [
+                        "action",
+                        "call",
+                        action_name,
+                        "demo.Big",
+                        json.dumps({"data": big}),
+                        "--timeout-ms",
+                        "4000",
+                    ],
+                    cwd=self.ws,
+                )
+        finally:
+            stop.set()
+            sock.close()
+            thread.join(timeout=2)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(seen["goal"], big)
+        self.assertTrue(seen["feedback"] and seen["result"])
+        self.assertIn("status: Succeeded", out.stdout)
+        self.assertIn("feedback:", out.stdout)
+        self.assertIn("z" * 1000, out.stdout)
+
     def test_param_set_calls_node_parameter_service(self):
         runtime = self.ws / "runtime"
         runtime.mkdir()
@@ -2884,7 +3650,7 @@ class CliTests(unittest.TestCase):
             metadata_packet(9191, "watch_node", [("rate_hz", 2, "25")]),
         ]
         env = {"XDG_RUNTIME_DIR": str(runtime)}
-        with FakeDiscovery(first, later_packets=second, switch_after=0.45):
+        with FakeDiscovery(first), FakeParamEvents(9191, [("rate_hz", "25", 11)]):
             out = run_cli(
                 ["param", "watch", "watch_node", "rate_hz", "--count", "1", "--timeout-ms", "3000"],
                 cwd=self.ws,
@@ -2892,6 +3658,7 @@ class CliTests(unittest.TestCase):
             )
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.splitlines(), ["10", "25"])
+
 
         with FakeDiscovery(first):
             timed = run_cli(
@@ -3219,16 +3986,20 @@ class CliTests(unittest.TestCase):
                 metadata_packet(
                     501,
                     "action_server",
-                    version=6,
+                    version=7,
                     actions=[("countdown", action_id, action_schema, "demo.Countdown")],
                     action_activity=[(action_id, action_schema, 4, 6, 2, 502)],
+                    action_goals=[(action_id, action_schema, 9001, 502, 1, 123)],
                 ),
                 beacon_packet(502, 18411, 18412),
                 metadata_packet(
                     502,
                     "action_client",
-                    version=6,
+                    version=7,
                     action_clients=[("countdown", action_id, action_schema, "demo.Countdown")],
+                    action_client_activity=[
+                        (action_id, action_schema, 5, 4, 1, 1, 0, 250, 900)
+                    ],
                 ),
             ]
             with FakeDiscovery(packets):
@@ -3242,9 +4013,10 @@ class CliTests(unittest.TestCase):
                 self.assertIn("CLIENTS", listed.stdout)
                 self.assertIn("GOALS", listed.stdout)
                 self.assertIn("FEEDBACKS", listed.stdout)
+                self.assertIn("ACTIVE", listed.stdout)
                 self.assertRegex(
                     listed.stdout,
-                    r"countdown\s+demo\.Countdown\s+0x[0-9a-f]+\s+1\s+1\s+4\s+6\s+2",
+                    r"countdown\s+demo\.Countdown\s+0x[0-9a-f]+\s+1\s+1\s+1\s+4\s+6\s+2",
                 )
 
                 info = run_cli(
@@ -3259,6 +4031,13 @@ class CliTests(unittest.TestCase):
                 self.assertIn("last_client=action_client (id=502)", info.stdout)
                 self.assertIn("Clients:", info.stdout)
                 self.assertIn("action_client", info.stdout)
+                self.assertIn("Active goals:", info.stdout)
+                self.assertIn("goal=9001", info.stdout)
+                self.assertIn("status=running", info.stdout)
+                self.assertIn("age=123ms", info.stdout)
+                self.assertIn("attempts=5", info.stdout)
+                self.assertIn("last_us=250", info.stdout)
+                self.assertIn("max_us=900", info.stdout)
 
                 called = run_cli(
                     [
@@ -3301,13 +4080,33 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(cancelled.returncode, 0, cancelled.stderr)
                 self.assertIn("status: Succeeded", cancelled.stdout)
 
+                cancel_out = run_cli(
+                    ["action", "cancel", "countdown", "9001", "--timeout-ms", "500"],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(cancel_out.returncode, 0, cancel_out.stderr)
+                self.assertIn("cancel requested", cancel_out.stdout)
+                deadline = time.monotonic() + 1.0
+                while not server.saw_admin_cancel and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIn(9001, server.saw_admin_cancel)
+
+                missing_goal = run_cli(
+                    ["action", "cancel", "countdown", "9999", "--timeout-ms", "500"],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(missing_goal.returncode, 1)
+                self.assertIn("active goal", missing_goal.stderr)
+
                 top = run_cli(
                     ["__complete", "action", ""],
                     cwd=self.ws,
                     env={"XDG_RUNTIME_DIR": str(runtime)},
                 )
                 self.assertEqual(top.returncode, 0, top.stderr)
-                for sub in ("list", "info", "call", "help"):
+                for sub in ("list", "info", "call", "cancel", "help"):
                     self.assertIn(sub, top.stdout.splitlines())
                 active = run_cli(
                     ["__complete", "action", "info", ""],
@@ -3447,11 +4246,103 @@ class CliTests(unittest.TestCase):
             + '    let cam = node.advertise_tensor("camera")\n'
             + '}\n'
         )
-        for sub in ("echo", "hz"):
-            out = run_cli([ "topic", sub, "camera", "--timeout-ms", "50" ], cwd=self.ws)
-            self.assertEqual(out.returncode, 1, out.stderr)
-            self.assertIn("bulk tensor topic", out.stderr)
-            self.assertIn("control-plane", out.stderr)
+        hz = run_cli(["topic", "hz", "camera", "--timeout-ms", "50"], cwd=self.ws)
+        self.assertEqual(hz.returncode, 1, hz.stderr)
+        self.assertIn("bulk tensor topic", hz.stderr)
+        self.assertIn("topic echo", hz.stderr)
+        # Tensor echo auto-detects bulk topics and waits for a tensor frame.
+        echo = run_cli(["topic", "echo", "camera", "--timeout-ms", "50"], cwd=self.ws)
+        self.assertEqual(echo.returncode, 1, echo.stderr)
+        self.assertIn("timeout waiting for tensor topic", echo.stderr)
+
+    def test_tensor_publish_and_echo_round_trip(self):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("0.0.0.0", 0))
+        listener.listen(1)
+        listener.settimeout(3.0)
+        port = listener.getsockname()[1]
+        got = {}
+
+        def accept_one():
+            try:
+                conn, _ = listener.accept()
+                conn.settimeout(2.0)
+                data = b""
+                while len(data) < 52:
+                    chunk = conn.recv(52 - len(data))
+                    if not chunk:
+                        break
+                    data += chunk
+                if len(data) == 52:
+                    plen = struct.unpack_from("<I", data, 44)[0]
+                    while len(data) < 52 + plen:
+                        chunk = conn.recv(52 + plen - len(data))
+                        if not chunk:
+                            break
+                        data += chunk
+                got["frame"] = data
+                conn.close()
+            except OSError as exc:
+                got["error"] = str(exc)
+            finally:
+                listener.close()
+
+        thread = threading.Thread(target=accept_one, daemon=True)
+        thread.start()
+        with FakeDiscovery([beacon_packet(555, 18001, port)]):
+            pub = run_cli(
+                [
+                    "topic",
+                    "pub",
+                    "camera",
+                    "Tensor",
+                    '{"dtype":"f32","shape":[2,2],"data":[1,2,3,4]}',
+                    "--count",
+                    "1",
+                    "--rate",
+                    "100",
+                ],
+                cwd=self.ws,
+            )
+        thread.join(timeout=3)
+        self.assertEqual(pub.returncode, 0, pub.stderr)
+        self.assertIn("published 1 tensor", pub.stdout)
+        frame = got.get("frame", b"")
+        self.assertEqual(len(frame), 52 + 4 + 2 + 16 + 16, got)
+        self.assertEqual(frame[5], 2)
+        self.assertEqual(frame[6], 3)
+        plen = struct.unpack_from("<I", frame, 44)[0]
+        self.assertEqual(plen, 4 + 18 + 16)
+        values = struct.unpack_from("<ffff", frame, 52 + 4 + 18)
+        self.assertEqual(values, (1.0, 2.0, 3.0, 4.0))
+
+        bad = run_cli(
+            [
+                "topic",
+                "pub",
+                "camera",
+                "Tensor",
+                '{"dtype":"f32","shape":[2,2],"data":[1,2]}',
+                "--count",
+                "1",
+            ],
+            cwd=self.ws,
+        )
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("elements", bad.stderr)
+
+        with FakeTensorPublisher("camera", [2, 2], [1.5, 2.5, 3.5, 4.5]):
+            echo = run_cli(
+                ["topic", "echo", "camera", "--tensor", "--count", "1", "--timeout-ms", "3000"],
+                cwd=self.ws,
+            )
+        self.assertEqual(echo.returncode, 0, echo.stderr)
+        self.assertIn("tensor: camera", echo.stdout)
+        self.assertIn("dtype: f32", echo.stdout)
+        self.assertIn("shape: [2, 2]", echo.stdout)
+        self.assertIn("numel: 4", echo.stdout)
+        self.assertIn("data: [1.5, 2.5, 3.5, 4.5]", echo.stdout)
 
     def test_topic_info_completion_avoids_metadata_fallback_duplicates(self):
         runtime = self.ws / "runtime"

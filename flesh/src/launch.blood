@@ -47,6 +47,17 @@ priv struct LaunchNodeSpec {
     respawn_max_delay_ns: u64,
     enabled: bool,
     on_exit: u8,
+    hooks: Vec<LaunchHook>,
+    readiness_log: str,
+    readiness_timeout_ns: u64,
+    readiness_delay_ns: u64,
+    log_level: u8,
+    log_file: str,
+    log_console: bool,
+    respawn_mode: u8,
+    respawn_codes: Vec<u64>,
+    shutdown_timeout_ns: u64,
+    shutdown_timeout_set: bool,
 }
 
 priv struct LaunchSpec {
@@ -374,6 +385,17 @@ priv fn parse_launch_node(
     let have_respawn_max_delay = false
     let enabled = true
     let on_exit: u8 = 0u8
+    let hooks = Vec.new<LaunchHook>()
+    let readiness_log = "".clone()
+    let readiness_timeout_ns: u64 = 0u64
+    let readiness_delay_ns: u64 = 0u64
+    let log_level: u8 = 1u8
+    let log_file = "".clone()
+    let log_console = true
+    let respawn_mode: u8 = 0u8
+    let respawn_codes = Vec.new<u64>()
+    let shutdown_timeout_ns: u64 = 0u64
+    let shutdown_timeout_set = false
     let i: u64 = 0u64
     while i < ev.len() {
         let key = ev[i].key.clone()
@@ -470,22 +492,90 @@ priv fn parse_launch_node(
         } else if key == "remappings" {
             node_remaps = parse_remappings_value(ev[i].value, args.clone())?
         } else if key == "enabled" {
+            enabled = parse_enabled_value(ev[i].value, args.clone())?
+        } else if key == "hooks" {
+            hooks = parse_launch_hooks(ev[i].value, args.clone())?
+        } else if key == "readiness" {
             match ev[i].value {
-                .Bool { value } => enabled = value,
-                _ => {
-                    let raw = match scalar_text(ev[i].value) {
-                        .Some(v) => v,
-                        .None => fail lerr("node field 'enabled' must be a boolean or placeholder"),
-                    }
-                    let text = substitute_launch_str(raw, args.clone())?
-                    if text == "true" {
-                        enabled = true
-                    } else if text == "false" {
-                        enabled = false
-                    } else {
-                        fail lerr("node field 'enabled' must resolve to true or false")
+                .Map { entries: r_entries } => {
+                    let rv = r_entries.view_of()
+                    let ri: u64 = 0u64
+                    while ri < rv.len() {
+                        let rk = rv[ri].key.clone()
+                        if rk == "log" {
+                            let raw = match scalar_text(rv[ri].value) {
+                                .Some(v) => v,
+                                .None => fail lerr("node field 'readiness.log' must be a scalar"),
+                            }
+                            readiness_log = substitute_launch_str(raw, args.clone())?
+                        } else if rk == "timeout_ms" {
+                            let raw = match scalar_text(rv[ri].value) {
+                                .Some(v) => substitute_launch_str(v, args.clone())?,
+                                .None => fail lerr("node field 'readiness.timeout_ms' must be a number"),
+                            }
+                            let parsed: Option<u64> = try { .Some(std.num.parse_u64(raw)?) } catch { _ => .None }
+                            match parsed {
+                                .Some(ms) => readiness_timeout_ns = std.u64.saturating_mul(ms, 1_000_000u64),
+                                .None => fail lerr("node field 'readiness.timeout_ms' must be a non-negative integer"),
+                            }
+                        } else if rk == "delay_ms" {
+                            let raw = match scalar_text(rv[ri].value) {
+                                .Some(v) => substitute_launch_str(v, args.clone())?,
+                                .None => fail lerr("node field 'readiness.delay_ms' must be a number"),
+                            }
+                            let parsed: Option<u64> = try { .Some(std.num.parse_u64(raw)?) } catch { _ => .None }
+                            match parsed {
+                                .Some(ms) => readiness_delay_ns = std.u64.saturating_mul(ms, 1_000_000u64),
+                                .None => fail lerr("node field 'readiness.delay_ms' must be a non-negative integer"),
+                            }
+                        } else {
+                            fail lerr("unknown readiness field '${rk}'")
+                        }
+                        ri += 1u64
                     }
                 },
+                _ => fail lerr("node field 'readiness' must be a mapping"),
+            }
+        } else if key == "log_level" {
+            let raw = match scalar_text(ev[i].value) {
+                .Some(v) => substitute_launch_str(v, args.clone())?,
+                .None => fail lerr("node field 'log_level' must be a string"),
+            }
+            if raw == "debug" {
+                log_level = 0u8
+            } else if raw == "info" {
+                log_level = 1u8
+            } else if raw == "warn" {
+                log_level = 2u8
+            } else if raw == "error" {
+                log_level = 3u8
+            } else {
+                fail lerr("node field 'log_level' must be debug, info, warn or error")
+            }
+        } else if key == "log_file" {
+            let raw = match scalar_text(ev[i].value) {
+                .Some(v) => v,
+                .None => fail lerr("node field 'log_file' must be a scalar"),
+            }
+            log_file = substitute_launch_str(raw, args.clone())?
+        } else if key == "log_console" {
+            log_console = parse_enabled_value(ev[i].value, args.clone())?
+        } else if key == "respawn_on" {
+            let policy = parse_respawn_policy(ev[i].value, args.clone())?
+            respawn_mode = policy.0
+            respawn_codes = policy.1
+        } else if key == "shutdown_timeout_ms" {
+            let raw = match scalar_text(ev[i].value) {
+                .Some(v) => substitute_launch_str(v, args.clone())?,
+                .None => fail lerr("node field 'shutdown_timeout_ms' must be a number"),
+            }
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(raw)?) } catch { _ => .None }
+            match parsed {
+                .Some(ms) => {
+                    shutdown_timeout_ns = std.u64.saturating_mul(ms, 1_000_000u64)
+                    shutdown_timeout_set = true
+                },
+                .None => fail lerr("node field 'shutdown_timeout_ms' must be a non-negative integer"),
             }
         } else if key == "respawn_max" {
             let raw = match scalar_text(ev[i].value) {
@@ -639,6 +729,17 @@ priv fn parse_launch_node(
         respawn_max_delay_ns,
         enabled,
         on_exit,
+        hooks,
+        readiness_log,
+        readiness_timeout_ns,
+        readiness_delay_ns,
+        log_level,
+        log_file,
+        log_console,
+        respawn_mode,
+        respawn_codes,
+        shutdown_timeout_ns,
+        shutdown_timeout_set,
     }
 }
 
@@ -664,6 +765,7 @@ priv fn parse_launch_include(
     let inc_args = Vec.new<LaunchArgValue>()
     let inc_ns_raw = "".clone()
     let inc_remaps = Vec.new<LaunchRemap>()
+    let inc_enabled = true
     let i: u64 = 0u64
     while i < ev.len() {
         let key = ev[i].key.clone()
@@ -707,6 +809,8 @@ priv fn parse_launch_include(
             inc_ns_raw = substitute_launch_str(raw, args.clone())?
         } else if key == "remappings" {
             inc_remaps = parse_remappings_value(ev[i].value, args.clone())?
+        } else if key == "enabled" {
+            inc_enabled = parse_enabled_value(ev[i].value, args.clone())?
         } else {
             fail lerr("unknown include field '${key}'")
         }
@@ -714,6 +818,9 @@ priv fn parse_launch_include(
     }
     if !have_file || std.text.len(file_name) == 0u64 {
         fail lerr("include is missing required field 'file'")
+    }
+    if !inc_enabled {
+        return Vec.new<LaunchNodeSpec>()
     }
     if std.text.contains(file_name, "/") {
         fail lerr("invalid include launch file name: ${file_name}")
@@ -789,6 +896,11 @@ priv fn parse_launch_spec(
             }
         } else if key == "remappings" {
             // validated after launch arguments are resolved
+        } else if key == "shutdown_timeout_ms" {
+            match scalar_text(ev[i].value) {
+                .Some(_) => {},
+                .None => fail lerr("'shutdown_timeout_ms' must be a number"),
+            }
         } else if key == "nodes" || key == "includes" || key == "include" {
         } else {
             fail lerr("unknown top-level field '${key}'")
@@ -798,6 +910,7 @@ priv fn parse_launch_spec(
     let args = merge_launch_arguments(defaults, cli_args)?
     let file_ns = ""
     let file_remaps = Vec.new<LaunchRemap>()
+    let top_shutdown_timeout_ns: u64 = 2_000_000_000u64
     let j: u64 = 0u64
     while j < ev.len() {
         let key = ev[j].key.clone()
@@ -809,6 +922,16 @@ priv fn parse_launch_spec(
             file_ns = substitute_launch_str(raw, args.clone())?
         } else if key == "remappings" {
             file_remaps = parse_remappings_value(ev[j].value, args.clone())?
+        } else if key == "shutdown_timeout_ms" {
+            let raw = match scalar_text(ev[j].value) {
+                .Some(v) => substitute_launch_str(v, args.clone())?,
+                .None => fail lerr("'shutdown_timeout_ms' must be a number"),
+            }
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(raw)?) } catch { _ => .None }
+            match parsed {
+                .Some(ms) => top_shutdown_timeout_ns = std.u64.saturating_mul(ms, 1_000_000u64),
+                .None => fail lerr("'shutdown_timeout_ms' must be a non-negative integer"),
+            }
         }
         j += 1u64
     }
@@ -919,6 +1042,13 @@ priv fn parse_launch_spec(
     }
     if nodes.len() == 0u64 {
         fail lerr("launch file must declare at least one node")
+    }
+    let ti: u64 = 0u64
+    while ti < nodes.len() {
+        if !nodes[ti].shutdown_timeout_set {
+            nodes[ti].shutdown_timeout_ns = top_shutdown_timeout_ns
+        }
+        ti += 1u64
     }
     let active_nodes = Vec.new<LaunchNodeSpec>()
     let eni: u64 = 0u64
@@ -1222,11 +1352,22 @@ priv struct LaunchPreparedNode {
     respawn_max: u64,
     respawn_max_delay_ns: u64,
     on_exit: u8,
+    hooks: Vec<LaunchHook>,
+    readiness_log: str,
+    readiness_timeout_ns: u64,
+    readiness_delay_ns: u64,
+    log_level: u8,
+    log_file: str,
+    log_console: bool,
+    respawn_mode: u8,
+    respawn_codes: Vec<u64>,
+    shutdown_timeout_ns: u64,
 }
 
 priv enum LaunchEvent {
     Started { index: u64, pid: u64 },
     Line { index: u64, text: str },
+    Failed { index: u64, text: str },
     Exited { index: u64, code: u8 },
 }
 
@@ -1243,6 +1384,15 @@ priv struct LaunchWorker {
     respawn_max_delay_ns: u64,
     stop: Shared<std.sync.Atomic<u32>>,
     sink: std.sync.Sink<LaunchEvent>,
+    hooks: Vec<LaunchHook>,
+    readiness_log: str,
+    readiness_timeout_ns: u64,
+    readiness_delay_ns: u64,
+    log_level: u8,
+    log_file: str,
+    log_console: bool,
+    respawn_mode: u8,
+    respawn_codes: Vec<u64>,
 }
 
 priv fn launch_stop_requested(stop: Shared<std.sync.Atomic<u32>>) -> bool {
@@ -1337,9 +1487,19 @@ priv fn launch_respawn_delay_ns(base_ns: u64, attempt: u64, max_ns: u64) -> u64 
     }
 }
 
-priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process, std.sys.Clock } {
+priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let running = true
     let respawns: u64 = 0u64
+    let has_on_ready = false
+    let hki: u64 = 0u64
+    while hki < w.hooks.len() {
+        if w.hooks[hki].event == 1u8 {
+            has_on_ready = true
+        }
+        hki += 1u64
+    }
+    let readiness_configured = std.text.len(w.readiness_log) > 0u64
+        || w.readiness_delay_ns > 0u64 || w.readiness_timeout_ns > 0u64 || has_on_ready
     while running {
         let cmd = std.sys.Command {
             program: w.program.clone(),
@@ -1375,14 +1535,43 @@ priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process, std.sys.Clo
             },
         }
         let pid = child.pid().to_u64()
+        let _ = pid
         let _ = std.sync.Sink.send(w.sink, LaunchEvent.Started { index: w.index, pid })
+        let hk_start_i: u64 = 0u64
+        while hk_start_i < w.hooks.len() {
+            let hk = w.hooks[hk_start_i]
+            if hk.event == 0u8 {
+                let hcode = launch_run_hook(hk, w.cwd.clone(), w.env.clone(), w.name.clone(), 0u8)
+                let _ = std.sync.Sink.send(w.sink, LaunchEvent.Line { index: w.index, text: "hook on_start exit ${hcode}" })
+            }
+            hk_start_i += 1u64
+        }
+        let gen_started = std.perf.now_ns()
+        let ready = false
+        let ready_failed = false
+        let log_matched = std.text.len(w.readiness_log) == 0u64
+        if w.readiness_delay_ns == 0u64 && log_matched {
+            ready = true
+            if readiness_configured {
+                let _ = std.sync.Sink.send(w.sink, LaunchEvent.Line { index: w.index, text: "ready" })
+                let hk_ready_i: u64 = 0u64
+                while hk_ready_i < w.hooks.len() {
+                    let hk = w.hooks[hk_ready_i]
+                    if hk.event == 1u8 {
+                        let hcode = launch_run_hook(hk, w.cwd.clone(), w.env.clone(), w.name.clone(), 0u8)
+                        let _ = std.sync.Sink.send(w.sink, LaunchEvent.Line { index: w.index, text: "hook on_ready exit ${hcode}" })
+                    }
+                    hk_ready_i += 1u64
+                }
+            }
+        }
         let read_buf = std.bytes.Bytes.with_capacity(8192u64)
         let pending = ""
         let reading = true
         while reading {
             read_buf.clear()
             let got: Option<u64> = try {
-                .Some(child.read_stdout_within(mut read_buf, 50_000_000u64)?)
+                .Some(child.read_stdout_within(mut read_buf, 25_000_000u64)?)
             } catch {
                 std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => .None,
                 _ => .Some(0u64),
@@ -1414,7 +1603,19 @@ priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process, std.sys.Clo
                                     } else {
                                         line0
                                     }
-                                    let _ = std.sync.Sink.send(w.sink, LaunchEvent.Line { index: w.index, text: line })
+                                    if !log_matched && launch_text_contains(line.clone(), w.readiness_log) {
+                                        log_matched = true
+                                    }
+                                    let lvl = launch_line_level(line.clone())
+                                    if lvl >= w.log_level {
+                                        if std.text.len(w.log_file) > 0u64 {
+                                            let file_line = "[${w.name}] ${line}\n"
+                                            let _ = launch_append_log(w.log_file.clone(), file_line)
+                                        }
+                                        if w.log_console {
+                                            let _ = std.sync.Sink.try_send(w.sink, LaunchEvent.Line { index: w.index, text: line })
+                                        }
+                                    }
                                     pending = pending[pos + 1u64..].clone()
                                 },
                                 .None => splitting = false,
@@ -1423,9 +1624,44 @@ priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process, std.sys.Clo
                     }
                 },
             }
+            if !ready && !ready_failed {
+                let elapsed = std.perf.now_ns() - gen_started
+                let delay_done = w.readiness_delay_ns == 0u64 || elapsed >= w.readiness_delay_ns
+                if delay_done && log_matched {
+                    ready = true
+                    if readiness_configured {
+                        let _ = std.sync.Sink.send(w.sink, LaunchEvent.Line { index: w.index, text: "ready" })
+                        let hk_ready_i2: u64 = 0u64
+                        while hk_ready_i2 < w.hooks.len() {
+                            let hk = w.hooks[hk_ready_i2]
+                            if hk.event == 1u8 {
+                                let hcode = launch_run_hook(hk, w.cwd.clone(), w.env.clone(), w.name.clone(), 0u8)
+                                let _ = std.sync.Sink.send(w.sink, LaunchEvent.Line { index: w.index, text: "hook on_ready exit ${hcode}" })
+                            }
+                            hk_ready_i2 += 1u64
+                        }
+                    }
+                } else if w.readiness_timeout_ns > 0u64 && elapsed >= w.readiness_timeout_ns {
+                    ready_failed = true
+                    let _ = std.sync.Sink.send(w.sink, LaunchEvent.Failed { index: w.index, text: "readiness timeout".clone() })
+                }
+            }
         }
         if std.text.len(pending) > 0u64 {
-            let _ = std.sync.Sink.send(w.sink, LaunchEvent.Line { index: w.index, text: pending.clone() })
+            let line = pending.clone()
+            if !log_matched && launch_text_contains(line.clone(), w.readiness_log) {
+                log_matched = true
+            }
+            let lvl = launch_line_level(line.clone())
+            if lvl >= w.log_level {
+                if std.text.len(w.log_file) > 0u64 {
+                    let file_line = "[${w.name}] ${line}\n"
+                    let _ = launch_append_log(w.log_file.clone(), file_line)
+                }
+                if w.log_console {
+                    let _ = std.sync.Sink.try_send(w.sink, LaunchEvent.Line { index: w.index, text: line })
+                }
+            }
         }
         let exit: std.sys.Exit = try {
             child.wait()?
@@ -1436,7 +1672,17 @@ priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process, std.sys.Clo
             std.sys.Exit.Code { code } => code,
             _ => 1u8,
         }
-        if w.respawn && !launch_stop_requested(w.stop)
+        let hk_exit_i: u64 = 0u64
+        while hk_exit_i < w.hooks.len() {
+            let hk = w.hooks[hk_exit_i]
+            if hk.event == 2u8 {
+                let hcode = launch_run_hook(hk, w.cwd.clone(), w.env.clone(), w.name.clone(), code)
+                let _ = std.sync.Sink.send(w.sink, LaunchEvent.Line { index: w.index, text: "hook on_exit exit ${hcode}" })
+            }
+            hk_exit_i += 1u64
+        }
+        let policy_ok = launch_should_respawn(w.respawn_mode, w.respawn_codes.clone(), code)
+        if w.respawn && policy_ok && !launch_stop_requested(w.stop)
             && (w.respawn_max == 0u64 || respawns < w.respawn_max)
         {
             respawns += 1u64
@@ -1481,6 +1727,7 @@ priv fn run_launch_processes(
     std.sys.Signals,
     std.sys.Clock,
     std.sys.Stdio,
+    std.sys.Fs,
     std.os.Libc,
 } {
     let count = nodes.len()
@@ -1517,6 +1764,15 @@ priv fn run_launch_processes(
             respawn_max_delay_ns: nodes[si].respawn_max_delay_ns,
             stop: Shared.share(stop_flag),
             sink: std.sync.Sink.share(base_sink),
+            hooks: nodes[si].hooks.clone(),
+            readiness_log: nodes[si].readiness_log.clone(),
+            readiness_timeout_ns: nodes[si].readiness_timeout_ns,
+            readiness_delay_ns: nodes[si].readiness_delay_ns,
+            log_level: nodes[si].log_level,
+            log_file: nodes[si].log_file.clone(),
+            log_console: nodes[si].log_console,
+            respawn_mode: nodes[si].respawn_mode,
+            respawn_codes: nodes[si].respawn_codes.clone(),
         }
         match std.sys.Thread.spawn(move worker, { move a => launch_worker(move a) }) {
             .Ok(t) => threads.push_linear(move t),
@@ -1578,11 +1834,11 @@ priv fn run_launch_processes(
 
     let pids = Vec.filled<u64>(count, 0u64)
     let finished = Vec.filled<bool>(count, false)
+    let force_killed = Vec.filled<bool>(count, false)
+    let kill_deadlines = Vec.filled<u64>(count, 0u64)
     let finished_count: u64 = 0u64
     let stopping = false
     let stop_reason: u8 = 0u8
-    let stop_since: u64 = 0u64
-    let force_killed = false
     while finished_count < count {
         let draining = true
         while draining {
@@ -1593,7 +1849,7 @@ priv fn run_launch_processes(
                             if index < count {
                                 pids[index] = pid
                                 if stopping {
-                                    let sig: i32 = if force_killed { 9i32 } else { 15i32 }
+                                    let sig: i32 = if force_killed[index] { 9i32 } else { 15i32 }
                                     let _ = try {
                                         std.sys.Process.kill(pid, sig)?
                                         true
@@ -1608,6 +1864,28 @@ priv fn run_launch_processes(
                                 say("[${nodes[index].name}] ${text}\n")
                             }
                         },
+                        .Failed { index, text } => {
+                            if index < count {
+                                say("[${nodes[index].name}] ${text}\n")
+                            }
+                            if !stopping {
+                                stopping = true
+                                stop_reason = 1u8
+                                launch_request_stop(stop_flag)
+                                let st_now = std.perf.now_ns()
+                                let ki: u64 = 0u64
+                                while ki < count {
+                                    if !finished[ki] {
+                                        kill_deadlines[ki] = std.u64.saturating_add(
+                                            st_now,
+                                            nodes[ki].shutdown_timeout_ns,
+                                        )
+                                    }
+                                    ki += 1u64
+                                }
+                                signal_launch_pids(pids.clone(), finished.clone(), 15i32)
+                            }
+                        },
                         .Exited { index, code } => {
                             if index < count && !finished[index] {
                                 finished[index] = true
@@ -1617,8 +1895,18 @@ priv fn run_launch_processes(
                                     if policy == 2u8 || (policy == 0u8 && code != 0u8) {
                                         stopping = true
                                         stop_reason = if code != 0u8 { 1u8 } else { 0u8 }
-                                        stop_since = std.perf.now_ns()
                                         launch_request_stop(stop_flag)
+                                        let st_now = std.perf.now_ns()
+                                        let ki: u64 = 0u64
+                                        while ki < count {
+                                            if !finished[ki] {
+                                                kill_deadlines[ki] = std.u64.saturating_add(
+                                                    st_now,
+                                                    nodes[ki].shutdown_timeout_ns,
+                                                )
+                                            }
+                                            ki += 1u64
+                                        }
                                         signal_launch_pids(pids.clone(), finished.clone(), 15i32)
                                     }
                                 }
@@ -1639,17 +1927,42 @@ priv fn run_launch_processes(
                 if !stopping {
                     stopping = true
                     stop_reason = if sig == std.sys.Signal.Int { 130u8 } else { 143u8 }
-                    stop_since = std.perf.now_ns()
                     launch_request_stop(stop_flag)
+                    let st_now = std.perf.now_ns()
+                    let ki: u64 = 0u64
+                    while ki < count {
+                        if !finished[ki] {
+                            kill_deadlines[ki] = std.u64.saturating_add(
+                                st_now,
+                                nodes[ki].shutdown_timeout_ns,
+                            )
+                        }
+                        ki += 1u64
+                    }
                     signal_launch_pids(pids.clone(), finished.clone(), 15i32)
                 }
             },
             .None => {},
         }
-        let now = std.perf.now_ns()
-        if stopping && !force_killed && stop_since != 0u64 && now >= stop_since + 2_000_000_000u64 {
-            signal_launch_pids(pids.clone(), finished.clone(), 9i32)
-            force_killed = true
+        if stopping {
+            let now = std.perf.now_ns()
+            let ki: u64 = 0u64
+            while ki < count {
+                if !finished[ki] && !force_killed[ki] && kill_deadlines[ki] != 0u64
+                    && now >= kill_deadlines[ki]
+                {
+                    if pids[ki] != 0u64 {
+                        let _ = try {
+                            std.sys.Process.kill(pids[ki], 9i32)?
+                            true
+                        } catch {
+                            _ => false,
+                        }
+                    }
+                    force_killed[ki] = true
+                }
+                ki += 1u64
+            }
         }
         std.time.sleep(std.time.nanos(5_000_000u64))
     }
@@ -1933,6 +2246,19 @@ pub fn cmd_launch(argv: Vec<str>) -> u8 needs {
             env_overrides.push(("FLESH_REMAPPINGS".clone(), encode_remaps_env(node.remappings.clone())))
         }
         let child_env = env_with_overrides(base_env.clone(), env_overrides)
+        let resolved_log = if std.text.len(node.log_file) > 0u64 && !std.text.starts_with(node.log_file, "/") {
+            join_path(owner_cwd.clone(), node.log_file.clone())
+        } else {
+            node.log_file.clone()
+        }
+        if std.text.len(resolved_log) > 0u64 {
+            match parent_dir(resolved_log.clone()) {
+                .Some(p) => {
+                    let _ = try { std.sys.Fs.make_dir_all(p)?; true } catch { _ => false }
+                },
+                .None => {},
+            }
+        }
         prepared.push(LaunchPreparedNode {
             name: launch_label(node.node_namespace.clone(), node.name.clone()),
             build_index,
@@ -1944,6 +2270,16 @@ pub fn cmd_launch(argv: Vec<str>) -> u8 needs {
             respawn_max: node.respawn_max,
             respawn_max_delay_ns: node.respawn_max_delay_ns,
             on_exit: node.on_exit,
+            hooks: node.hooks.clone(),
+            readiness_log: node.readiness_log.clone(),
+            readiness_timeout_ns: node.readiness_timeout_ns,
+            readiness_delay_ns: node.readiness_delay_ns,
+            log_level: node.log_level,
+            log_file: resolved_log,
+            log_console: node.log_console,
+            respawn_mode: node.respawn_mode,
+            respawn_codes: node.respawn_codes.clone(),
+            shutdown_timeout_ns: node.shutdown_timeout_ns,
         })
         ni += 1u64
     }

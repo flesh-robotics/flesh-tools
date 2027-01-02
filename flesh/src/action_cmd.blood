@@ -1,6 +1,13 @@
 /// Live action inspection and goal invocation commands.
 namespace flesh
 
+priv struct ActionGoalView {
+    goal_id: u64,
+    client_id: u64,
+    status_tag: u8,
+    age_ms: u64,
+}
+
 priv struct ActionServerView {
     robot_id: u64,
     node_name: str,
@@ -10,6 +17,7 @@ priv struct ActionServerView {
     feedbacks: u64,
     cancels: u64,
     last_client_id: u64,
+    active_goals: Vec<ActionGoalView>,
 }
 
 priv struct ActionClientView {
@@ -17,6 +25,13 @@ priv struct ActionClientView {
     node_name: str,
     host: str,
     control_port: u16,
+    attempts: u64,
+    successes: u64,
+    failures: u64,
+    timeouts: u64,
+    inflight: u64,
+    last_latency_us: u64,
+    max_latency_us: u64,
 }
 
 priv struct ActionGroup {
@@ -38,6 +53,15 @@ priv fn action_usage() needs { std.sys.Stdio } {
     eprint("usage: flesh action list [--timeout-ms N] [--help]\n")
     eprint("       flesh action info <action> [--timeout-ms N] [--help]\n")
     eprint("       flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N] [--help]\n")
+    eprint("       flesh action cancel <action> <goal-id> [--timeout-ms N] [--help]\n")
+}
+
+priv fn action_goal_status_name(tag: u8) -> str {
+    match tag {
+        1u8 => "running".clone(),
+        2u8 => "cancel-requested".clone(),
+        _ => "unknown".clone(),
+    }
 }
 
 priv fn action_has_help(argv: Vec<str>) -> bool {
@@ -84,6 +108,9 @@ pub fn cmd_action(argv: Vec<str>) -> u8 needs {
     }
     if sub == "call" {
         return cmd_action_call(rest)
+    }
+    if sub == "cancel" {
+        return cmd_action_cancel(rest)
     }
     eprint("${red("error:")} unknown action command '${sub}'\n")
     action_usage()
@@ -149,6 +176,20 @@ priv fn collect_action_groups(nodes: Vec<NodeInfo>) -> Vec<ActionGroup> {
                     }
                     ai += 1u64
                 }
+                let active_goals = Vec.new<ActionGoalView>()
+                let agi: u64 = 0u64
+                while agi < n.action_goals.len() {
+                    let ag = n.action_goals[agi]
+                    if ag.action_id == act.action_id && ag.schema_id == act.schema_id {
+                        active_goals.push(ActionGoalView {
+                            goal_id: ag.goal_id,
+                            client_id: ag.client_id,
+                            status_tag: ag.status_tag,
+                            age_ms: ag.age_ms,
+                        })
+                    }
+                    agi += 1u64
+                }
                 groups[gi].servers.push(ActionServerView {
                     robot_id: n.robot_id,
                     node_name: n.name.clone(),
@@ -158,6 +199,7 @@ priv fn collect_action_groups(nodes: Vec<NodeInfo>) -> Vec<ActionGroup> {
                     feedbacks,
                     cancels,
                     last_client_id,
+                    active_goals,
                 })
             }
             si += 1u64
@@ -189,11 +231,39 @@ priv fn collect_action_groups(nodes: Vec<NodeInfo>) -> Vec<ActionGroup> {
                 cj += 1u64
             }
             if !exists {
+                let attempts: u64 = 0u64
+                let successes: u64 = 0u64
+                let failures: u64 = 0u64
+                let timeouts: u64 = 0u64
+                let inflight: u64 = 0u64
+                let last_latency_us: u64 = 0u64
+                let max_latency_us: u64 = 0u64
+                let cai: u64 = 0u64
+                while cai < n.action_client_activity.len() {
+                    let ca = n.action_client_activity[cai]
+                    if ca.action_id == cli.action_id && ca.schema_id == cli.schema_id {
+                        attempts = ca.attempts
+                        successes = ca.successes
+                        failures = ca.failures
+                        timeouts = ca.timeouts
+                        inflight = ca.inflight
+                        last_latency_us = ca.last_latency_us
+                        max_latency_us = ca.max_latency_us
+                    }
+                    cai += 1u64
+                }
                 groups[gi].clients.push(ActionClientView {
                     robot_id: n.robot_id,
                     node_name: n.name.clone(),
                     host: n.host.clone(),
                     control_port: n.control_port,
+                    attempts,
+                    successes,
+                    failures,
+                    timeouts,
+                    inflight,
+                    last_latency_us,
+                    max_latency_us,
                 })
             }
             ci += 1u64
@@ -273,11 +343,13 @@ pub fn cmd_action_list(argv: Vec<str>) -> u8 needs {
         let goals: u64 = 0u64
         let feedbacks: u64 = 0u64
         let cancels: u64 = 0u64
+        let active: u64 = 0u64
         let si: u64 = 0u64
         while si < g.servers.len() {
             goals += g.servers[si].goals
             feedbacks += g.servers[si].feedbacks
             cancels += g.servers[si].cancels
+            active += g.servers[si].active_goals.len()
             si += 1u64
         }
         let row = Vec.new<str>()
@@ -286,6 +358,7 @@ pub fn cmd_action_list(argv: Vec<str>) -> u8 needs {
         row.push("0x${std.text.fmt_hex_u64(g.schema_id, 16u64)}")
         row.push("${g.servers.len()}")
         row.push("${g.clients.len()}")
+        row.push("${active}")
         row.push("${goals}")
         row.push("${feedbacks}")
         row.push("${cancels}")
@@ -298,6 +371,7 @@ pub fn cmd_action_list(argv: Vec<str>) -> u8 needs {
         "SCHEMA".clone(),
         "SERVERS".clone(),
         "CLIENTS".clone(),
+        "ACTIVE".clone(),
         "GOALS".clone(),
         "FEEDBACKS".clone(),
         "CANCELS".clone(),
@@ -398,6 +472,18 @@ pub fn cmd_action_info(argv: Vec<str>) -> u8 needs {
                 "".clone()
             }
             say(bullet("${label} ${dim(activity)}${extra}"))
+            if s.active_goals.len() == 0u64 {
+                say("    ${dim("active goals: 0")}\n")
+            } else {
+                say("    Active goals:\n")
+                let agi: u64 = 0u64
+                while agi < s.active_goals.len() {
+                    let ag = s.active_goals[agi]
+                    let caller = action_node_label(obs.nodes, ag.client_id)
+                    say("      goal=${ag.goal_id} caller=${caller} status=${action_goal_status_name(ag.status_tag)} age=${ag.age_ms}ms\n")
+                    agi += 1u64
+                }
+            }
             si += 1u64
         }
         say(kv("Clients", "${g.clients.len()}"))
@@ -409,7 +495,8 @@ pub fn cmd_action_info(argv: Vec<str>) -> u8 needs {
             } else {
                 "id=${c.robot_id} ${c.host}:${c.control_port}".clone()
             }
-            say(bullet(label))
+            let cact = "attempts=${c.attempts} ok=${c.successes} fail=${c.failures} timeout=${c.timeouts} inflight=${c.inflight} last_us=${c.last_latency_us} max_us=${c.max_latency_us}"
+            say(bullet("${label} ${dim(cact)}"))
             ci += 1u64
         }
         mi += 1u64
@@ -655,19 +742,27 @@ pub fn cmd_action_call(argv: Vec<str>) -> u8 needs {
     let action_id = topic_id_of_name(action_name)
     let requester_id = client_id()
     let request_id = (request_id_seed() | 1u64)
+    say("${bold("goal")}: ${request_id}\n")
     let goal_body = Vec.with_capacity_u8(goal_bytes.len() + 1u64)
     goal_body.push_byte(1u8)
     goal_body.push_bytes(goal_bytes.view_of())
     let cancel_body = Vec.with_capacity_u8(2u64)
     cancel_body.push_byte(5u8)
-    let goal_frame = encode_service_wire(
+    let goal_frames = match encode_service_frames(
         requester_id,
         action_id,
         spec.schema_id,
         request_id,
+        request_id,
         std.perf.now_ns(),
         goal_body.view_of(),
-    )
+    ) {
+        .Some(f) => f,
+        .None => {
+            eprint("${red("error:")} action goal exceeds ${SERVICE_MESSAGE_LIMIT} bytes\n")
+            return 1u8
+        },
+    }
     let cancel_frame = encode_service_wire(
         requester_id,
         action_id,
@@ -677,6 +772,7 @@ pub fn cmd_action_call(argv: Vec<str>) -> u8 needs {
         cancel_body.view_of(),
     )
     let buf = std.bytes.Bytes.with_capacity(52u64 + 60_000u64)
+    let fragments = cli_fragment_assembler_new()
     let next_send = std.perf.now_ns()
     let cancel_sent = false
     let running = true
@@ -693,7 +789,11 @@ pub fn cmd_action_call(argv: Vec<str>) -> u8 needs {
         }
         if now >= next_send {
             let _ = try {
-                let _ = std.sys.Net.send_to(sock, dest, goal_frame.view_of())?
+                let fi: u64 = 0u64
+                while fi < goal_frames.len() {
+                    let _ = std.sys.Net.send_to(sock, dest, goal_frames[fi].view_of())?
+                    fi += 1u64
+                }
                 true
             } catch {
                 _ => false,
@@ -721,41 +821,47 @@ pub fn cmd_action_call(argv: Vec<str>) -> u8 needs {
                                 && data.len() >= 52u64
                             {
                                 let payload = data[52u64..]
-                                if payload.len() >= 1u64 && payload[0] == 3u8
-                                    && rh.schema_id == spec.feedback_schema_id
-                                {
-                                    match decode_service_fields(
-                                        spec.feedback_fields.clone(),
-                                        payload[1u64..],
-                                        spec.package.clone(),
-                                        messages.clone(),
-                                    ) {
-                                        .Some(text) => {
-                                            say("${yellow("feedback")}:\n${text}")
-                                        },
-                                        .None => {
-                                            eprint("${red("error:")} malformed action feedback\n")
-                                            return 1u8
-                                        },
-                                    }
-                                } else if payload.len() >= 2u64 && payload[0] == 4u8
-                                    && rh.schema_id == spec.schema_id
-                                {
-                                    let status = action_status_name(payload[1])
-                                    say("${bold("status")}: ${status}\n")
-                                    match decode_service_fields(
-                                        spec.result_fields.clone(),
-                                        payload[2u64..],
-                                        spec.package.clone(),
-                                        messages.clone(),
-                                    ) {
-                                        .Some(text) => say(text),
-                                        .None => {
-                                            eprint("${red("error:")} malformed action result\n")
-                                            return 1u8
-                                        },
-                                    }
-                                    return 0u8
+                                let complete = service_fragment_feed(mut fragments, rh, payload)
+                                match complete {
+                                    .Some(body) => {
+                                        if body.len() >= 1u64 && body[0] == 3u8
+                                            && rh.schema_id == spec.feedback_schema_id
+                                        {
+                                            match decode_service_fields(
+                                                spec.feedback_fields.clone(),
+                                                body[1u64..],
+                                                spec.package.clone(),
+                                                messages.clone(),
+                                            ) {
+                                                .Some(text) => {
+                                                    say("${yellow("feedback")}:\n${text}")
+                                                },
+                                                .None => {
+                                                    eprint("${red("error:")} malformed action feedback\n")
+                                                    return 1u8
+                                                },
+                                            }
+                                        } else if body.len() >= 2u64 && body[0] == 4u8
+                                            && rh.schema_id == spec.schema_id
+                                        {
+                                            let status = action_status_name(body[1])
+                                            say("${bold("status")}: ${status}\n")
+                                            match decode_service_fields(
+                                                spec.result_fields.clone(),
+                                                body[2u64..],
+                                                spec.package.clone(),
+                                                messages.clone(),
+                                            ) {
+                                                .Some(text) => say(text),
+                                                .None => {
+                                                    eprint("${red("error:")} malformed action result\n")
+                                                    return 1u8
+                                                },
+                                            }
+                                            return 0u8
+                                        }
+                                    },
+                                    .None => {},
                                 }
                             }
                         },
@@ -770,6 +876,165 @@ pub fn cmd_action_call(argv: Vec<str>) -> u8 needs {
         }
         std.time.sleep(std.time.nanos(2_000_000u64))
     }
+    0u8
+}
+
+pub fn cmd_action_cancel(argv: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    if action_has_help(argv) {
+        eprint("usage: flesh action cancel <action> <goal-id> [--timeout-ms N] [--help]\n")
+        return 0u8
+    }
+    let target = ""
+    let goal_text = ""
+    let have_target = false
+    let have_goal = false
+    let timeout_ms: u64 = 1300u64
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--timeout-ms" {
+            if i + 1u64 >= argv.len() {
+                eprint("${red("error:")} --timeout-ms requires a value\n")
+                return 2u8
+            }
+            timeout_ms = try {
+                std.num.parse_u64(argv[i + 1u64])?
+            } catch {
+                _ => {
+                    eprint("${red("error:")} bad timeout '${argv[i + 1u64]}'\n")
+                    return 2u8
+                },
+            }
+            i += 2u64
+        } else if std.text.starts_with(a, "-") {
+            eprint("${red("error:")} unknown option '${a}'\n")
+            return 2u8
+        } else if !have_target {
+            target = a.clone()
+            have_target = true
+            i += 1u64
+        } else if !have_goal {
+            goal_text = a.clone()
+            have_goal = true
+            i += 1u64
+        } else {
+            eprint("${red("error:")} too many arguments for action cancel\n")
+            return 2u8
+        }
+    }
+    if !have_target || !have_goal || std.text.len(target) == 0u64 {
+        eprint("usage: flesh action cancel <action> <goal-id> [--timeout-ms N] [--help]\n")
+        return 2u8
+    }
+    let goal_opt: Option<u64> = if std.text.starts_with(goal_text, "0x") || std.text.starts_with(goal_text, "0X") {
+        try { .Some(std.num.parse_u64_radix(goal_text[2u64..], 16u8)?) } catch { _ => .None }
+    } else {
+        try { .Some(std.num.parse_u64(goal_text)?) } catch { _ => .None }
+    }
+    let goal_id = match goal_opt {
+        .Some(v) => v,
+        .None => {
+            eprint("${red("error:")} bad goal id '${goal_text}'\n")
+            return 2u8
+        },
+    }
+    let roots = workspace_roots(find_workspace_root())
+    let obs = match observe_session_roots(roots, timeout_ms) {
+        .Some(o) => o,
+        .None => return 1u8,
+    }
+    let groups = collect_action_groups(obs.nodes)
+    let endpoint_opt: Option<ActionEndpoint> = .None
+    let schema_id: u64 = 0u64
+    let gi: u64 = 0u64
+    while gi < groups.len() && endpoint_opt is .None {
+        let g = groups[gi]
+        if g.name == target {
+            let si: u64 = 0u64
+            while si < g.servers.len() && endpoint_opt is .None {
+                let s = g.servers[si]
+                let aj: u64 = 0u64
+                while aj < s.active_goals.len() && endpoint_opt is .None {
+                    if s.active_goals[aj].goal_id == goal_id {
+                        schema_id = g.schema_id
+                        endpoint_opt = .Some(ActionEndpoint {
+                            robot_id: s.robot_id,
+                            host: s.host.clone(),
+                            control_port: s.control_port,
+                        })
+                    }
+                    aj += 1u64
+                }
+                si += 1u64
+            }
+        }
+        gi += 1u64
+    }
+    let endpoint = match endpoint_opt {
+        .Some(ep) => ep,
+        .None => {
+            eprint("${red("error:")} active goal ${goal_id} not found for action '${target}'\n")
+            return 1u8
+        },
+    }
+    let dest: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse_ip(endpoint.host.clone(), endpoint.control_port)?
+    } catch {
+        _ => {
+            eprint("${red("error:")} bad action server address\n")
+            return 1u8
+        },
+    }
+    let sock = try {
+        std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+    } catch {
+        _ => {
+            eprint("${red("error:")} could not open UDP control socket\n")
+            return 1u8
+        },
+    }
+    defer std.sys.Net.close_quiet(move sock)
+    let action_id = topic_id_of_name(target)
+    let requester_id = client_id()
+    let admin_body: Vec<u8> = [6u8]
+    let frame = encode_service_wire(
+        requester_id,
+        action_id,
+        schema_id,
+        goal_id,
+        std.perf.now_ns(),
+        admin_body.view_of(),
+    )
+    let sent: u64 = 0u64
+    let attempts: u64 = 0u64
+    while attempts < 3u64 {
+        let ok = try {
+            let _ = std.sys.Net.send_to(sock, dest, frame.view_of())?
+            true
+        } catch {
+            _ => false
+        }
+        if ok {
+            sent += 1u64
+        }
+        attempts += 1u64
+        if attempts < 3u64 {
+            std.time.sleep(std.time.millis(20))
+        }
+    }
+    if sent == 0u64 {
+        eprint("${red("error:")} failed to send cancel request\n")
+        return 1u8
+    }
+    say("${green("OK")} cancel requested for goal ${goal_id} on ${cyan(target)}\n")
     0u8
 }
 

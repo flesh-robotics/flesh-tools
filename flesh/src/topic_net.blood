@@ -167,14 +167,18 @@ priv fn encode_beacon(kind: u8, robot_id: u64, control_port: u16, bulk_port: u16
     out
 }
 
-priv fn send_beacon(fd: std.os.Fd, kind: u8, control_port: u16) -> bool needs { std.sys.Net, std.sys.Process } {
-    let packet = encode_beacon(kind, client_id(), control_port, 0u16)
+priv fn send_beacon_full(fd: std.os.Fd, kind: u8, control_port: u16, bulk_port: u16) -> bool needs { std.sys.Net, std.sys.Process } {
+    let packet = encode_beacon(kind, client_id(), control_port, bulk_port)
     try {
         let _ = std.sys.Net.send_to(fd, multicast_addr(), packet.view_of())?
         true
     } catch {
         _ => false,
     }
+}
+
+priv fn send_beacon(fd: std.os.Fd, kind: u8, control_port: u16) -> bool needs { std.sys.Net, std.sys.Process } {
+    send_beacon_full(fd, kind, control_port, 0u16)
 }
 
 priv fn bind_reusable_udp(port: u16) -> Option<std.os.Fd> needs { std.sys.Net, std.os.Libc } {
@@ -707,6 +711,7 @@ priv fn cmd_topic_pub(argv: Vec<str>) -> u8 needs {
     std.sys.Stdio,
     std.sys.Net,
     std.sys.Clock,
+    std.sys.Process,
     std.os.Libc,
 } {
     let topic = ""
@@ -803,6 +808,17 @@ priv fn cmd_topic_pub(argv: Vec<str>) -> u8 needs {
     if rate <= 0.0f64 {
         eprint("flesh: rate must be positive\n")
         return 2u8
+    }
+    if msg_name == "Tensor" || msg_name == "flesh.Tensor" {
+        return topic_pub_tensor(
+            topic,
+            json_text,
+            rate,
+            count,
+            quiet,
+            mut peers,
+            discovery_ms,
+        )
     }
     let roots = workspace_roots(find_workspace_root())
     let messages = match collect_messages_roots(roots) {
@@ -952,12 +968,20 @@ priv fn cmd_topic_echo(argv: Vec<str>) -> u8 needs {
     let topic = ""
     let count: u64 = 0u64
     let timeout_ms: u64 = 0u64
+    let tensor_flag = false
+    let full = false
     let i: u64 = 0u64
     while i < argv.len() {
         let a = argv[i]
         if a == "-h" || a == "--help" {
-            eprint("usage: flesh topic echo <topic> [--count N] [--timeout-ms N] [--help]\n")
+            eprint("usage: flesh topic echo <topic> [--count N] [--timeout-ms N] [--tensor] [--full] [--help]\n")
             return 0u8
+        } else if a == "--tensor" {
+            tensor_flag = true
+            i += 1u64
+        } else if a == "--full" {
+            full = true
+            i += 1u64
         } else if a == "--count" || a == "--timeout-ms" {
             if i + 1u64 >= argv.len() {
                 eprint("flesh: ${a} requires a value\n")
@@ -997,13 +1021,16 @@ priv fn cmd_topic_echo(argv: Vec<str>) -> u8 needs {
         .Some(t) => t,
         .None => return 1u8,
     }
+    let is_bulk = tensor_flag
     let sti: u64 = 0u64
     while sti < static_topics.len() {
         if static_topics[sti].name == topic && static_topics[sti].lane == "Bulk" {
-            eprint("flesh: topic '${topic}' is a bulk tensor topic; topic echo supports control-plane messages only\n")
-            return 1u8
+            is_bulk = true
         }
         sti += 1u64
+    }
+    if is_bulk {
+        return topic_tensor_echo(topic, count, timeout_ms, full)
     }
     let fd = try {
         std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
@@ -1165,7 +1192,7 @@ priv fn cmd_topic_hz(argv: Vec<str>) -> u8 needs {
     let sti: u64 = 0u64
     while sti < static_topics.len() {
         if static_topics[sti].name == topic && static_topics[sti].lane == "Bulk" {
-            eprint("flesh: topic '${topic}' is a bulk tensor topic; topic hz supports control-plane topics only\n")
+            eprint("flesh: topic '${topic}' is a bulk tensor topic; use `flesh topic echo ${topic}` for tensor frames\n")
             return 1u8
         }
         sti += 1u64

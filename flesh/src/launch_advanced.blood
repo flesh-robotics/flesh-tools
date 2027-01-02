@@ -1,0 +1,531 @@
+/// Launch v2 advanced parsing and runtime helpers.
+namespace flesh
+
+priv struct LaunchHook {
+    event: u8,
+    program: str,
+    args: Vec<str>,
+}
+
+priv struct CondTok {
+    kind: u8,
+    text: str,
+}
+
+priv struct CondParser {
+    tokens: Vec<CondTok>,
+    pos: u64,
+}
+
+priv fn cond_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn cond_tokenize(text: str) -> Vec<CondTok> fails { LaunchError } {
+    let out = Vec.new<CondTok>()
+    let n = std.text.len(text)
+    let i: u64 = 0u64
+    while i < n {
+        let b = std.text.byte(text, i)
+        if cond_is_space(b) {
+            i += 1u64
+        } else if b == 40u8 {
+            out.push(CondTok { kind: 1u8, text: "(".clone() })
+            i += 1u64
+        } else if b == 41u8 {
+            out.push(CondTok { kind: 2u8, text: ")".clone() })
+            i += 1u64
+        } else if b == 61u8 {
+            if i + 1u64 >= n || std.text.byte(text, i + 1u64) != 61u8 {
+                fail lerr("invalid condition operator near '${text[i..]}'")
+            }
+            out.push(CondTok { kind: 3u8, text: "==".clone() })
+            i += 2u64
+        } else if b == 33u8 {
+            if i + 1u64 < n && std.text.byte(text, i + 1u64) == 61u8 {
+                out.push(CondTok { kind: 4u8, text: "!=".clone() })
+                i += 2u64
+            } else {
+                out.push(CondTok { kind: 11u8, text: "!".clone() })
+                i += 1u64
+            }
+        } else if b == 60u8 {
+            if i + 1u64 < n && std.text.byte(text, i + 1u64) == 61u8 {
+                out.push(CondTok { kind: 6u8, text: "<=".clone() })
+                i += 2u64
+            } else {
+                out.push(CondTok { kind: 5u8, text: "<".clone() })
+                i += 1u64
+            }
+        } else if b == 62u8 {
+            if i + 1u64 < n && std.text.byte(text, i + 1u64) == 61u8 {
+                out.push(CondTok { kind: 8u8, text: ">=".clone() })
+                i += 2u64
+            } else {
+                out.push(CondTok { kind: 7u8, text: ">".clone() })
+                i += 1u64
+            }
+        } else if b == 38u8 {
+            if i + 1u64 >= n || std.text.byte(text, i + 1u64) != 38u8 {
+                fail lerr("condition '&' must be '&&'")
+            }
+            out.push(CondTok { kind: 9u8, text: "&&".clone() })
+            i += 2u64
+        } else if b == 124u8 {
+            if i + 1u64 >= n || std.text.byte(text, i + 1u64) != 124u8 {
+                fail lerr("condition '|' must be '||'")
+            }
+            out.push(CondTok { kind: 10u8, text: "||".clone() })
+            i += 2u64
+        } else if b == 34u8 || b == 39u8 {
+            let quote = b
+            let start = i + 1u64
+            i += 1u64
+            let closed = false
+            while i < n && !closed {
+                let c = std.text.byte(text, i)
+                if c == 92u8 {
+                    i += 2u64
+                } else if c == quote {
+                    closed = true
+                } else {
+                    i += 1u64
+                }
+            }
+            if !closed {
+                fail lerr("unterminated string in condition '${text}'")
+            }
+            let raw = text[start..i].clone()
+            out.push(CondTok { kind: 0u8, text: raw })
+            i += 1u64
+        } else {
+            let start = i
+            while i < n {
+                let c = std.text.byte(text, i)
+                if cond_is_space(c) || c == 40u8 || c == 41u8 || c == 61u8 || c == 33u8
+                    || c == 60u8 || c == 62u8 || c == 38u8 || c == 124u8 || c == 34u8 || c == 39u8
+                {
+                    break
+                }
+                i += 1u64
+            }
+            if i == start {
+                fail lerr("invalid character in condition '${text}'")
+            }
+            let word = text[start..i].clone()
+            if std.text.eq_ignore_ascii_case(word.clone(), "and") {
+                out.push(CondTok { kind: 9u8, text: word })
+            } else if std.text.eq_ignore_ascii_case(word.clone(), "or") {
+                out.push(CondTok { kind: 10u8, text: word })
+            } else if std.text.eq_ignore_ascii_case(word.clone(), "not") {
+                out.push(CondTok { kind: 11u8, text: word })
+            } else {
+                out.push(CondTok { kind: 0u8, text: word })
+            }
+        }
+    }
+    out
+}
+
+priv fn cond_compare_values(lhs: str, op: u8, rhs: str) -> bool fails { LaunchError } {
+    let lf: Option<f64> = try { .Some(std.num.parse_f64(lhs.clone())?) } catch { _ => .None }
+    let rf: Option<f64> = try { .Some(std.num.parse_f64(rhs.clone())?) } catch { _ => .None }
+    match lf {
+        .Some(a) => match rf {
+            .Some(b) => {
+                if op == 3u8 { return a == b }
+                if op == 4u8 { return a != b }
+                if op == 5u8 { return a < b }
+                if op == 6u8 { return a <= b }
+                if op == 7u8 { return a > b }
+                return a >= b
+            },
+            .None => fail lerr("cannot compare number '${lhs}' with '${rhs}'"),
+        },
+        .None => {
+            if op == 3u8 { return lhs == rhs }
+            if op == 4u8 { return lhs != rhs }
+            fail lerr("condition ordering comparison requires numbers: '${lhs}' and '${rhs}'")
+        },
+    }
+}
+
+priv fn cond_parse_primary(mut p: CondParser) -> bool fails { LaunchError } {
+    if p.pos >= p.tokens.len() {
+        fail lerr("incomplete condition expression")
+    }
+    let tok = p.tokens[p.pos]
+    if tok.kind == 1u8 {
+        p.pos += 1u64
+        let inner = cond_parse_or(mut p)?
+        if p.pos >= p.tokens.len() || p.tokens[p.pos].kind != 2u8 {
+            fail lerr("missing ')' in condition expression")
+        }
+        p.pos += 1u64
+        return inner
+    }
+    if tok.kind != 0u8 {
+        fail lerr("unexpected token '${tok.text}' in condition expression")
+    }
+    let lhs = tok.text.clone()
+    p.pos += 1u64
+    if p.pos < p.tokens.len() {
+        let next = p.tokens[p.pos]
+        if next.kind >= 3u8 && next.kind <= 8u8 {
+            p.pos += 1u64
+            if p.pos >= p.tokens.len() || p.tokens[p.pos].kind != 0u8 {
+                fail lerr("missing right operand in condition comparison")
+            }
+            let rhs = p.tokens[p.pos].text.clone()
+            p.pos += 1u64
+            return cond_compare_values(lhs, next.kind, rhs)?
+        }
+    }
+    if std.text.eq_ignore_ascii_case(lhs.clone(), "true") {
+        return true
+    }
+    if std.text.eq_ignore_ascii_case(lhs.clone(), "false") {
+        return false
+    }
+    fail lerr("condition value '${lhs}' is not boolean (use == or != for string comparisons)")
+}
+
+priv fn cond_parse_not(mut p: CondParser) -> bool fails { LaunchError } {
+    if p.pos < p.tokens.len() && p.tokens[p.pos].kind == 11u8 {
+        p.pos += 1u64
+        let v = cond_parse_not(mut p)?
+        return !v
+    }
+    cond_parse_primary(mut p)?
+}
+
+priv fn cond_parse_and(mut p: CondParser) -> bool fails { LaunchError } {
+    let v = cond_parse_not(mut p)?
+    let running = true
+    while running && p.pos < p.tokens.len() && p.tokens[p.pos].kind == 9u8 {
+        p.pos += 1u64
+        let rhs = cond_parse_not(mut p)?
+        v = v && rhs
+    }
+    v
+}
+
+priv fn cond_parse_or(mut p: CondParser) -> bool fails { LaunchError } {
+    let v = cond_parse_and(mut p)?
+    let running = true
+    while running && p.pos < p.tokens.len() && p.tokens[p.pos].kind == 10u8 {
+        p.pos += 1u64
+        let rhs = cond_parse_and(mut p)?
+        v = v || rhs
+    }
+    v
+}
+
+priv fn eval_condition_expr(text: str) -> bool fails { LaunchError } {
+    let tokens = cond_tokenize(text)?
+    if tokens.len() == 0u64 {
+        fail lerr("empty condition expression")
+    }
+    let p = CondParser { tokens, pos: 0u64 }
+    let v = cond_parse_or(mut p)?
+    if p.pos != p.tokens.len() {
+        fail lerr("unexpected trailing tokens in condition '${text}'")
+    }
+    v
+}
+
+priv fn parse_enabled_value(
+    value: view YamlValue,
+    args: Vec<LaunchArgValue>,
+) -> bool fails { LaunchError } {
+    match value {
+        .Bool { value: b } => {
+            return b
+        },
+        _ => {
+            let raw = match scalar_text(value) {
+                .Some(v) => v,
+                .None => fail lerr("condition must be a boolean or expression"),
+            }
+            let text = substitute_launch_str(raw, args.clone())?
+            return eval_condition_expr(text)?
+        },
+    }
+}
+
+priv fn parse_hook_command(
+    v: view YamlValue,
+    args: Vec<LaunchArgValue>,
+    event: u8,
+) -> LaunchHook fails { LaunchError } {
+    match v {
+        .Str { value } => {
+            let text = substitute_launch_str(value.clone(), args)?
+            if std.text.len(text) == 0u64 {
+                fail lerr("hook command must not be empty")
+            }
+            let args_out = Vec.new<str>()
+            args_out.push("-c".clone())
+            args_out.push(text)
+            LaunchHook { event, program: "sh".clone(), args: args_out }
+        },
+        .Seq { items } => {
+            let iv = items.view_of()
+            if iv.len() == 0u64 {
+                fail lerr("hook command sequence must not be empty")
+            }
+            let program_raw = match scalar_text(iv[0]) {
+                .Some(x) => x,
+                .None => fail lerr("hook program must be a scalar"),
+            }
+            let program = substitute_launch_str(program_raw, args.clone())?
+            if std.text.len(program) == 0u64 {
+                fail lerr("hook program must not be empty")
+            }
+            let args_out = Vec.new<str>()
+            let i: u64 = 1u64
+            while i < iv.len() {
+                let a = match scalar_text(iv[i]) {
+                    .Some(x) => x,
+                    .None => fail lerr("hook arguments must be scalars"),
+                }
+                args_out.push(substitute_launch_str(a, args.clone())?)
+                i += 1u64
+            }
+            LaunchHook { event, program, args: args_out }
+        },
+        _ => fail lerr("hook command must be a scalar or sequence"),
+    }
+}
+
+priv fn parse_launch_hooks(
+    value: view YamlValue,
+    args: Vec<LaunchArgValue>,
+) -> Vec<LaunchHook> fails { LaunchError } {
+    let out = Vec.new<LaunchHook>()
+    let entries = match value {
+        .Map { entries } => entries,
+        _ => fail lerr("node field 'hooks' must be a mapping"),
+    }
+    let ev = entries.view_of()
+    let i: u64 = 0u64
+    while i < ev.len() {
+        let key = ev[i].key.clone()
+        let event: u8 = if key == "on_start" {
+            0u8
+        } else if key == "on_ready" {
+            1u8
+        } else if key == "on_exit" {
+            2u8
+        } else {
+            fail lerr("unknown hook '${key}' (use on_start, on_ready or on_exit)")
+        }
+        out.push(parse_hook_command(ev[i].value, args.clone(), event)?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn launch_hook_event_name(event: u8) -> str {
+    match event {
+        0u8 => "on_start".clone(),
+        1u8 => "on_ready".clone(),
+        2u8 => "on_exit".clone(),
+        _ => "unknown".clone(),
+    }
+}
+
+priv fn launch_run_hook(
+    h: LaunchHook,
+    cwd: str,
+    env: Vec<str>,
+    node_name: str,
+    exit_code: u8,
+) -> u8 needs { std.sys.Process } {
+    let event_name = launch_hook_event_name(h.event)
+    let hook_env = env.clone()
+    hook_env.push("FLESH_EVENT=${event_name}")
+    hook_env.push("FLESH_NODE=${node_name}")
+    hook_env.push("FLESH_EXIT_CODE=${exit_code}")
+    let cmd = std.sys.Command {
+        program: h.program.clone(),
+        args: h.args.clone(),
+        cwd: cwd.clone(),
+        env: .Some(hook_env),
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: 0u64,
+        raw_win_args: .None,
+    }
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        0u8
+    } catch {
+        std.sys.Nonzero { output } => match output.status {
+            std.sys.Exit.Code { code } => code,
+            _ => 1u8,
+        },
+        std.sys.IoError { .. } => 127u8,
+    }
+}
+
+priv fn launch_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn launch_prefix_ci(text: str, prefix: str) -> bool {
+    if std.text.len(prefix) > std.text.len(text) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < std.text.len(prefix) {
+        if launch_ascii_lower(std.text.byte(text, i))
+            != launch_ascii_lower(std.text.byte(prefix, i))
+        {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// 0=debug, 1=info, 2=warn, 3=error.
+priv fn launch_line_level(text: str) -> u8 {
+    let t = std.text.trim(text)
+    if launch_prefix_ci(t.clone(), "[debug]") || launch_prefix_ci(t.clone(), "debug:")
+        || launch_prefix_ci(t.clone(), "dbg:")
+    {
+        return 0u8
+    }
+    if launch_prefix_ci(t.clone(), "[warn]") || launch_prefix_ci(t.clone(), "warn:")
+        || launch_prefix_ci(t.clone(), "warning:")
+        || launch_prefix_ci(t.clone(), "[warning]")
+    {
+        return 2u8
+    }
+    if launch_prefix_ci(t.clone(), "[error]") || launch_prefix_ci(t.clone(), "error:")
+        || launch_prefix_ci(t.clone(), "fatal:")
+        || launch_prefix_ci(t.clone(), "[fatal]")
+    {
+        return 3u8
+    }
+    1u8
+}
+
+priv fn launch_append_log(path: str, text: str) -> bool needs { std.sys.Fs } {
+    if std.text.len(path) == 0u64 {
+        return false
+    }
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path.clone(), std.sys.OpenHow.Append)?)
+    } catch {
+        _ => .None
+    }
+    match fd_opt {
+        .Some(fd) => {
+            let b = std.bytes.of_str(text)
+            let ok: bool = try {
+                std.sys.Fs.write_all(fd, b.view_of())?
+                true
+            } catch {
+                _ => false
+            }
+            std.sys.Fs.close_quiet(move fd)
+            ok
+        },
+        .None => false,
+    }
+}
+
+priv fn launch_code_in_list(codes: Vec<u64>, code: u8) -> bool {
+    let c = code.to_u64()
+    let i: u64 = 0u64
+    while i < codes.len() {
+        if codes[i] == c {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// mode: 0 any, 1 success, 2 failure, 3 explicit code list.
+priv fn launch_should_respawn(mode: u8, codes: Vec<u64>, code: u8) -> bool {
+    if mode == 0u8 {
+        return true
+    }
+    if mode == 1u8 {
+        return code == 0u8
+    }
+    if mode == 2u8 {
+        return code != 0u8
+    }
+    if mode == 3u8 {
+        return launch_code_in_list(codes, code)
+    }
+    false
+}
+
+priv fn parse_respawn_policy(
+    value: view YamlValue,
+    args: Vec<LaunchArgValue>,
+) -> (u8, Vec<u64>) fails { LaunchError } {
+    let codes = Vec.new<u64>()
+    match value {
+        .Seq { items } => {
+            let iv = items.view_of()
+            if iv.len() == 0u64 {
+                fail lerr("node field 'respawn_on' code list must not be empty")
+            }
+            let i: u64 = 0u64
+            while i < iv.len() {
+                let raw = match scalar_text(iv[i]) {
+                    .Some(v) => substitute_launch_str(v, args.clone())?,
+                    .None => fail lerr("node field 'respawn_on' codes must be integers"),
+                }
+                let parsed: Option<u64> = try { .Some(std.num.parse_u64(raw)?) } catch { _ => .None }
+                match parsed {
+                    .Some(c) => {
+                        if c > 255u64 {
+                            fail lerr("node field 'respawn_on' codes must be 0..255")
+                        }
+                        codes.push(c)
+                    },
+                    .None => fail lerr("node field 'respawn_on' codes must be integers"),
+                }
+                i += 1u64
+            }
+            return (3u8, codes)
+        },
+        _ => {
+            let raw = match scalar_text(value) {
+                .Some(v) => v,
+                .None => fail lerr("node field 'respawn_on' must be a policy or code list"),
+            }
+            let text = substitute_launch_str(raw, args)?
+            if text == "any" || text == "always" {
+                return (0u8, codes)
+            }
+            if text == "success" {
+                return (1u8, codes)
+            }
+            if text == "failure" || text == "nonzero" {
+                return (2u8, codes)
+            }
+            fail lerr("node field 'respawn_on' must be any, success, failure or a list of exit codes")
+        },
+    }
+}
+
+priv fn launch_text_contains(haystack: str, needle: str) -> bool {
+    try {
+        let _ = std.text.find_from(haystack, needle, 0u64)?
+        true
+    } catch {
+        _ => false,
+    }
+}

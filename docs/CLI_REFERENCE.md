@@ -83,9 +83,14 @@ flesh launch [blood build flags...] <package> <launch> [--arg name=value ...]
   needs `package` and `executable`; optional `name` (defaults to
   `executable`), `args` (sequence), `env` (mapping), `params` (mapping of
   non-null scalars), `namespace`, `remappings` (mapping or `from:=to`
-  sequence), `respawn` (boolean) and `respawn_delay_ms` (or `respawn_delay`
-  seconds, default 500 ms). Include entries accept `{ package?, file|launch,
-  args?, namespace?, remappings? }` and load `<package>/launch/<file>.yaml`;
+  sequence), `respawn` (boolean), `respawn_delay_ms` (or `respawn_delay`
+  seconds, default 500 ms), `respawn_max`, `respawn_max_delay_ms` (or
+  `respawn_max_delay`), `respawn_on` (`any`/`always`, `success`, `failure`/
+  `nonzero`, or an exit-code sequence `0..255`), `enabled`, `on_exit`,
+  `shutdown_timeout_ms`, `hooks`, `readiness`, `log_level`, `log_file` and
+  `log_console`. Top-level supports `shutdown_timeout_ms` (default 2000 ms).
+  Include entries accept `{ package?, file|launch, args?, namespace?,
+  remappings?, enabled? }` and load `<package>/launch/<file>.yaml`;
   includes may nest and cycles, missing files and duplicate fully-qualified
   node labels are errors. Namespaces compose as `/a/b`; remappings merge
   outer-to-inner with later rules winning. Supported YAML subset:
@@ -97,7 +102,11 @@ flesh launch [blood build flags...] <package> <launch> [--arg name=value ...]
   `${name}` placeholders in scalar node fields substitute launch arguments;
   undeclared `--arg` names, duplicate argument declarations and unknown
   placeholders fail validation before building or spawning. An argument with
-  a `null` default is required and must be supplied via `--arg`.
+  a `null` default is required and must be supplied via `--arg`. Node and
+  include `enabled` accept a YAML boolean or a condition expression after
+  placeholder substitution: comparisons `==`, `!=`, `<`, `<=`, `>`, `>=`,
+  boolean `not`/`!`, `and`/`&&`, `or`/`||`, quoted or bare operands and
+  parentheses. Disabled includes are skipped before resolving their file.
 - Launch always builds all distinct node entries once in a temporary staged
   workspace (current workspace packages plus active-underlay dependencies and
   message generation), without modifying source workspaces, then removes the
@@ -110,17 +119,33 @@ flesh launch [blood build flags...] <package> <launch> [--arg name=value ...]
 - Launch sets `FLESH_NAMESPACE` and `FLESH_REMAPPINGS` for namespaced or
   remapped nodes (after node `env`, overriding those keys); core `Node.open`
   applies them to node identity, topics and services.
+- Lifecycle/readiness hooks: node `hooks` maps `on_start`, `on_ready` and
+  `on_exit` to a shell command string (`sh -c`) or an argv sequence; hooks
+  inherit the child environment plus `FLESH_EVENT`, `FLESH_NODE` and
+  `FLESH_EXIT_CODE`, and their exit codes are logged. Node `readiness` accepts
+  `log` (substring matched in stdout/stderr), `delay_ms` and `timeout_ms`;
+  ready is announced once both delay and log (if configured) match, running
+  `on_ready` hooks. A readiness timeout stops the launch with exit 1. Hooks
+  run for every respawn generation.
+- Logging: `log_level` is `debug`, `info` (default), `warn` or `error`, based
+  on leading `debug:`/`[debug]`, `warn:`/`warning:`/`[warn]`,
+  `error:`/`fatal:`/`[error]` markers (unmarked lines are info). `log_file`
+  appends filtered lines with the `[label] ` prefix to a file relative to the
+  launch-owner package root; `log_console: false` suppresses console output
+  for those filtered lines while still writing the file.
 - Child stdout and stderr are merged and every line is prefixed with
   `[<label>] ` (namespace path plus node name when namespaced). A non-respawn
-  child exit nonzero sends SIGTERM (then SIGKILL after a short grace period)
+  child exit nonzero sends SIGTERM (then SIGKILL after the shutdown window)
   to siblings and the launcher exits 1. A child exiting 0 does not stop
   siblings. `respawn: true` restarts an exited child after its delay (doubling
   per attempt up to `respawn_max_delay_ms`) without stopping siblings;
-  `respawn_max` limits restarts and `respawn_max_delay_ms` caps backoff.
-  `on_exit: ignore` ignores nonzero exits; `on_exit: shutdown` stops siblings
-  on any exit while preserving the exit status. Stopping the launch kills
-  current children and suppresses respawn. Ctrl-C/SIGTERM stops all children
-  and returns 130/143.
+  `respawn_max` limits restarts, `respawn_max_delay_ms` caps backoff and
+  `respawn_on` filters which exit codes respawn (default any). `on_exit:
+  ignore` ignores nonzero exits; `on_exit: shutdown` stops siblings on any
+  exit while preserving the exit status. Stopping the launch sends SIGTERM to
+  current children, suppresses respawn, and independently sends SIGKILL to
+  each child after its `shutdown_timeout_ms` window (top-level default 2000 ms,
+  node override). Ctrl-C/SIGTERM stops all children and returns 130/143.
 - A node may declare at most 32 parameters, names are at most 64 bytes and
   canonical values at most 256 bytes, with at most 4096 bytes of encoded
   parameter section (and 8192 bytes total discovery metadata).
@@ -172,11 +197,13 @@ flesh param dump <node-name|id> [--timeout-ms N]
   value. Invalid values, unknown parameters, nodes without a parameter
   service, missing nodes/targets and timeouts exit 1; negative numeric values
   are accepted as the value positional; usage errors exit 2.
-- `param watch` prints the current canonical value, then one line per change
-  observed in live discovery metadata until `--count N` changes (default 1;
-  0 = until timeout/interrupt) or `--timeout-ms` expires. `--timeout-ms`
-  defaults to 0 (no deadline) for watch; timeout/missing node/parameter exit 1.
-  Node names match with or without a leading `/`.
+- `param watch` takes one initial discovery snapshot for target resolution and
+  the current value, then listens for `flesh/parameter_event` frames from the
+  target node while advertising its own event peer (no metadata polling).
+  It prints one line per change until `--count N` changes (default 1; 0 =
+  until timeout/interrupt) or `--timeout-ms` expires. `--timeout-ms` defaults
+  to 0 (no deadline) for watch; timeout/missing node/parameter exit 1. Node
+  names match with or without a leading `/`.
 - `topic list` aggregates topics announced by active nodes plus control-plane
   activity, showing type, lane, publisher/subscriber counts, and observed
   frames.
@@ -195,10 +222,13 @@ flesh service info <service> [--timeout-ms N]
 flesh service call <service> <Package.Service> <json> [--timeout-ms N]
 ```
 
-All four read live discovery metadata v6 (default timeout 1300 ms). Version
-1/2 nodes are still observed for nodes/topics/params and v3/v4 nodes for their
-services; v4+ nodes advertise clients/activity, v5 adds latency, client-side
-counters and actions, and v6 adds advertised action clients.
+All four read live discovery metadata v7 (default timeout 1300 ms), while
+accepting v1-v6 packets. Version 1/2 nodes are still observed for
+nodes/topics/params and v3/v4 nodes for their services; v4+ nodes advertise
+clients/activity, v5 adds latency, client-side counters and actions, v6 adds
+advertised action clients, and v7 adds active action goals plus action client
+activity/latency. Service/action calls fragment payloads above 60,000 bytes up
+to 1 MiB.
 
 - `list` groups active servers and clients by `(service name, type name,
   schema id)` and prints SERVICE, TYPE, SCHEMA (16-digit hex), SERVERS,
@@ -231,38 +261,44 @@ counters and actions, and v6 adds advertised action clients.
 flesh action list [--timeout-ms N]
 flesh action info <action> [--timeout-ms N]
 flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N]
+flesh action cancel <action> <goal-id> [--timeout-ms N]
 ```
 
-- All three read live discovery metadata v6 (default timeout 1300 ms; action
+- All four read live discovery metadata v7 (default timeout 1300 ms; action
   call default timeout 3000 ms). Action definitions live in
   `<package>/actions/*.action` with Goal/Result/Feedback sections separated by
   `---`.
 - `list` groups active action servers and clients by `(action name, type,
-  schema id)` and prints ACTION, TYPE, SCHEMA, SERVERS, CLIENTS, GOALS,
+  schema id)` and prints ACTION, TYPE, SCHEMA, SERVERS, CLIENTS, ACTIVE, GOALS,
   FEEDBACKS and CANCELS columns; client-only actions appear with zero servers.
   With no active actions or clients it prints `No active actions found` and
   exits 0.
 - `info` prints action id, group count and one section per distinct
   `(type, schema)` with active servers (node name/id, host, control port,
-  goals, feedbacks, cancels and last caller) plus active clients (node
-  name/id, host and control port).
+  goals, feedbacks, cancels and last caller) and their active goals
+  (`goal=<id> caller=<node/id> status=<running|cancel-requested> age=<ms>ms`)
+  plus active clients (node name/id, host, control port and
+  attempts/successes/failures/timeouts/in-flight/last/max latency counters).
 - `call` finds the local `.action` definition, encodes `<goal-json>` using the
-  same JSON field rules as `topic pub`/`service call`, waits for a matching
-  action schema server within the timeout, sends the goal with 100 ms retries,
-  prints each received feedback as `feedback:` plus `field: value` lines, and
-  finishes with `status: <Succeeded|Canceled|Aborted|Rejected>` and result
-  fields. `--cancel-after-ms N` sends a cancel frame N ms after goal start
-  while continuing to wait for the final result. Missing definitions/JSON/
-  server, schema mismatch, malformed frames or timeout exit 1; usage errors
-  exit 2.
+  same JSON field rules as `topic pub`/`service call`, prints the generated
+  `goal: <id>`, waits for a matching action schema server within the timeout,
+  sends the goal with 100 ms retries (fragmenting above 60,000 bytes up to
+  1 MiB), prints each received feedback as `feedback:` plus `field: value`
+  lines, and finishes with `status: <Succeeded|Canceled|Aborted|Rejected>`
+  and result fields. `--cancel-after-ms N` sends a cancel frame N ms after
+  goal start while continuing to wait for the final result. Missing
+  definitions/JSON/server, schema mismatch, malformed frames or timeout exit
+  1; usage errors exit 2.
+- `cancel` locates the active goal id in live metadata and sends admin-cancel
+  frames to its server; unknown active goals exit 1.
 
 ## Topic tools
 
 ```sh
-flesh topic pub <topic> <Message> <json> [--rate HZ] [--count N]
+flesh topic pub <topic> <Message|Tensor> <json> [--rate HZ] [--count N]
                  [--lane critical|best-effort] [--peer HOST:PORT]...
                  [--discovery-ms N] [--quiet]
-flesh topic echo <topic> [--count N] [--timeout-ms N]
+flesh topic echo <topic> [--count N] [--timeout-ms N] [--tensor] [--full]
 flesh topic hz <topic> [--count N] [--timeout-ms N]
 ```
 
@@ -275,15 +311,26 @@ flesh topic hz <topic> [--count N] [--timeout-ms N]
   while keeping the final summary. `--lane` defaults to the lane inferred from source
   `advertise`/`subscribe` calls (or `critical`). Peers come from `--peer`,
   `FLESH_PEERS`, or discovery.
+- `topic pub` with `<Message>` = `Tensor` (or `flesh.Tensor`) publishes a
+  bulk tensor from JSON `{"dtype":"f32","shape":[2,2],"data":[...]}`. Dtypes
+  are `f32|f16|bf16|i8|u8|i32|i64|bool`; `dtype` defaults to `f32`, `shape`
+  defaults to `[len(data)]` when omitted, and omitted `data` produces zeros.
+  `--peer HOST:PORT` and discovered peer beacons use bulk TCP ports. Each
+  publish prints `pub <topic> seq=<n> peers=<delivered>/<total> bytes=<n>` and
+  the final summary.
 - `echo` listens for matching topic frames, decodes known message schemas, and
   prints fields (or raw hex for unknown schemas). `--count 1` reads a single
-  message (the former `--once` spelling was removed).
-- `hz` prints average receive rate for a topic.
-- These tools use the control plane; bulk tensor topics are not published or
-  decoded by `topic pub/echo/hz`. `topic echo`/`hz` detect statically declared
-  bulk/tensor topics and exit 1 with a clear control-plane-only diagnostic
-  instead of waiting for a timeout; `topic pub --lane bulk` likewise reports
-  control-lanes-only.
+  message (the former `--once` spelling was removed). For bulk/tensor topics
+  (auto-detected from static source declarations or forced with `--tensor`),
+  `echo` listens on an ephemeral TCP bulk port, advertises it via discovery,
+  and prints `tensor: <topic>` plus dtype/shape/numel/bytes/seq/sender and a
+  data preview (up to 16 values; `--full` prints all values). A tensor echo
+  timeout exits 1.
+- `hz` prints average receive rate for a control topic; bulk tensor topics
+  report a diagnostic pointing at `flesh topic echo <topic>`.
+- `topic pub` control lanes are `critical`/`best-effort`; `--lane bulk`
+  remains rejected because tensor publication uses the `Tensor` message
+  form.
 
 ## Completion and version
 
@@ -307,7 +354,8 @@ already-typed `--help`. It returns:
 - commands/subcommands and flags, including `launch` (`--arg`, build flags),
   `param` (`--count`, `--timeout-ms`, `get`/`set`/`watch`/`list`/`dump`),
   `service` (`list`, `type`, `info`, `call`), and `action` (`list`, `info`,
-  `call`, `--timeout-ms`, `--cancel-after-ms`);
+  `call`, `cancel`, `--timeout-ms`, `--cancel-after-ms`); `topic pub` offers
+  the `Tensor` message name and `topic echo` offers `--tensor` and `--full`;
 - `run` packages/nodes and `--param`, plus `launch` packages and launch file
   names (from visible workspaces);
 - Message names (including `topic pub <topic>` message types filtered

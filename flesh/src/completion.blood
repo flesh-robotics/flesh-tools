@@ -736,6 +736,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                             workspace_roots(find_workspace_root()),
                             mut candidates,
                         )
+                        add_candidate(mut candidates, "Tensor")
                     } else if posargs.len() == 2u64 {
                         let msg_name = posargs[1].clone()
                         match collect_messages_roots(workspace_roots(find_workspace_root())) {
@@ -772,7 +773,8 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                 if std.text.starts_with(prefix, "-") {
                     if sub == "echo" {
                         add_flags(mut candidates, [
-                            "--count".clone(), "--timeout-ms".clone(), "--help".clone(),
+                            "--count".clone(), "--timeout-ms".clone(), "--tensor".clone(),
+                            "--full".clone(), "--help".clone(),
                         ])
                     } else if sub == "hz" {
                         add_flags(mut candidates, [
@@ -985,6 +987,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             add_candidate(mut candidates, "list")
             add_candidate(mut candidates, "info")
             add_candidate(mut candidates, "call")
+            add_candidate(mut candidates, "cancel")
             add_candidate(mut candidates, "help")
             add_candidate(mut candidates, "--help")
         } else {
@@ -998,6 +1001,15 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                     add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
                 } else if count_positionals(words, 2u64) == 0u64 {
                     add_active_action_candidates(mut candidates)
+                }
+            } else if sub == "cancel" {
+                if std.text.starts_with(prefix, "-") {
+                    add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
+                } else {
+                    let posargs = positional_words(words, 2u64)
+                    if posargs.len() == 0u64 {
+                        add_active_action_candidates(mut candidates)
+                    }
                 }
             } else if sub == "call" {
                 if std.text.starts_with(prefix, "-") {
@@ -1142,8 +1154,9 @@ complete -o default -F _flesh_complete flesh
     if shell == "zsh" {
         say(r#"#compdef flesh
 _flesh_complete() {
-    local -a candidates
-    candidates=(${(f)"$(env FLESH_COMPLETE_SHELL=1 flesh __complete "${words[@]:1}" 2>/dev/null)"})
+    local -a candidates cmd_words
+    cmd_words=("${(@)words[2,-1]}")
+    candidates=(${(f)"$(env FLESH_COMPLETE_SHELL=1 flesh __complete "${cmd_words[@]}" 2>/dev/null)"})
     if (( ${#candidates} == 0 )); then
         return 1
     fi
@@ -1158,7 +1171,17 @@ compdef _flesh_complete flesh
         return 0u8
     }
     if shell == "fish" {
-        say(r#"complete -c flesh -f -a '(env FLESH_COMPLETE_SHELL=1 flesh __complete (commandline -opc)[2..-1] (commandline -ct))'
+        say(r#"function __flesh_complete
+    set -l args (commandline -opc)[2..-1]
+    set -l cur (commandline -ct)
+    if test -z "$cur"
+        set -a args ""
+    else
+        set -a args "$cur"
+    end
+    env FLESH_COMPLETE_SHELL=1 flesh __complete $args
+end
+complete -c flesh -f -a '(__flesh_complete)'
 "#)
         return 0u8
     }

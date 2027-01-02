@@ -75,6 +75,27 @@ pub struct MetaActionActivity {
     pub last_client_id: u64,
 }
 
+pub struct MetaActionGoal {
+    pub action_id: u32,
+    pub schema_id: u64,
+    pub goal_id: u64,
+    pub client_id: u64,
+    pub status_tag: u8,
+    pub age_ms: u64,
+}
+
+pub struct MetaActionClientActivity {
+    pub action_id: u32,
+    pub schema_id: u64,
+    pub attempts: u64,
+    pub successes: u64,
+    pub failures: u64,
+    pub timeouts: u64,
+    pub inflight: u64,
+    pub last_latency_us: u64,
+    pub max_latency_us: u64,
+}
+
 pub struct NodeMetaInfo {
     pub robot_id: u64,
     pub name: str,
@@ -87,6 +108,8 @@ pub struct NodeMetaInfo {
     pub actions: Vec<MetaAction>,
     pub action_clients: Vec<MetaActionClient>,
     pub action_activity: Vec<MetaActionActivity>,
+    pub action_goals: Vec<MetaActionGoal>,
+    pub action_client_activity: Vec<MetaActionClientActivity>,
 }
 
 pub struct NodeInfo {
@@ -105,6 +128,8 @@ pub struct NodeInfo {
     pub actions: Vec<MetaAction>,
     pub action_clients: Vec<MetaActionClient>,
     pub action_activity: Vec<MetaActionActivity>,
+    pub action_goals: Vec<MetaActionGoal>,
+    pub action_client_activity: Vec<MetaActionClientActivity>,
 }
 
 pub struct ActiveTopicInfo {
@@ -483,7 +508,9 @@ priv fn parse_metadata(data: [u8], n: u64) -> Option<NodeMetaInfo> {
         return .None
     }
     let version = data[4]
-    if version != 1u8 && version != 2u8 && version != 3u8 && version != 4u8 && version != 5u8 && version != 6u8 {
+    if version != 1u8 && version != 2u8 && version != 3u8 && version != 4u8 && version != 5u8
+        && version != 6u8 && version != 7u8
+    {
         return .None
     }
     let rid = std.bytes.load_u64_le(data, 6u64)
@@ -890,6 +917,79 @@ priv fn parse_metadata(data: [u8], n: u64) -> Option<NodeMetaInfo> {
             acli += 1u64
         }
     }
+    let action_goals = Vec.new<MetaActionGoal>()
+    let action_client_activity = Vec.new<MetaActionClientActivity>()
+    if version >= 7u8 {
+        if mut_pos + 2u64 > n {
+            return .None
+        }
+        let gcount = std.bytes.load_u16_le(data, mut_pos).to_u64()
+        mut_pos += 2u64
+        if gcount > 16u64 {
+            return .None
+        }
+        let gi: u64 = 0u64
+        while gi < gcount {
+            if mut_pos + 37u64 > n {
+                return .None
+            }
+            let action_id = std.bytes.load_u32_le(data, mut_pos)
+            let schema_id = std.bytes.load_u64_le(data, mut_pos + 4u64)
+            let goal_id = std.bytes.load_u64_le(data, mut_pos + 12u64)
+            let client_id = std.bytes.load_u64_le(data, mut_pos + 20u64)
+            let status_tag = data[mut_pos + 28u64]
+            if status_tag != 1u8 && status_tag != 2u8 {
+                return .None
+            }
+            let age_ms = std.bytes.load_u64_le(data, mut_pos + 29u64)
+            mut_pos += 37u64
+            action_goals.push(MetaActionGoal {
+                action_id,
+                schema_id,
+                goal_id,
+                client_id,
+                status_tag,
+                age_ms,
+            })
+            gi += 1u64
+        }
+        if mut_pos + 2u64 > n {
+            return .None
+        }
+        let cacount = std.bytes.load_u16_le(data, mut_pos).to_u64()
+        mut_pos += 2u64
+        if cacount > 32u64 {
+            return .None
+        }
+        let cai: u64 = 0u64
+        while cai < cacount {
+            if mut_pos + 68u64 > n {
+                return .None
+            }
+            let action_id = std.bytes.load_u32_le(data, mut_pos)
+            let schema_id = std.bytes.load_u64_le(data, mut_pos + 4u64)
+            let attempts = std.bytes.load_u64_le(data, mut_pos + 12u64)
+            let successes = std.bytes.load_u64_le(data, mut_pos + 20u64)
+            let failures = std.bytes.load_u64_le(data, mut_pos + 28u64)
+            let timeouts = std.bytes.load_u64_le(data, mut_pos + 36u64)
+            let inflight = std.bytes.load_u64_le(data, mut_pos + 44u64)
+            let last_latency_us = std.bytes.load_u64_le(data, mut_pos + 52u64)
+            let max_latency_us = std.bytes.load_u64_le(data, mut_pos + 60u64)
+            mut_pos += 68u64
+            action_client_activity.push(MetaActionClientActivity {
+                action_id,
+                schema_id,
+                attempts,
+                successes,
+                failures,
+                timeouts,
+                inflight,
+                last_latency_us,
+                max_latency_us,
+            })
+            cai += 1u64
+        }
+    }
     if mut_pos != n {
         return .None
     }
@@ -905,6 +1005,8 @@ priv fn parse_metadata(data: [u8], n: u64) -> Option<NodeMetaInfo> {
         actions,
         action_clients,
         action_activity,
+        action_goals,
+        action_client_activity,
     })
 }
 
@@ -947,6 +1049,8 @@ priv fn update_nodes(
                     actions: n.actions.clone(),
                     action_clients: n.action_clients.clone(),
                     action_activity: n.action_activity.clone(),
+                    action_goals: n.action_goals.clone(),
+                    action_client_activity: n.action_client_activity.clone(),
                 })
                 found = true
             }
@@ -967,6 +1071,8 @@ priv fn update_nodes(
                 actions: n.actions.clone(),
                 action_clients: n.action_clients.clone(),
                 action_activity: n.action_activity.clone(),
+                action_goals: n.action_goals.clone(),
+                action_client_activity: n.action_client_activity.clone(),
             })
         }
         i += 1u64
@@ -988,6 +1094,8 @@ priv fn update_nodes(
             actions: Vec.new<MetaAction>(),
             action_clients: Vec.new<MetaActionClient>(),
             action_activity: Vec.new<MetaActionActivity>(),
+            action_goals: Vec.new<MetaActionGoal>(),
+            action_client_activity: Vec.new<MetaActionClientActivity>(),
         })
     }
     out
@@ -1020,6 +1128,8 @@ priv fn update_node_meta(
                 actions: meta.actions.clone(),
                 action_clients: meta.action_clients.clone(),
                 action_activity: meta.action_activity.clone(),
+                action_goals: meta.action_goals.clone(),
+                action_client_activity: meta.action_client_activity.clone(),
             })
         } else {
             out.push(NodeInfo {
@@ -1038,6 +1148,8 @@ priv fn update_node_meta(
                 actions: n.actions.clone(),
                 action_clients: n.action_clients.clone(),
                 action_activity: n.action_activity.clone(),
+                action_goals: n.action_goals.clone(),
+                action_client_activity: n.action_client_activity.clone(),
             })
         }
         i += 1u64
