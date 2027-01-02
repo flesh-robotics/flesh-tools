@@ -5,11 +5,11 @@ priv const PARAM_SERVICE_TYPE_NAME: str = "flesh.SetParameter";
 priv const PARAM_SERVICE_SCHEMA_CANONICAL: str = "flesh.SetParameter{request:name:str;value:str;response:ok:bool;value:str;error:str;}";
 
 priv fn param_usage() needs { std.sys.Stdio } {
-    eprint("usage: flesh param get <node-name|id> <param-name> [--timeout-ms N] [--help]\n")
+    eprint("usage: flesh param get <node-name|id> <param-name> [--timeout-ms N] [--json] [--help]\n")
     eprint("       flesh param set <node-name|id> <param-name> <value> [--timeout-ms N] [--help]\n")
     eprint("       flesh param watch <node-name|id> <param-name> [--count N] [--timeout-ms N] [--help]\n")
-    eprint("       flesh param list <node-name|id> [--timeout-ms N] [--help]\n")
-    eprint("       flesh param dump <node-name|id> [--timeout-ms N] [--help]\n")
+    eprint("       flesh param list <node-name|id> [--timeout-ms N] [--json] [--help]\n")
+    eprint("       flesh param dump <node-name|id> [--timeout-ms N] [--json] [--help]\n")
 }
 
 priv fn strip_leading_slash(s: str) -> str {
@@ -701,12 +701,16 @@ pub fn cmd_param(argv: Vec<str>) -> u8 needs {
     let have_value = false
     let count: u64 = 1u64
     let timeout_ms: u64 = if sub == "watch" { 0u64 } else { 1300u64 }
+    let json_mode = false
     let i: u64 = 1u64
     while i < argv.len() {
         let a = argv[i]
         if a == "-h" || a == "--help" {
             param_usage()
             return 0u8
+        } else if a == "--json" {
+            json_mode = true
+            i += 1u64
         } else if a == "--timeout-ms" {
             if i + 1u64 >= argv.len() {
                 eprint("${red("error:")} --timeout-ms requires a value\n")
@@ -843,7 +847,30 @@ pub fn cmd_param(argv: Vec<str>) -> u8 needs {
             eprint("${red("error:")} parameter '${param_name}' not found on node ${label}\n")
             return 1u8
         }
-        say("${pvalue}\n")
+        if json_mode {
+            say("{\"node\":${json_str(label)},\"id\":${n.robot_id},\"name\":${json_str(param_name)},\"value\":${json_str(pvalue)}}\n")
+        } else {
+            say("${pvalue}\n")
+        }
+        return 0u8
+    }
+    if json_mode {
+        let out = "["
+        let pj: u64 = 0u64
+        while pj < n.params.len() {
+            if pj > 0u64 {
+                out.push(",")
+            }
+            let pr = n.params[pj]
+            if sub == "dump" {
+                out.push("{\"name\":${json_str(pr.name)},\"type\":${json_str(param_type_name(pr.type_tag))},\"type_tag\":${pr.type_tag},\"value\":${json_str(pr.value)}}")
+            } else {
+                out.push("{\"name\":${json_str(pr.name)},\"type\":${json_str(param_type_name(pr.type_tag))},\"type_tag\":${pr.type_tag}}")
+            }
+            pj += 1u64
+        }
+        out.push("]\n")
+        say(out)
         return 0u8
     }
     let rows = Vec.new<Vec<str>>()

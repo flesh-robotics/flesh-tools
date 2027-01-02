@@ -51,7 +51,7 @@ priv struct ActionEndpoint {
 
 priv fn action_usage() needs { std.sys.Stdio } {
     eprint("usage: flesh action list [--timeout-ms N] [--help]\n")
-    eprint("       flesh action info <action> [--timeout-ms N] [--help]\n")
+    eprint("       flesh action info <action> [--timeout-ms N] [--json] [--help]\n")
     eprint("       flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N] [--help]\n")
     eprint("       flesh action cancel <action> <goal-id> [--timeout-ms N] [--help]\n")
 }
@@ -297,14 +297,18 @@ pub fn cmd_action_list(argv: Vec<str>) -> u8 needs {
     std.os.Libc,
 } {
     if action_has_help(argv) {
-        eprint("usage: flesh action list [--timeout-ms N] [--help]\n")
+        eprint("usage: flesh action list [--timeout-ms N] [--json] [--help]\n")
         return 0u8
     }
     let timeout_ms: u64 = 1300u64
+    let json_mode = false
     let i: u64 = 0u64
     while i < argv.len() {
         let a = argv[i]
-        if a == "--timeout-ms" {
+        if a == "--json" {
+            json_mode = true
+            i += 1u64
+        } else if a == "--timeout-ms" {
             if i + 1u64 >= argv.len() {
                 eprint("${red("error:")} --timeout-ms requires a value\n")
                 return 2u8
@@ -332,6 +336,33 @@ pub fn cmd_action_list(argv: Vec<str>) -> u8 needs {
         .None => return 1u8,
     }
     let groups = collect_action_groups(obs.nodes)
+    if json_mode {
+        let out = "["
+        let gi: u64 = 0u64
+        while gi < groups.len() {
+            if gi > 0u64 {
+                out.push(",")
+            }
+            let g = groups[gi]
+            let goals: u64 = 0u64
+            let feedbacks: u64 = 0u64
+            let cancels: u64 = 0u64
+            let active: u64 = 0u64
+            let si: u64 = 0u64
+            while si < g.servers.len() {
+                goals += g.servers[si].goals
+                feedbacks += g.servers[si].feedbacks
+                cancels += g.servers[si].cancels
+                active += g.servers[si].active_goals.len()
+                si += 1u64
+            }
+            out.push("{\"name\":${json_str(g.name)},\"type\":${json_str(g.type_name)},\"action_id\":${g.action_id},\"schema_id\":${g.schema_id},\"schema\":${json_hex64(g.schema_id)},\"servers\":${g.servers.len()},\"clients\":${g.clients.len()},\"active\":${active},\"goals\":${goals},\"feedbacks\":${feedbacks},\"cancels\":${cancels}}")
+            gi += 1u64
+        }
+        out.push("]\n")
+        say(out)
+        return 0u8
+    }
     if groups.len() == 0u64 {
         say("${yellow("No active actions found")} ${dim("(waited ${timeout_ms} ms)")}\n")
         return 0u8
@@ -391,16 +422,20 @@ pub fn cmd_action_info(argv: Vec<str>) -> u8 needs {
     std.os.Libc,
 } {
     if action_has_help(argv) {
-        eprint("usage: flesh action info <action> [--timeout-ms N] [--help]\n")
+        eprint("usage: flesh action info <action> [--timeout-ms N] [--json] [--help]\n")
         return 0u8
     }
     let target = ""
     let have_target = false
     let timeout_ms: u64 = 1300u64
+    let json_mode = false
     let i: u64 = 0u64
     while i < argv.len() {
         let a = argv[i]
-        if a == "--timeout-ms" {
+        if a == "--json" {
+            json_mode = true
+            i += 1u64
+        } else if a == "--timeout-ms" {
             if i + 1u64 >= argv.len() {
                 eprint("${red("error:")} --timeout-ms requires a value\n")
                 return 2u8
@@ -447,6 +482,51 @@ pub fn cmd_action_info(argv: Vec<str>) -> u8 needs {
     if matching.len() == 0u64 {
         eprint("${red("error:")} action not found: ${target}\n")
         return 1u8
+    }
+    if json_mode {
+        let out = "{\"name\":${json_str(target)},\"action_id\":${matching[0].action_id},\"groups\":["
+        let mi: u64 = 0u64
+        while mi < matching.len() {
+            if mi > 0u64 {
+                out.push(",")
+            }
+            let g = matching[mi]
+            out.push("{\"type\":${json_str(g.type_name)},\"schema_id\":${g.schema_id},\"schema\":${json_hex64(g.schema_id)},\"servers\":[")
+            let si: u64 = 0u64
+            while si < g.servers.len() {
+                if si > 0u64 {
+                    out.push(",")
+                }
+                let sv = g.servers[si]
+                out.push("{\"robot_id\":${sv.robot_id},\"node_name\":${json_str(sv.node_name)},\"host\":${json_str(sv.host)},\"control_port\":${sv.control_port},\"goals\":${sv.goals},\"feedbacks\":${sv.feedbacks},\"cancels\":${sv.cancels},\"last_client_id\":${sv.last_client_id},\"active_goals\":[")
+                let agi: u64 = 0u64
+                while agi < sv.active_goals.len() {
+                    if agi > 0u64 {
+                        out.push(",")
+                    }
+                    let ag = sv.active_goals[agi]
+                    out.push("{\"goal_id\":${ag.goal_id},\"client_id\":${ag.client_id},\"status\":${json_str(action_goal_status_name(ag.status_tag))},\"age_ms\":${ag.age_ms}}")
+                    agi += 1u64
+                }
+                out.push("]}")
+                si += 1u64
+            }
+            out.push("],\"clients\":[")
+            let ci: u64 = 0u64
+            while ci < g.clients.len() {
+                if ci > 0u64 {
+                    out.push(",")
+                }
+                let c = g.clients[ci]
+                out.push("{\"robot_id\":${c.robot_id},\"node_name\":${json_str(c.node_name)},\"host\":${json_str(c.host)},\"control_port\":${c.control_port},\"attempts\":${c.attempts},\"successes\":${c.successes},\"failures\":${c.failures},\"timeouts\":${c.timeouts},\"inflight\":${c.inflight},\"last_latency_us\":${c.last_latency_us},\"max_latency_us\":${c.max_latency_us}}")
+                ci += 1u64
+            }
+            out.push("]}")
+            mi += 1u64
+        }
+        out.push("]}\n")
+        say(out)
+        return 0u8
     }
     say(section("Action ${target}"))
     say(kv("Action ID", "0x${std.text.fmt_hex_u64(matching[0].action_id.to_u64(), 8u64)} (${matching[0].action_id})"))

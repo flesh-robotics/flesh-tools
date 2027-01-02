@@ -1379,22 +1379,26 @@ priv fn cmd_launch_list(argv: Vec<str>) -> u8 needs {
     std.sys.Net,
     std.os.Libc,
 } {
-    if argv.len() > 0u64 && (argv[0] == "-h" || argv[0] == "--help" || argv[0] == "help") {
-        eprint("usage: flesh launch list [package] [--help]\n")
-        return 0u8
-    }
-    if argv.len() > 1u64 {
-        eprint("${red("error:")} usage: flesh launch list [package] [--help]\n")
-        return 2u8
-    }
-    let wanted = if argv.len() == 1u64 {
-        if std.text.starts_with(argv[0], "-") {
-            eprint("${red("error:")} unknown option '${argv[0]}'\n")
+    let wanted = ""
+    let json_mode = false
+    let harg: u64 = 0u64
+    while harg < argv.len() {
+        let a = argv[harg]
+        if a == "-h" || a == "--help" || a == "help" {
+            eprint("usage: flesh launch list [package] [--json] [--help]\n")
+            return 0u8
+        } else if a == "--json" {
+            json_mode = true
+        } else if std.text.starts_with(a, "-") {
+            eprint("${red("error:")} unknown option '${a}'\n")
+            return 2u8
+        } else if std.text.len(wanted) == 0u64 {
+            wanted = a.clone()
+        } else {
+            eprint("${red("error:")} too many arguments for launch list\n")
             return 2u8
         }
-        argv[0].clone()
-    } else {
-        "".clone()
+        harg += 1u64
     }
     let roots = launch_search_roots()
     let rows = Vec.new<Vec<str>>()
@@ -1471,6 +1475,21 @@ priv fn cmd_launch_list(argv: Vec<str>) -> u8 needs {
             }
             ri += 1u64
         }
+    }
+    if json_mode {
+        let out = "["
+        let ji: u64 = 0u64
+        while ji < rows.len() {
+            if ji > 0u64 {
+                out.push(",")
+            }
+            let row = rows[ji]
+            out.push("{\"package\":${json_str(row[0])},\"name\":${json_str(row[1])},\"description\":${json_str(row[2])},\"path\":${json_str(row[3])}}")
+            ji += 1u64
+        }
+        out.push("]\n")
+        say(out)
+        return 0u8
     }
     let headers: Vec<str> = [
         "PACKAGE".clone(),

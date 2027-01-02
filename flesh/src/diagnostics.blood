@@ -1,0 +1,663 @@
+/// Runtime diagnostics: doctor checks, communication graph and metrics.
+namespace flesh
+
+priv struct DoctorCheck {
+    name: str,
+    status: u8,
+    message: str,
+}
+
+priv fn doctor_add(mut checks: Vec<DoctorCheck>, name: str, status: u8, message: str) {
+    checks.push(DoctorCheck { name: name.clone(), status, message: message.clone() })
+}
+
+priv fn doctor_status_name(status: u8) -> str {
+    if status == 2u8 {
+        "error".clone()
+    } else if status == 1u8 {
+        "warn".clone()
+    } else {
+        "ok".clone()
+    }
+}
+
+priv fn doctor_label(n: NodeInfo) -> str {
+    if std.text.len(n.name) > 0u64 {
+        "${n.name}(${n.robot_id})"
+    } else {
+        "id=${n.robot_id}".clone()
+    }
+}
+
+priv fn doctor_usage() needs { std.sys.Stdio } {
+    eprint("usage: flesh doctor [--timeout-ms N] [--json] [--help]\n")
+}
+
+pub fn cmd_doctor(argv: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.os.Libc,
+} {
+    let timeout_ms: u64 = 1300u64
+    let json_mode = false
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" {
+            doctor_usage()
+            return 0u8
+        } else if a == "--json" {
+            json_mode = true
+            i += 1u64
+        } else if a == "--timeout-ms" {
+            if i + 1u64 >= argv.len() {
+                eprint("${red("error:")} --timeout-ms requires a value\n")
+                return 2u8
+            }
+            timeout_ms = try {
+                std.num.parse_u64(argv[i + 1u64])?
+            } catch {
+                _ => {
+                    eprint("${red("error:")} bad timeout '${argv[i + 1u64]}'\n")
+                    return 2u8
+                },
+            }
+            i += 2u64
+        } else {
+            eprint("${red("error:")} unknown option '${a}'\n")
+            return 2u8
+        }
+    }
+
+    let checks = Vec.new<DoctorCheck>()
+
+    // Workspace availability.
+    let root = find_workspace_root()
+    let roots = workspace_roots(root)
+    let pkg_names = Vec.new<str>()
+    let pkg_load_ok = true
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        match load_packages(roots[ri]) {
+            .Some(pkgs) => {
+                let pi: u64 = 0u64
+                while pi < pkgs.len() {
+                    let name = pkgs[pi].name.clone()
+                    let seen = false
+                    let si: u64 = 0u64
+                    while si < pkg_names.len() {
+                        if pkg_names[si] == name {
+                            seen = true
+                        }
+                        si += 1u64
+                    }
+                    if !seen {
+                        pkg_names.push(name)
+                    }
+                    pi += 1u64
+                }
+            },
+            .None => pkg_load_ok = false,
+        }
+        ri += 1u64
+    }
+    if !pkg_load_ok {
+        doctor_add(mut checks, "workspace", 2u8, "failed to load workspace packages")
+    } else if pkg_names.len() == 0u64 {
+        doctor_add(mut checks, "workspace", 1u8, "no packages found in current/active workspaces")
+    } else {
+        doctor_add(mut checks, "workspace", 0u8, "${pkg_names.len()} package(s) across ${roots.len()} root(s)")
+    }
+
+    // Discovery port availability and active nodes.
+    let sock_opt = bind_reusable_udp(DISCOVERY_PORT)
+    let socket_ok = match sock_opt {
+        .Some(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        },
+        .None => false,
+    }
+    if socket_ok {
+        doctor_add(mut checks, "discovery", 0u8, "UDP ${DISCOVERY_PORT} multicast socket available")
+    } else {
+        doctor_add(mut checks, "discovery", 2u8, "cannot bind discovery UDP port ${DISCOVERY_PORT}")
+    }
+    let nodes = if socket_ok {
+        discover_nodes(timeout_ms)
+    } else {
+        Vec.new<NodeInfo>()
+    }
+
+    if nodes.len() == 0u64 {
+        doctor_add(mut checks, "nodes", 1u8, "no active nodes found (waited ${timeout_ms} ms)")
+    } else {
+        doctor_add(mut checks, "nodes", 0u8, "${nodes.len()} active node(s)")
+    }
+
+    // Lifecycle warnings.
+    let not_ready = ""
+    let not_ready_count: u64 = 0u64
+    let ni: u64 = 0u64
+    while ni < nodes.len() {
+        if nodes[ni].lifecycle != 2u8 {
+            if not_ready_count > 0u64 {
+                not_ready.push(", ")
+            }
+            not_ready.push("${doctor_label(nodes[ni])}:${node_lifecycle_name(nodes[ni].lifecycle)}")
+            not_ready_count += 1u64
+        }
+        ni += 1u64
+    }
+    if not_ready_count > 0u64 {
+        doctor_add(mut checks, "lifecycle", 1u8, "${not_ready_count} node(s) not ready: ${not_ready}")
+    } else if nodes.len() > 0u64 {
+        doctor_add(mut checks, "lifecycle", 0u8, "all active nodes ready")
+    }
+
+    // Duplicate names and schema conflicts across nodes.
+    let duplicate_names = ""
+    let duplicate_found = false
+    let topic_conflict = ""
+    let service_conflict = ""
+    let action_conflict = ""
+    let ai: u64 = 0u64
+    while ai < nodes.len() {
+        let aj: u64 = ai + 1u64
+        while aj < nodes.len() {
+            let na = nodes[ai]
+            let nb = nodes[aj]
+            if std.text.len(na.name) > 0u64 && na.name == nb.name && !duplicate_found {
+                duplicate_found = true
+                duplicate_names = "${na.name} (${na.robot_id}, ${nb.robot_id})"
+            }
+            let ti: u64 = 0u64
+            while ti < na.topics.len() {
+                let ta = na.topics[ti]
+                let tj: u64 = 0u64
+                while tj < nb.topics.len() {
+                    let tb = nb.topics[tj]
+                    if (ta.topic_id == tb.topic_id || ta.name == tb.name)
+                        && (ta.schema_id != tb.schema_id || ta.lane_tag != tb.lane_tag)
+                        && std.text.len(topic_conflict) == 0u64
+                    {
+                        topic_conflict = "topic '${ta.name}' differs between ${doctor_label(na)} and ${doctor_label(nb)}"
+                    }
+                    tj += 1u64
+                }
+                ti += 1u64
+            }
+            let si: u64 = 0u64
+            while si < na.services.len() {
+                let sa = na.services[si]
+                let sj: u64 = 0u64
+                while sj < nb.services.len() {
+                    let sb = nb.services[sj]
+                    if sa.name == sb.name
+                        && (sa.schema_id != sb.schema_id || sa.type_name != sb.type_name)
+                        && std.text.len(service_conflict) == 0u64
+                    {
+                        service_conflict = "service '${sa.name}' differs between ${doctor_label(na)} and ${doctor_label(nb)}"
+                    }
+                    sj += 1u64
+                }
+                si += 1u64
+            }
+            let xi: u64 = 0u64
+            while xi < na.actions.len() {
+                let xa = na.actions[xi]
+                let xj: u64 = 0u64
+                while xj < nb.actions.len() {
+                    let xb = nb.actions[xj]
+                    if xa.name == xb.name
+                        && (xa.schema_id != xb.schema_id || xa.type_name != xb.type_name)
+                        && std.text.len(action_conflict) == 0u64
+                    {
+                        action_conflict = "action '${xa.name}' differs between ${doctor_label(na)} and ${doctor_label(nb)}"
+                    }
+                    xj += 1u64
+                }
+                xi += 1u64
+            }
+            aj += 1u64
+        }
+        ai += 1u64
+    }
+    if duplicate_found {
+        doctor_add(mut checks, "names", 1u8, "duplicate node name: ${duplicate_names}")
+    } else if nodes.len() > 0u64 {
+        doctor_add(mut checks, "names", 0u8, "node names are unique")
+    }
+    let conflicts = ""
+    if std.text.len(topic_conflict) > 0u64 {
+        conflicts.push(topic_conflict)
+    }
+    if std.text.len(service_conflict) > 0u64 {
+        if std.text.len(conflicts) > 0u64 {
+            conflicts.push("; ")
+        }
+        conflicts.push(service_conflict)
+    }
+    if std.text.len(action_conflict) > 0u64 {
+        if std.text.len(conflicts) > 0u64 {
+            conflicts.push("; ")
+        }
+        conflicts.push(action_conflict)
+    }
+    if std.text.len(conflicts) > 0u64 {
+        doctor_add(mut checks, "schemas", 2u8, "schema conflict: ${conflicts}")
+    } else if nodes.len() > 0u64 {
+        doctor_add(mut checks, "schemas", 0u8, "no topic/service/action schema conflicts")
+    }
+
+    let errors: u64 = 0u64
+    let warnings: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < checks.len() {
+        if checks[ci].status == 2u8 {
+            errors += 1u64
+        } else if checks[ci].status == 1u8 {
+            warnings += 1u64
+        }
+        ci += 1u64
+    }
+    if json_mode {
+        let out = "{\"ok\":${json_bool(errors == 0u64)},\"errors\":${errors},\"warnings\":${warnings},\"node_count\":${nodes.len()},\"checks\":["
+        let ji: u64 = 0u64
+        while ji < checks.len() {
+            if ji > 0u64 {
+                out.push(",")
+            }
+            out.push("{\"name\":${json_str(checks[ji].name)},\"status\":${json_str(doctor_status_name(checks[ji].status))},\"message\":${json_str(checks[ji].message)}}")
+            ji += 1u64
+        }
+        out.push("]}\n")
+        say(out)
+    } else {
+        let hi: u64 = 0u64
+        while hi < checks.len() {
+            let tag = doctor_status_name(checks[hi].status)
+            let painted = if checks[hi].status == 2u8 {
+                red(tag)
+            } else if checks[hi].status == 1u8 {
+                yellow(tag)
+            } else {
+                green(tag)
+            }
+            say("[${painted}] ${checks[hi].name}: ${checks[hi].message}\n")
+            hi += 1u64
+        }
+        say("doctor: ${checks.len()} check(s), ${errors} error(s), ${warnings} warning(s)\n")
+    }
+    if errors > 0u64 {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+priv struct GraphEdge {
+    kind: str,
+    name: str,
+    from: u64,
+    to: u64,
+    schema_id: u64,
+}
+
+priv fn graph_node_name(nodes: Vec<NodeInfo>, id: u64) -> str {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].robot_id == id {
+            if std.text.len(nodes[i].name) > 0u64 {
+                return "${nodes[i].name}(${id})"
+            }
+            return "id=${id}".clone()
+        }
+        i += 1u64
+    }
+    "id=${id}".clone()
+}
+
+priv fn graph_edge_add(
+    mut edges: Vec<GraphEdge>,
+    kind: str,
+    name: str,
+    from: u64,
+    to: u64,
+    schema_id: u64,
+) {
+    let i: u64 = 0u64
+    while i < edges.len() {
+        if edges[i].kind == kind && edges[i].name == name && edges[i].from == from
+            && edges[i].to == to && edges[i].schema_id == schema_id
+        {
+            return
+        }
+        i += 1u64
+    }
+    edges.push(GraphEdge { kind: kind.clone(), name: name.clone(), from, to, schema_id })
+}
+
+priv fn diagnostic_usage_common(cmd: str) needs { std.sys.Stdio } {
+    eprint("usage: flesh ${cmd} [--timeout-ms N] [--json] [--help]\n")
+}
+
+pub fn cmd_graph(argv: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    let timeout_ms: u64 = 1300u64
+    let json_mode = false
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" {
+            diagnostic_usage_common("graph")
+            return 0u8
+        } else if a == "--json" {
+            json_mode = true
+            i += 1u64
+        } else if a == "--timeout-ms" {
+            if i + 1u64 >= argv.len() {
+                eprint("${red("error:")} --timeout-ms requires a value\n")
+                return 2u8
+            }
+            timeout_ms = try {
+                std.num.parse_u64(argv[i + 1u64])?
+            } catch {
+                _ => {
+                    eprint("${red("error:")} bad timeout '${argv[i + 1u64]}'\n")
+                    return 2u8
+                },
+            }
+            i += 2u64
+        } else {
+            eprint("${red("error:")} unknown option '${a}'\n")
+            return 2u8
+        }
+    }
+    let roots = workspace_roots(find_workspace_root())
+    let obs = match observe_session_roots(roots, timeout_ms) {
+        .Some(o) => o,
+        .None => return 1u8,
+    }
+    let edges = Vec.new<GraphEdge>()
+    let ai: u64 = 0u64
+    while ai < obs.nodes.len() {
+        let a = obs.nodes[ai]
+        let ti: u64 = 0u64
+        while ti < a.topics.len() {
+            let ta = a.topics[ti]
+            if ta.published {
+                let bi: u64 = 0u64
+                while bi < obs.nodes.len() {
+                    let b = obs.nodes[bi]
+                    let tj: u64 = 0u64
+                    while tj < b.topics.len() {
+                        let tb = b.topics[tj]
+                        if tb.subscribed && tb.topic_id == ta.topic_id
+                            && tb.schema_id == ta.schema_id && tb.lane_tag == ta.lane_tag
+                        {
+                            graph_edge_add(mut edges, "topic".clone(), ta.name.clone(), a.robot_id, b.robot_id, ta.schema_id)
+                        }
+                        tj += 1u64
+                    }
+                    bi += 1u64
+                }
+            }
+            ti += 1u64
+        }
+        let ci: u64 = 0u64
+        while ci < a.service_clients.len() {
+            let ca = a.service_clients[ci]
+            let bi2: u64 = 0u64
+            while bi2 < obs.nodes.len() {
+                let b = obs.nodes[bi2]
+                let si: u64 = 0u64
+                while si < b.services.len() {
+                    let sb = b.services[si]
+                    if ca.service_id == sb.service_id && ca.schema_id == sb.schema_id {
+                        graph_edge_add(mut edges, "service".clone(), ca.name.clone(), a.robot_id, b.robot_id, ca.schema_id)
+                    }
+                    si += 1u64
+                }
+                bi2 += 1u64
+            }
+            ci += 1u64
+        }
+        let ac: u64 = 0u64
+        while ac < a.action_clients.len() {
+            let ca2 = a.action_clients[ac]
+            let bi3: u64 = 0u64
+            while bi3 < obs.nodes.len() {
+                let b = obs.nodes[bi3]
+                let ax: u64 = 0u64
+                while ax < b.actions.len() {
+                    let ab = b.actions[ax]
+                    if ca2.action_id == ab.action_id && ca2.schema_id == ab.schema_id {
+                        graph_edge_add(mut edges, "action".clone(), ca2.name.clone(), a.robot_id, b.robot_id, ca2.schema_id)
+                    }
+                    ax += 1u64
+                }
+                bi3 += 1u64
+            }
+            ac += 1u64
+        }
+        ai += 1u64
+    }
+    if json_mode {
+        let out = "{\"nodes\":["
+        let ni: u64 = 0u64
+        while ni < obs.nodes.len() {
+            if ni > 0u64 {
+                out.push(",")
+            }
+            let n = obs.nodes[ni]
+            out.push("{\"id\":${n.robot_id},\"name\":${json_str(n.name)},\"lifecycle\":${json_str(node_lifecycle_name(n.lifecycle))}}")
+            ni += 1u64
+        }
+        out.push("],\"edges\":[")
+        let ei: u64 = 0u64
+        while ei < edges.len() {
+            if ei > 0u64 {
+                out.push(",")
+            }
+            let e = edges[ei]
+            out.push("{\"kind\":${json_str(e.kind)},\"name\":${json_str(e.name)},\"from\":${e.from},\"to\":${e.to},\"schema\":${json_hex64(e.schema_id)}}")
+            ei += 1u64
+        }
+        out.push("]}\n")
+        say(out)
+        return 0u8
+    }
+    say(section("Runtime graph"))
+    say(kv("Nodes", "${obs.nodes.len()}"))
+    say(kv("Edges", "${edges.len()}"))
+    if edges.len() == 0u64 {
+        say("${yellow("No links found")} ${dim("(waited ${timeout_ms} ms)")}\n")
+        return 0u8
+    }
+    let rows = Vec.new<Vec<str>>()
+    let gi: u64 = 0u64
+    while gi < edges.len() {
+        let e = edges[gi]
+        let row = Vec.new<str>()
+        row.push(e.kind.clone())
+        row.push(e.name.clone())
+        row.push(graph_node_name(obs.nodes, e.from))
+        row.push(graph_node_name(obs.nodes, e.to))
+        row.push("0x${std.text.fmt_hex_u64(e.schema_id, 16u64)}")
+        rows.push(row)
+        gi += 1u64
+    }
+    let headers: Vec<str> = [
+        "KIND".clone(),
+        "NAME".clone(),
+        "FROM".clone(),
+        "TO".clone(),
+        "SCHEMA".clone(),
+    ]
+    say(table(headers, rows))
+    0u8
+}
+
+pub fn cmd_metrics(argv: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Process,
+    std.os.Libc,
+} {
+    let timeout_ms: u64 = 1300u64
+    let json_mode = false
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "-h" || a == "--help" {
+            diagnostic_usage_common("metrics")
+            return 0u8
+        } else if a == "--json" {
+            json_mode = true
+            i += 1u64
+        } else if a == "--timeout-ms" {
+            if i + 1u64 >= argv.len() {
+                eprint("${red("error:")} --timeout-ms requires a value\n")
+                return 2u8
+            }
+            timeout_ms = try {
+                std.num.parse_u64(argv[i + 1u64])?
+            } catch {
+                _ => {
+                    eprint("${red("error:")} bad timeout '${argv[i + 1u64]}'\n")
+                    return 2u8
+                },
+            }
+            i += 2u64
+        } else {
+            eprint("${red("error:")} unknown option '${a}'\n")
+            return 2u8
+        }
+    }
+    let roots = workspace_roots(find_workspace_root())
+    let obs = match observe_session_roots(roots, timeout_ms) {
+        .Some(o) => o,
+        .None => return 1u8,
+    }
+    let ready_count: u64 = 0u64
+    let starting_count: u64 = 0u64
+    let degraded_count: u64 = 0u64
+    let stopping_count: u64 = 0u64
+    let topic_frames: u64 = 0u64
+    let service_servers: u64 = 0u64
+    let service_clients: u64 = 0u64
+    let service_calls: u64 = 0u64
+    let service_retries: u64 = 0u64
+    let service_attempts: u64 = 0u64
+    let service_successes: u64 = 0u64
+    let service_failures: u64 = 0u64
+    let service_timeouts: u64 = 0u64
+    let service_inflight: u64 = 0u64
+    let action_servers: u64 = 0u64
+    let action_clients: u64 = 0u64
+    let action_goals: u64 = 0u64
+    let action_feedbacks: u64 = 0u64
+    let action_cancels: u64 = 0u64
+    let active_goals: u64 = 0u64
+    let action_attempts: u64 = 0u64
+    let action_successes: u64 = 0u64
+    let action_failures: u64 = 0u64
+    let action_timeouts: u64 = 0u64
+    let action_inflight: u64 = 0u64
+    let ni: u64 = 0u64
+    while ni < obs.nodes.len() {
+        let n = obs.nodes[ni]
+        if n.lifecycle == 1u8 {
+            starting_count += 1u64
+        } else if n.lifecycle == 3u8 {
+            degraded_count += 1u64
+        } else if n.lifecycle == 4u8 {
+            stopping_count += 1u64
+        } else {
+            ready_count += 1u64
+        }
+        service_servers += n.services.len()
+        service_clients += n.service_clients.len()
+        action_servers += n.actions.len()
+        action_clients += n.action_clients.len()
+        active_goals += n.action_goals.len()
+        let sa: u64 = 0u64
+        while sa < n.service_activity.len() {
+            service_calls += n.service_activity[sa].calls
+            service_retries += n.service_activity[sa].retries
+            sa += 1u64
+        }
+        let sc: u64 = 0u64
+        while sc < n.service_client_activity.len() {
+            let a = n.service_client_activity[sc]
+            service_attempts += a.attempts
+            service_successes += a.successes
+            service_failures += a.failures
+            service_timeouts += a.timeouts
+            service_inflight += a.inflight
+            sc += 1u64
+        }
+        let aa: u64 = 0u64
+        while aa < n.action_activity.len() {
+            let a = n.action_activity[aa]
+            action_goals += a.goals
+            action_feedbacks += a.feedbacks
+            action_cancels += a.cancels
+            aa += 1u64
+        }
+        let ac: u64 = 0u64
+        while ac < n.action_client_activity.len() {
+            let a = n.action_client_activity[ac]
+            action_attempts += a.attempts
+            action_successes += a.successes
+            action_failures += a.failures
+            action_timeouts += a.timeouts
+            action_inflight += a.inflight
+            ac += 1u64
+        }
+        ni += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < obs.topics.len() {
+        topic_frames += obs.topics[ti].frames
+        ti += 1u64
+    }
+    if json_mode {
+        let out = "{\"observed_ms\":${timeout_ms},\"node_count\":${obs.nodes.len()},\"lifecycle\":{\"starting\":${starting_count},\"ready\":${ready_count},\"degraded\":${degraded_count},\"stopping\":${stopping_count}},\"topics\":{\"active\":${obs.topics.len()},\"frames\":${topic_frames}},\"services\":{\"servers\":${service_servers},\"clients\":${service_clients},\"calls\":${service_calls},\"retries\":${service_retries},\"attempts\":${service_attempts},\"successes\":${service_successes},\"failures\":${service_failures},\"timeouts\":${service_timeouts},\"inflight\":${service_inflight}},\"actions\":{\"servers\":${action_servers},\"clients\":${action_clients},\"goals\":${action_goals},\"feedbacks\":${action_feedbacks},\"cancels\":${action_cancels},\"active_goals\":${active_goals},\"attempts\":${action_attempts},\"successes\":${action_successes},\"failures\":${action_failures},\"timeouts\":${action_timeouts},\"inflight\":${action_inflight}},\"nodes\":["
+        let nj: u64 = 0u64
+        while nj < obs.nodes.len() {
+            if nj > 0u64 {
+                out.push(",")
+            }
+            let n = obs.nodes[nj]
+            out.push("{\"id\":${n.robot_id},\"name\":${json_str(n.name)},\"lifecycle\":${json_str(node_lifecycle_name(n.lifecycle))},\"topics\":${n.topics.len()},\"params\":${n.params.len()},\"services\":${n.services.len()},\"actions\":${n.actions.len()}}")
+            nj += 1u64
+        }
+        out.push("]}\n")
+        say(out)
+        return 0u8
+    }
+    say(section("Runtime metrics"))
+    say(kv("Observed", "${timeout_ms} ms"))
+    say(kv("Nodes", "${obs.nodes.len()} ${dim("(ready=${ready_count} starting=${starting_count} degraded=${degraded_count} stopping=${stopping_count})")}"))
+    say(kv("Topics", "${obs.topics.len()} active, ${topic_frames} frame(s)"))
+    say(kv("Services", "${service_servers} server(s), ${service_clients} client(s), calls=${service_calls}, retries=${service_retries}"))
+    say(kv("Service calls", "attempts=${service_attempts}, ok=${service_successes}, errors=${service_failures}, timeouts=${service_timeouts}, inflight=${service_inflight}"))
+    say(kv("Actions", "${action_servers} server(s), ${action_clients} client(s), goals=${action_goals}, feedbacks=${action_feedbacks}, cancels=${action_cancels}, active=${active_goals}"))
+    say(kv("Action calls", "attempts=${action_attempts}, ok=${action_successes}, errors=${action_failures}, timeouts=${action_timeouts}, inflight=${action_inflight}"))
+    0u8
+}

@@ -3,7 +3,7 @@
 Compiled Blood tools for Flesh:
 
 - `msgc/` — `.msg` message, `.srv` service and `.action` action compiler library
-- `flesh/` — `flesh` workspace CLI (`build`, `check`, `test`, `run`, `launch`, `list`, `message`, `topic`, `node`, `param`, `service`, `action`, `workspace`, `completion`, `version`)
+- `flesh/` — `flesh` workspace CLI (`build`, `check`, `test`, `run`, `launch`, `list`, `message`, `topic`, `node`, `param`, `service`, `action`, `doctor`, `graph`, `metrics`, `workspace`, `completion`, `version`)
 
 These tools are std-only (plus each other) and do not depend on the core
 `flesh` package. `workspace.blood` groups both packages.
@@ -49,8 +49,11 @@ handles control messages and bulk `Tensor` JSON, and live metadata v7 adds
 service latency/client counters, action activity, active action clients,
 active goals and action client counters. Service/action calls fragment
 payloads above 60,000 bytes up to 1 MiB. Launch v2 supports boolean
-conditions, lifecycle/readiness hooks, log levels/redirection, per-exit
-respawn policies and graceful shutdown windows.
+conditions, readiness-gated `depends_on` startup, lifecycle/readiness hooks,
+log levels/redirection/rotation, per-exit respawn policies and graceful
+shutdown windows. `flesh doctor`, `flesh graph` and `flesh metrics` provide
+runtime diagnostics, communication-graph inspection and aggregate metrics,
+with JSON output modes across inspection commands.
 `flesh topic pub --quiet` suppresses per-publish trace lines. Directory
 arguments (`build`/`check`/`test`/`list`, `workspace add`, `message list`/
 `show`, and `topic list`) complete directories and keep completing into

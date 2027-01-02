@@ -1717,15 +1717,26 @@ pub fn cmd_topic_list_active(argv: Vec<str>) -> u8 needs {
     std.sys.Process,
     std.os.Libc,
 } {
+    let json_mode = false
+    let clean_argv = Vec.new<str>()
+    let fi: u64 = 0u64
+    while fi < argv.len() {
+        if argv[fi] == "--json" {
+            json_mode = true
+        } else {
+            clean_argv.push(argv[fi].clone())
+        }
+        fi += 1u64
+    }
     let h_i: u64 = 0u64
-    while h_i < argv.len() {
-        if argv[h_i] == "-h" || argv[h_i] == "--help" {
-            eprint("usage: flesh topic list [DIR] [--timeout-ms N] [--help]\n")
+    while h_i < clean_argv.len() {
+        if clean_argv[h_i] == "-h" || clean_argv[h_i] == "--help" {
+            eprint("usage: flesh topic list [DIR] [--timeout-ms N] [--json] [--help]\n")
             return 0u8
         }
         h_i += 1u64
     }
-    let parsed = match parse_timeout_args(argv, true) {
+    let parsed = match parse_timeout_args(clean_argv, true) {
         .Some(p) => p,
         .None => return 2u8,
     }
@@ -1814,6 +1825,39 @@ pub fn cmd_topic_list_active(argv: Vec<str>) -> u8 needs {
         }
         oi += 1u64
     }
+    if json_mode {
+        let out = "["
+        let ji: u64 = 0u64
+        while ji < summaries.len() {
+            if ji > 0u64 {
+                out.push(",")
+            }
+            let sm = summaries[ji]
+            out.push("{\"name\":${json_str(sm.name)},\"topic_id\":${sm.topic_id},\"schema_id\":${sm.schema_id},\"schema\":${json_hex64(sm.schema_id)},\"lane\":${json_str(lane_name(sm.lane_tag))},\"message\":${json_str(sm.message)},\"publishers\":[")
+            let pi: u64 = 0u64
+            while pi < sm.publishers.len() {
+                if pi > 0u64 {
+                    out.push(",")
+                }
+                out.push("${sm.publishers[pi]}")
+                pi += 1u64
+            }
+            out.push("],\"subscribers\":[")
+            let si: u64 = 0u64
+            while si < sm.subscribers.len() {
+                if si > 0u64 {
+                    out.push(",")
+                }
+                out.push("${sm.subscribers[si]}")
+                si += 1u64
+            }
+            out.push("],\"frames\":${sm.frames}}")
+            ji += 1u64
+        }
+        out.push("]\n")
+        say(out)
+        return 0u8
+    }
     if summaries.len() == 0u64 {
         say("${yellow("No active topics found")} ${dim("(waited ${timeout_ms} ms)")}\n")
         return 0u8
@@ -1860,12 +1904,16 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
 } {
     let topic = ""
     let timeout_ms: u64 = 1300u64
+    let json_mode = false
     let i: u64 = 0u64
     while i < argv.len() {
         let a = argv[i]
         if a == "-h" || a == "--help" {
-            eprint("usage: flesh topic info <topic> [--timeout-ms N] [--help]\n")
+            eprint("usage: flesh topic info <topic> [--timeout-ms N] [--json] [--help]\n")
             return 0u8
+        } else if a == "--json" {
+            json_mode = true
+            i += 1u64
         } else if a == "--timeout-ms" {
             if i + 1u64 >= argv.len() {
                 eprint("${red("error:")} --timeout-ms requires a value\n")
@@ -1998,6 +2046,38 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
         "unknown".clone()
     }
     let message = topic_type_name(messages, schema_id, lane_tag, static_msg)
+    if json_mode {
+        let out = "{\"name\":${json_str(topic)},\"topic_id\":${tid},\"schema_id\":${schema_id},\"schema\":${json_hex64(schema_id)},\"lane\":${json_str(lane)},\"message\":${json_str(message)},\"packages\":["
+        let pji: u64 = 0u64
+        while pji < static_packages.len() {
+            if pji > 0u64 {
+                out.push(",")
+            }
+            out.push(json_str(static_packages[pji]))
+            pji += 1u64
+        }
+        out.push("],\"publishers\":[")
+        let pki: u64 = 0u64
+        while pki < publishers.len() {
+            if pki > 0u64 {
+                out.push(",")
+            }
+            out.push("${publishers[pki]}")
+            pki += 1u64
+        }
+        out.push("],\"subscribers\":[")
+        let ski: u64 = 0u64
+        while ski < subscribers.len() {
+            if ski > 0u64 {
+                out.push(",")
+            }
+            out.push("${subscribers[ski]}")
+            ski += 1u64
+        }
+        out.push("],\"frames\":${frames},\"last_seq\":${last_seq},\"observed_ms\":${timeout_ms}}")
+        say("${out}\n")
+        return 0u8
+    }
     say(section("Topic ${topic}"))
     say(kv("Topic ID", "0x${std.text.fmt_hex_u64(tid.to_u64(), 8u64)} (${tid})"))
     say(kv("Message", message))
@@ -2053,6 +2133,139 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
     0u8
 }
 
+priv fn node_list_json(nodes: Vec<NodeInfo>) -> str {
+    let out = "["
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let n = nodes[i]
+        out.push("{\"name\":${json_str(n.name)},\"id\":${n.robot_id},\"lifecycle\":${json_str(node_lifecycle_name(n.lifecycle))},\"host\":${json_str(n.host)},\"control_port\":${n.control_port},\"bulk_port\":${n.bulk_port},\"last_seen_ns\":${n.last_seen_ns}}")
+        i += 1u64
+    }
+    out.push("]\n")
+    out
+}
+
+priv fn node_info_json(n: NodeInfo, messages: Vec<MessageInfo>) -> str {
+    let out = "{\"name\":${json_str(n.name)},\"id\":${n.robot_id},\"lifecycle\":${json_str(node_lifecycle_name(n.lifecycle))},\"host\":${json_str(n.host)},\"control_port\":${n.control_port},\"bulk_port\":${n.bulk_port},\"last_seen_ns\":${n.last_seen_ns}"
+    out.push(",\"topics\":[")
+    let ti: u64 = 0u64
+    while ti < n.topics.len() {
+        if ti > 0u64 {
+            out.push(",")
+        }
+        let t = n.topics[ti]
+        let tmsg = topic_type_name(messages, t.schema_id, t.lane_tag, "")
+        out.push("{\"name\":${json_str(t.name)},\"topic_id\":${t.topic_id},\"schema_id\":${t.schema_id},\"schema\":${json_hex64(t.schema_id)},\"lane\":${json_str(lane_name(t.lane_tag))},\"message\":${json_str(tmsg)},\"published\":${json_bool(t.published)},\"subscribed\":${json_bool(t.subscribed)}}")
+        ti += 1u64
+    }
+    out.push("],\"params\":[")
+    let pi: u64 = 0u64
+    while pi < n.params.len() {
+        if pi > 0u64 {
+            out.push(",")
+        }
+        let p = n.params[pi]
+        out.push("{\"name\":${json_str(p.name)},\"type\":${json_str(param_type_name(p.type_tag))},\"type_tag\":${p.type_tag},\"value\":${json_str(p.value)}}")
+        pi += 1u64
+    }
+    out.push("],\"services\":[")
+    let si: u64 = 0u64
+    while si < n.services.len() {
+        if si > 0u64 {
+            out.push(",")
+        }
+        let sv = n.services[si]
+        out.push("{\"name\":${json_str(sv.name)},\"service_id\":${sv.service_id},\"schema_id\":${sv.schema_id},\"type\":${json_str(sv.type_name)}}")
+        si += 1u64
+    }
+    out.push("],\"service_clients\":[")
+    let sci: u64 = 0u64
+    while sci < n.service_clients.len() {
+        if sci > 0u64 {
+            out.push(",")
+        }
+        let sv = n.service_clients[sci]
+        out.push("{\"name\":${json_str(sv.name)},\"service_id\":${sv.service_id},\"schema_id\":${sv.schema_id},\"type\":${json_str(sv.type_name)}}")
+        sci += 1u64
+    }
+    out.push("],\"service_activity\":[")
+    let sai: u64 = 0u64
+    while sai < n.service_activity.len() {
+        if sai > 0u64 {
+            out.push(",")
+        }
+        let a = n.service_activity[sai]
+        out.push("{\"service_id\":${a.service_id},\"schema_id\":${a.schema_id},\"calls\":${a.calls},\"retries\":${a.retries},\"last_client_id\":${a.last_client_id},\"last_latency_us\":${a.last_latency_us},\"max_latency_us\":${a.max_latency_us}}")
+        sai += 1u64
+    }
+    out.push("],\"service_client_activity\":[")
+    let scai: u64 = 0u64
+    while scai < n.service_client_activity.len() {
+        if scai > 0u64 {
+            out.push(",")
+        }
+        let a = n.service_client_activity[scai]
+        out.push("{\"service_id\":${a.service_id},\"schema_id\":${a.schema_id},\"attempts\":${a.attempts},\"successes\":${a.successes},\"failures\":${a.failures},\"timeouts\":${a.timeouts},\"inflight\":${a.inflight}}")
+        scai += 1u64
+    }
+    out.push("],\"actions\":[")
+    let axi: u64 = 0u64
+    while axi < n.actions.len() {
+        if axi > 0u64 {
+            out.push(",")
+        }
+        let a = n.actions[axi]
+        out.push("{\"name\":${json_str(a.name)},\"action_id\":${a.action_id},\"schema_id\":${a.schema_id},\"type\":${json_str(a.type_name)}}")
+        axi += 1u64
+    }
+    out.push("],\"action_clients\":[")
+    let acxi: u64 = 0u64
+    while acxi < n.action_clients.len() {
+        if acxi > 0u64 {
+            out.push(",")
+        }
+        let a = n.action_clients[acxi]
+        out.push("{\"name\":${json_str(a.name)},\"action_id\":${a.action_id},\"schema_id\":${a.schema_id},\"type\":${json_str(a.type_name)}}")
+        acxi += 1u64
+    }
+    out.push("],\"action_activity\":[")
+    let aai: u64 = 0u64
+    while aai < n.action_activity.len() {
+        if aai > 0u64 {
+            out.push(",")
+        }
+        let a = n.action_activity[aai]
+        out.push("{\"action_id\":${a.action_id},\"schema_id\":${a.schema_id},\"goals\":${a.goals},\"feedbacks\":${a.feedbacks},\"cancels\":${a.cancels},\"last_client_id\":${a.last_client_id}}")
+        aai += 1u64
+    }
+    out.push("],\"action_goals\":[")
+    let agi: u64 = 0u64
+    while agi < n.action_goals.len() {
+        if agi > 0u64 {
+            out.push(",")
+        }
+        let g = n.action_goals[agi]
+        let status = if g.status_tag == 1u8 { "running".clone() } else { "cancel-requested".clone() }
+        out.push("{\"action_id\":${g.action_id},\"schema_id\":${g.schema_id},\"goal_id\":${g.goal_id},\"client_id\":${g.client_id},\"status\":${json_str(status)},\"age_ms\":${g.age_ms}}")
+        agi += 1u64
+    }
+    out.push("],\"action_client_activity\":[")
+    let acai: u64 = 0u64
+    while acai < n.action_client_activity.len() {
+        if acai > 0u64 {
+            out.push(",")
+        }
+        let a = n.action_client_activity[acai]
+        out.push("{\"action_id\":${a.action_id},\"schema_id\":${a.schema_id},\"attempts\":${a.attempts},\"successes\":${a.successes},\"failures\":${a.failures},\"timeouts\":${a.timeouts},\"inflight\":${a.inflight},\"last_latency_us\":${a.last_latency_us},\"max_latency_us\":${a.max_latency_us}}")
+        acai += 1u64
+    }
+    out.push("]}")
+    out
+}
+
 pub fn cmd_node(argv: Vec<str>) -> u8 needs {
     std.sys.Fs,
     std.sys.Env,
@@ -2081,10 +2294,14 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
     }
     if sub == "list" {
         let timeout_ms: u64 = 1300u64
+        let json_mode = false
         let i2: u64 = 0u64
         while i2 < rest.len() {
             let a = rest[i2]
-            if a == "--timeout-ms" {
+            if a == "--json" {
+                json_mode = true
+                i2 += 1u64
+            } else if a == "--timeout-ms" {
                 if i2 + 1u64 >= rest.len() {
                     eprint("${red("error:")} --timeout-ms requires a value\n")
                     return 2u8
@@ -2104,6 +2321,10 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
             }
         }
         let nodes = discover_nodes(timeout_ms)
+        if json_mode {
+            say(node_list_json(nodes))
+            return 0u8
+        }
         if nodes.len() == 0u64 {
             say("${yellow("No active nodes found")} ${dim("(waited ${timeout_ms} ms on UDP ${DISCOVERY_PORT})")}\n")
             return 0u8
@@ -2141,10 +2362,14 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
     if sub == "info" {
         let target = ""
         let timeout_ms: u64 = 1300u64
+        let json_mode = false
         let i2: u64 = 0u64
         while i2 < rest.len() {
             let a = rest[i2]
-            if a == "--timeout-ms" {
+            if a == "--json" {
+                json_mode = true
+                i2 += 1u64
+            } else if a == "--timeout-ms" {
                 if i2 + 1u64 >= rest.len() {
                     eprint("${red("error:")} --timeout-ms requires a value\n")
                     return 2u8
@@ -2225,6 +2450,10 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
                 let messages = match collect_messages_roots(roots) {
                     .Some(p) => p,
                     .None => Vec.new<MessageInfo>(),
+                }
+                if json_mode {
+                    say("${node_info_json(n, messages)}\n")
+                    return 0u8
                 }
                 let title = if std.text.len(n.name) > 0u64 { "Node ${n.name}" } else { "Node ${n.robot_id}" }
                 say(section(title))

@@ -79,8 +79,8 @@ priv struct ServiceWireHeader {
 
 priv fn service_usage() needs { std.sys.Stdio } {
     eprint("usage: flesh service list [--timeout-ms N] [--help]\n")
-    eprint("       flesh service type <service> [--timeout-ms N] [--help]\n")
-    eprint("       flesh service info <service> [--timeout-ms N] [--help]\n")
+    eprint("       flesh service type <service> [--timeout-ms N] [--json] [--help]\n")
+    eprint("       flesh service info <service> [--timeout-ms N] [--json] [--help]\n")
     eprint("       flesh service call <service> <Package.Service> <json> [--timeout-ms N] [--help]\n")
 }
 
@@ -299,14 +299,18 @@ pub fn cmd_service_list(argv: Vec<str>) -> u8 needs {
     std.os.Libc,
 } {
     if service_has_help(argv) {
-        eprint("usage: flesh service list [--timeout-ms N] [--help]\n")
+        eprint("usage: flesh service list [--timeout-ms N] [--json] [--help]\n")
         return 0u8
     }
     let timeout_ms: u64 = 1300u64
+    let json_mode = false
     let i: u64 = 0u64
     while i < argv.len() {
         let a = argv[i]
-        if a == "--timeout-ms" {
+        if a == "--json" {
+            json_mode = true
+            i += 1u64
+        } else if a == "--timeout-ms" {
             if i + 1u64 >= argv.len() {
                 eprint("${red("error:")} --timeout-ms requires a value\n")
                 return 2u8
@@ -340,6 +344,27 @@ pub fn cmd_service_list(argv: Vec<str>) -> u8 needs {
         .None => return 1u8,
     }
     let groups = collect_service_groups(obs.nodes)
+    if json_mode {
+        let out = "["
+        let gi: u64 = 0u64
+        while gi < groups.len() {
+            if gi > 0u64 {
+                out.push(",")
+            }
+            let g = groups[gi]
+            let calls: u64 = 0u64
+            let si: u64 = 0u64
+            while si < g.servers.len() {
+                calls += g.servers[si].calls
+                si += 1u64
+            }
+            out.push("{\"name\":${json_str(g.name)},\"type\":${json_str(g.type_name)},\"service_id\":${g.service_id},\"schema_id\":${g.schema_id},\"schema\":${json_hex64(g.schema_id)},\"servers\":${g.servers.len()},\"clients\":${g.clients.len()},\"calls\":${calls}}")
+            gi += 1u64
+        }
+        out.push("]\n")
+        say(out)
+        return 0u8
+    }
     if groups.len() == 0u64 {
         say("${yellow("No active services found")} ${dim("(waited ${timeout_ms} ms)")}\n")
         return 0u8
@@ -380,7 +405,7 @@ pub fn cmd_service_list(argv: Vec<str>) -> u8 needs {
 priv fn parse_service_target(
     argv: Vec<str>,
     usage: str,
-) -> Option<(str, u64)> needs { std.sys.Stdio } {
+) -> Option<(str, u64, bool)> needs { std.sys.Stdio } {
     if service_has_help(argv) {
         eprint(usage)
         return .None
@@ -388,10 +413,14 @@ priv fn parse_service_target(
     let target = ""
     let have_target = false
     let timeout_ms: u64 = 1300u64
+    let json_mode = false
     let i: u64 = 0u64
     while i < argv.len() {
         let a = argv[i]
-        if a == "--timeout-ms" {
+        if a == "--json" {
+            json_mode = true
+            i += 1u64
+        } else if a == "--timeout-ms" {
             if i + 1u64 >= argv.len() {
                 eprint("${red("error:")} --timeout-ms requires a value\n")
                 return .None
@@ -427,7 +456,7 @@ priv fn parse_service_target(
         eprint("${red("error:")} missing service name\n")
         return .None
     }
-    .Some((target, timeout_ms))
+    .Some((target, timeout_ms, json_mode))
 }
 
 pub fn cmd_service_type(argv: Vec<str>) -> u8 needs {
@@ -440,7 +469,7 @@ pub fn cmd_service_type(argv: Vec<str>) -> u8 needs {
     std.os.Libc,
 } {
     if service_has_help(argv) {
-        eprint("usage: flesh service type <service> [--timeout-ms N] [--help]\n")
+        eprint("usage: flesh service type <service> [--timeout-ms N] [--json] [--help]\n")
         return 0u8
     }
     let parsed = match parse_service_target(argv, "service type") {
@@ -449,6 +478,7 @@ pub fn cmd_service_type(argv: Vec<str>) -> u8 needs {
     }
     let target = parsed.0
     let timeout_ms = parsed.1
+    let json_mode = parsed.2
     let roots = workspace_roots(find_workspace_root())
     let obs = match observe_session_roots(roots, timeout_ms) {
         .Some(o) => o,
@@ -491,7 +521,11 @@ pub fn cmd_service_type(argv: Vec<str>) -> u8 needs {
         }
         return 1u8
     }
-    say("${types[0]}\n")
+    if json_mode {
+        say("{\"service\":${json_str(target)},\"type\":${json_str(types[0])}}\n")
+    } else {
+        say("${types[0]}\n")
+    }
     0u8
 }
 
@@ -505,7 +539,7 @@ pub fn cmd_service_info(argv: Vec<str>) -> u8 needs {
     std.os.Libc,
 } {
     if service_has_help(argv) {
-        eprint("usage: flesh service info <service> [--timeout-ms N] [--help]\n")
+        eprint("usage: flesh service info <service> [--timeout-ms N] [--json] [--help]\n")
         return 0u8
     }
     let parsed = match parse_service_target(argv, "service info") {
@@ -514,6 +548,7 @@ pub fn cmd_service_info(argv: Vec<str>) -> u8 needs {
     }
     let target = parsed.0
     let timeout_ms = parsed.1
+    let json_mode = parsed.2
     let roots = workspace_roots(find_workspace_root())
     let obs = match observe_session_roots(roots, timeout_ms) {
         .Some(o) => o,
@@ -533,6 +568,41 @@ pub fn cmd_service_info(argv: Vec<str>) -> u8 needs {
         return 1u8
     }
     let service_id = matching[0].service_id
+    if json_mode {
+        let out = "{\"name\":${json_str(target)},\"service_id\":${service_id},\"groups\":["
+        let mi: u64 = 0u64
+        while mi < matching.len() {
+            if mi > 0u64 {
+                out.push(",")
+            }
+            let g = matching[mi]
+            out.push("{\"type\":${json_str(g.type_name)},\"schema_id\":${g.schema_id},\"schema\":${json_hex64(g.schema_id)},\"servers\":[")
+            let si: u64 = 0u64
+            while si < g.servers.len() {
+                if si > 0u64 {
+                    out.push(",")
+                }
+                let s = g.servers[si]
+                out.push("{\"robot_id\":${s.robot_id},\"name\":${json_str(s.name)},\"host\":${json_str(s.host)},\"control_port\":${s.control_port},\"calls\":${s.calls},\"retries\":${s.retries},\"last_client_id\":${s.last_client_id},\"last_latency_us\":${s.last_latency_us},\"max_latency_us\":${s.max_latency_us}}")
+                si += 1u64
+            }
+            out.push("],\"clients\":[")
+            let ci: u64 = 0u64
+            while ci < g.clients.len() {
+                if ci > 0u64 {
+                    out.push(",")
+                }
+                let c = g.clients[ci]
+                out.push("{\"robot_id\":${c.robot_id},\"node_name\":${json_str(c.node_name)},\"host\":${json_str(c.host)},\"control_port\":${c.control_port},\"attempts\":${c.attempts},\"successes\":${c.successes},\"failures\":${c.failures},\"timeouts\":${c.timeouts},\"inflight\":${c.inflight}}")
+                ci += 1u64
+            }
+            out.push("]}")
+            mi += 1u64
+        }
+        out.push("]}\n")
+        say(out)
+        return 0u8
+    }
     say(section("Service ${target}"))
     say(kv("Service ID", "0x${std.text.fmt_hex_u64(service_id.to_u64(), 8u64)} (${service_id})"))
     say(kv("Groups", "${matching.len()}"))

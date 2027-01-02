@@ -925,7 +925,7 @@ priv fn usage() needs { std.sys.Stdio } {
     eprint("  ${cyan("flesh check")} [DIR] [--offline] [--help]\n")
     eprint("  ${cyan("flesh test")}  [DIR] [--dev|--release] [--list|--failed|--last] [--offline] [--help]\n")
     eprint("  ${cyan("flesh run")}   [--dev|--release] [--symbols] [--offline] [--target TRIPLE] [--param name=value]... <package> <node> [-- args...] [--help]\n")
-    eprint("  ${cyan("flesh launch list")} [package] [--help]\n")
+    eprint("  ${cyan("flesh launch list")} [package] [--json] [--help]\n")
     eprint("  ${cyan("flesh launch")} [--dev|--release] [--symbols] [--offline] [--target TRIPLE] <package> <launch> [--arg name=value]... [--help]\n")
     eprint("\n${bold("Workspace")}\n")
     eprint("  ${cyan("flesh workspace add")} <DIR>     load a workspace for this terminal\n")
@@ -937,26 +937,30 @@ priv fn usage() needs { std.sys.Stdio } {
     eprint("  ${cyan("flesh list")}  [DIR]              Flesh packages under DIR\n")
     eprint("  ${cyan("flesh message list")} [DIR]        Messages in packages\n")
     eprint("  ${cyan("flesh message show")} <Message>    show one message definition/schema\n")
-    eprint("  ${cyan("flesh node list")} [--timeout-ms N]\n")
-    eprint("  ${cyan("flesh node info")} <name|id> [--timeout-ms N]\n")
-    eprint("  ${cyan("flesh topic list")} [DIR] [--timeout-ms N]  active topics only\n")
-    eprint("  ${cyan("flesh topic info")} <topic> [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh node list")} [--timeout-ms N] [--json]\n")
+    eprint("  ${cyan("flesh node info")} <name|id> [--timeout-ms N] [--json]\n")
+    eprint("  ${cyan("flesh topic list")} [DIR] [--timeout-ms N] [--json]  active topics only\n")
+    eprint("  ${cyan("flesh topic info")} <topic> [--timeout-ms N] [--json]\n")
     eprint("  ${cyan("flesh topic pub")} <topic> <Message|Tensor> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT] [--discovery-ms N] [--quiet]\n")
     eprint("  ${cyan("flesh topic echo")} <topic> [--count N] [--timeout-ms N] [--tensor] [--full]\n")
     eprint("  ${cyan("flesh topic hz")} <topic> [--count N] [--timeout-ms N]\n")
-    eprint("  ${cyan("flesh param get")} <node-name|id> <param-name> [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh param get")} <node-name|id> <param-name> [--timeout-ms N] [--json]\n")
     eprint("  ${cyan("flesh param watch")} <node-name|id> <param-name> [--count N] [--timeout-ms N]\n")
     eprint("  ${cyan("flesh param set")} <node-name|id> <param-name> <value> [--timeout-ms N]\n")
-    eprint("  ${cyan("flesh param list")} <node-name|id> [--timeout-ms N]\n")
-    eprint("  ${cyan("flesh param dump")} <node-name|id> [--timeout-ms N]\n")
-    eprint("  ${cyan("flesh service list")} [--timeout-ms N]\n")
-    eprint("  ${cyan("flesh service type")} <service> [--timeout-ms N]\n")
-    eprint("  ${cyan("flesh service info")} <service> [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh param list")} <node-name|id> [--timeout-ms N] [--json]\n")
+    eprint("  ${cyan("flesh param dump")} <node-name|id> [--timeout-ms N] [--json]\n")
+    eprint("  ${cyan("flesh service list")} [--timeout-ms N] [--json]\n")
+    eprint("  ${cyan("flesh service type")} <service> [--timeout-ms N] [--json]\n")
+    eprint("  ${cyan("flesh service info")} <service> [--timeout-ms N] [--json]\n")
     eprint("  ${cyan("flesh service call")} <service> <Package.Service> <json> [--timeout-ms N]\n")
-    eprint("  ${cyan("flesh action list")} [--timeout-ms N]\n")
-    eprint("  ${cyan("flesh action info")} <action> [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh action list")} [--timeout-ms N] [--json]\n")
+    eprint("  ${cyan("flesh action info")} <action> [--timeout-ms N] [--json]\n")
     eprint("  ${cyan("flesh action call")} <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N]\n")
     eprint("  ${cyan("flesh action cancel")} <action> <goal-id> [--timeout-ms N]\n")
+    eprint("\n${bold("Diagnostics")}\n")
+    eprint("  ${cyan("flesh doctor")} [--timeout-ms N] [--json]\n")
+    eprint("  ${cyan("flesh graph")} [--timeout-ms N] [--json]\n")
+    eprint("  ${cyan("flesh metrics")} [--timeout-ms N] [--json]\n")
     eprint("\n${bold("Other")}\n")
     eprint("  ${cyan("flesh version")} / ${cyan("--version")} / ${cyan("-V")}\n")
     eprint("  ${cyan("flesh help")} / ${cyan("--help")} / ${cyan("-h")}\n")
@@ -968,8 +972,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     let command = "build"
     let base = "."
     let extra = Vec.new<str>()
-    if argv.len() > 0u64 {
-        command = argv[0].clone()
+    let arg_start: u64 = 0u64
+    let global_json = false
+    if argv.len() > 0u64 && argv[0] == "--json" {
+        global_json = true
+        arg_start = 1u64
+        if argv.len() <= arg_start {
+            eprint("${red("error:")} --json requires a command\n")
+            return 2u8
+        }
+    }
+    if argv.len() > arg_start {
+        command = argv[arg_start].clone()
     }
     if command == "help" || command == "--help" || command == "-h" {
         usage()
@@ -983,6 +997,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         && command != "list" && command != "message" && command != "topic" && command != "node"
         && command != "param" && command != "service" && command != "action" && command != "launch" && command != "workspace"
         && command != "completion" && command != "__complete"
+        && command != "doctor" && command != "graph" && command != "metrics"
     {
         eprint("flesh: unknown command '${command}'\n")
         usage()
@@ -991,12 +1006,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     if command == "list" || command == "message" || command == "topic" || command == "node"
         || command == "param" || command == "service" || command == "action" || command == "launch" || command == "workspace"
         || command == "completion" || command == "__complete"
+        || command == "doctor" || command == "graph" || command == "metrics"
     {
         let sub_argv = Vec.new<str>()
-        let si: u64 = 1u64
+        let si: u64 = arg_start + 1u64
         while si < argv.len() {
             sub_argv.push(argv[si].clone())
             si += 1u64
+        }
+        if global_json {
+            sub_argv.push("--json".clone())
+        }
+        if command == "doctor" {
+            return cmd_doctor(sub_argv)
+        }
+        if command == "graph" {
+            return cmd_graph(sub_argv)
+        }
+        if command == "metrics" {
+            return cmd_metrics(sub_argv)
         }
         if command == "list" {
             return cmd_list(sub_argv)

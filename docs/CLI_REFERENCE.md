@@ -66,7 +66,7 @@ Common build flags are forwarded to Blood, including `--dev`, `--release`,
 ## Launch files
 
 ```sh
-flesh launch list [package]
+flesh launch list [package] [--json]
 flesh launch [blood build flags...] <package> <launch> [--arg name=value ...]
 ```
 
@@ -178,15 +178,15 @@ All live commands use UDP discovery (default port 7401) and return active
 entities observed during the timeout window (default 1300 ms).
 
 ```sh
-flesh node list [--timeout-ms N]
-flesh node info <name|id> [--timeout-ms N]
-flesh topic list [DIR] [--timeout-ms N]
-flesh topic info <topic> [--timeout-ms N]
-flesh param get <node-name|id> <param-name> [--timeout-ms N]
+flesh node list [--timeout-ms N] [--json]
+flesh node info <name|id> [--timeout-ms N] [--json]
+flesh topic list [DIR] [--timeout-ms N] [--json]
+flesh topic info <topic> [--timeout-ms N] [--json]
+flesh param get <node-name|id> <param-name> [--timeout-ms N] [--json]
 flesh param set <node-name|id> <param-name> <value> [--timeout-ms N]
 flesh param watch <node-name|id> <param-name> [--count N] [--timeout-ms N]
-flesh param list <node-name|id> [--timeout-ms N]
-flesh param dump <node-name|id> [--timeout-ms N]
+flesh param list <node-name|id> [--timeout-ms N] [--json]
+flesh param dump <node-name|id> [--timeout-ms N] [--json]
 ```
 
 - `node list` and `node info` report the node name, robot id, lifecycle state
@@ -226,12 +226,50 @@ flesh param dump <node-name|id> [--timeout-ms N]
 - `--timeout-ms 0` is accepted for immediate/nonblocking-style observations
   where applicable; use a few hundred milliseconds when nodes are active.
 
+## Diagnostics and JSON output
+
+```sh
+flesh doctor [--timeout-ms N] [--json]
+flesh graph [--timeout-ms N] [--json]
+flesh metrics [--timeout-ms N] [--json]
+flesh --json <inspection-or-diagnostics-command> ...
+```
+
+- `doctor` runs local/runtime checks: workspace package visibility, discovery
+  UDP socket availability, active node count, node lifecycle readiness
+  (`starting`/`degraded`/`stopping` are warnings), duplicate node names, and
+  cross-node topic/service/action schema or lane conflicts. Each check prints
+  `[ok|warn|error] name: message`; errors exit 1, warnings exit 0. JSON output
+  is `{"ok":bool,"errors":N,"warnings":N,"node_count":N,"checks":[{"name",
+  "status","message"}]}`.
+- `graph` builds the observed communication graph from live metadata: topic
+  publisher -> subscriber edges (matching topic id/schema/lane), service
+  client -> server edges, and action client -> server edges (matching ids and
+  schemas). Human output is a KIND/NAME/FROM/TO/SCHEMA table; JSON is
+  `{"nodes":[{"id","name","lifecycle"}],"edges":[{"kind","name","from","to",
+  "schema"}]}`.
+- `metrics` aggregates runtime counters: node lifecycle totals, active topic
+  count/frames, service servers/clients/calls/retries and client
+  attempts/successes/failures/timeouts/inflight, plus action
+  servers/clients/goals/feedbacks/cancels/active_goals and action-client
+  counters. JSON contains `observed_ms`, `node_count`, `lifecycle`, `topics`,
+  `services`, `actions` and a per-node summary array.
+- `--json` is accepted by the live inspection commands listed above plus
+  `service list/type/info`, `action list/info`, `param get/list/dump`, and
+  `launch list`; it can also be placed before the command (`flesh --json node
+  list`). JSON output is one compact JSON value followed by a newline, with
+  numeric ids/schema ids and hexadecimal `schema` strings. Plain error and
+  usage behavior is unchanged (errors go to stderr; nonzero exit).
+- `flesh --version`/`--help` and all command help texts are unchanged apart
+  from documenting `--json`; completion offers `--json` where valid and adds
+  `doctor`, `graph` and `metrics` at the top level.
+
 ## Service commands
 
 ```sh
-flesh service list [--timeout-ms N]
-flesh service type <service> [--timeout-ms N]
-flesh service info <service> [--timeout-ms N]
+flesh service list [--timeout-ms N] [--json]
+flesh service type <service> [--timeout-ms N] [--json]
+flesh service info <service> [--timeout-ms N] [--json]
 flesh service call <service> <Package.Service> <json> [--timeout-ms N] [--peer HOST:PORT]
 ```
 
@@ -274,8 +312,8 @@ to 1 MiB.
 ## Action commands
 
 ```sh
-flesh action list [--timeout-ms N]
-flesh action info <action> [--timeout-ms N]
+flesh action list [--timeout-ms N] [--json]
+flesh action info <action> [--timeout-ms N] [--json]
 flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N] [--peer HOST:PORT]
 flesh action cancel <action> <goal-id> [--timeout-ms N]
 ```
@@ -370,8 +408,9 @@ already-typed `--help`. It returns:
 
 - commands/subcommands and flags, including `launch` (`--arg`, build flags),
   `param` (`--count`, `--timeout-ms`, `get`/`set`/`watch`/`list`/`dump`),
-  `service` (`list`, `type`, `info`, `call`), and `action` (`list`, `info`,
-  `call`, `cancel`, `--timeout-ms`, `--cancel-after-ms`); `topic pub` offers
+  `service` (`list`, `type`, `info`, `call`), `action` (`list`, `info`,
+  `call`, `cancel`, `--timeout-ms`, `--cancel-after-ms`), and top-level
+  `doctor`/`graph`/`metrics` with `--json` on inspection commands; `topic pub` offers
   the `Tensor` message name and `topic echo` offers `--tensor` and `--full`;
 - `run` packages/nodes and `--param`, plus `launch` packages and launch file
   names (from visible workspaces);

@@ -3106,6 +3106,260 @@ class CliTests(unittest.TestCase):
             self.assertIn("State", info.stdout)
             self.assertIn("degraded", info.stdout)
 
+    def test_json_output_modes_for_inspection_commands(self):
+        chat_id = fnv1a64("chatter") & 0xFFFFFFFF
+        packets = [
+            beacon_packet(921, 18601, 18602),
+            metadata_packet(
+                921,
+                "json_node",
+                params=[("rate_hz", 2, "10")],
+                version=7,
+                topics=[("chatter", chat_id, 1, 0x5555, True, False)],
+                services=[("add_two_ints", 0x2222, 0x3333, "demo.AddTwoInts")],
+                activity=[(0x2222, 0x3333, 5, 1, 922, 120, 500)],
+                actions=[("fibonacci", 0x6666, 0x7777, "demo.Fibonacci")],
+                action_clients=[("fib_client", 0x8888, 0x9999, "demo.FibClient")],
+            ),
+            beacon_packet(922, 18603, 18604),
+            metadata_packet(
+                922,
+                "peer_node",
+                version=7,
+                topics=[("chatter", chat_id, 1, 0x5555, False, True)],
+                clients=[("add_two_ints", 0x2222, 0x3333, "demo.AddTwoInts")],
+                action_clients=[("fibonacci", 0x6666, 0x7777, "demo.Fibonacci")],
+                lifecycle=3,
+            ),
+        ]
+        with FakeDiscovery(packets):
+            listed = run_cli(["node", "list", "--json", "--timeout-ms", "300"], cwd=self.ws)
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+            nodes = json.loads(listed.stdout)
+            self.assertEqual(len(nodes), 2)
+            by_id = {n["id"]: n for n in nodes}
+            self.assertEqual(by_id[921]["name"], "json_node")
+            self.assertEqual(by_id[921]["lifecycle"], "ready")
+            self.assertEqual(by_id[922]["lifecycle"], "degraded")
+
+            info = run_cli(
+                ["--json", "node", "info", "json_node", "--timeout-ms", "300"],
+                cwd=self.ws,
+            )
+            self.assertEqual(info.returncode, 0, info.stderr)
+            node_json = json.loads(info.stdout)
+            self.assertEqual(node_json["id"], 921)
+            self.assertEqual(node_json["topics"][0]["name"], "chatter")
+            self.assertEqual(node_json["topics"][0]["schema_id"], 0x5555)
+            self.assertEqual(node_json["params"][0]["name"], "rate_hz")
+            self.assertEqual(node_json["params"][0]["value"], "10")
+            self.assertEqual(node_json["services"][0]["name"], "add_two_ints")
+            self.assertEqual(node_json["service_activity"][0]["calls"], 5)
+
+            topics = run_cli(["topic", "list", "--json", "--timeout-ms", "300"], cwd=self.ws)
+            self.assertEqual(topics.returncode, 0, topics.stderr)
+            topic_list = json.loads(topics.stdout)
+            self.assertEqual(topic_list[0]["name"], "chatter")
+            self.assertEqual(topic_list[0]["publishers"], [921])
+            self.assertEqual(topic_list[0]["subscribers"], [922])
+
+            topic_info = run_cli(
+                ["topic", "info", "chatter", "--json", "--timeout-ms", "300"],
+                cwd=self.ws,
+            )
+            self.assertEqual(topic_info.returncode, 0, topic_info.stderr)
+            tjson = json.loads(topic_info.stdout)
+            self.assertEqual(tjson["schema_id"], 0x5555)
+            self.assertEqual(tjson["publishers"], [921])
+            self.assertEqual(tjson["subscribers"], [922])
+
+            services = run_cli(["service", "list", "--json", "--timeout-ms", "300"], cwd=self.ws)
+            self.assertEqual(services.returncode, 0, services.stderr)
+            service_list = json.loads(services.stdout)
+            self.assertEqual(service_list[0]["name"], "add_two_ints")
+            self.assertEqual(service_list[0]["servers"], 1)
+            self.assertEqual(service_list[0]["clients"], 1)
+            self.assertEqual(service_list[0]["calls"], 5)
+
+            service_info = run_cli(
+                ["service", "info", "add_two_ints", "--json", "--timeout-ms", "300"],
+                cwd=self.ws,
+            )
+            self.assertEqual(service_info.returncode, 0, service_info.stderr)
+            sinfo = json.loads(service_info.stdout)
+            self.assertEqual(sinfo["service_id"], 0x2222)
+            self.assertEqual(sinfo["groups"][0]["servers"][0]["robot_id"], 921)
+            self.assertEqual(sinfo["groups"][0]["servers"][0]["calls"], 5)
+            self.assertEqual(sinfo["groups"][0]["clients"][0]["robot_id"], 922)
+
+            service_type = run_cli(
+                ["service", "type", "add_two_ints", "--json", "--timeout-ms", "300"],
+                cwd=self.ws,
+            )
+            self.assertEqual(service_type.returncode, 0, service_type.stderr)
+            self.assertEqual(json.loads(service_type.stdout)["type"], "demo.AddTwoInts")
+
+            actions = run_cli(["action", "list", "--json", "--timeout-ms", "300"], cwd=self.ws)
+            self.assertEqual(actions.returncode, 0, actions.stderr)
+            action_list = json.loads(actions.stdout)
+            group = next(g for g in action_list if g["name"] == "fibonacci")
+            self.assertEqual(group["servers"], 1)
+            self.assertEqual(group["clients"], 1)
+
+            action_info = run_cli(
+                ["action", "info", "fibonacci", "--json", "--timeout-ms", "300"],
+                cwd=self.ws,
+            )
+            self.assertEqual(action_info.returncode, 0, action_info.stderr)
+            ainfo = json.loads(action_info.stdout)
+            self.assertEqual(ainfo["action_id"], 0x6666)
+            self.assertEqual(ainfo["groups"][0]["servers"][0]["robot_id"], 921)
+
+            plist = run_cli(
+                ["param", "list", "json_node", "--json", "--timeout-ms", "300"],
+                cwd=self.ws,
+            )
+            self.assertEqual(plist.returncode, 0, plist.stderr)
+            self.assertEqual(json.loads(plist.stdout)[0]["name"], "rate_hz")
+            self.assertEqual(json.loads(plist.stdout)[0]["type"], "u64")
+            pdump = run_cli(
+                ["param", "dump", "json_node", "--json", "--timeout-ms", "300"],
+                cwd=self.ws,
+            )
+            self.assertEqual(pdump.returncode, 0, pdump.stderr)
+            self.assertEqual(json.loads(pdump.stdout)[0]["value"], "10")
+            pget = run_cli(
+                ["param", "get", "json_node", "rate_hz", "--json", "--timeout-ms", "300"],
+                cwd=self.ws,
+            )
+            self.assertEqual(pget.returncode, 0, pget.stderr)
+            self.assertEqual(json.loads(pget.stdout)["value"], "10")
+
+        launch_dir = self.ws / "demo" / "launch"
+        launch_dir.mkdir(exist_ok=True)
+        (launch_dir / "jsonlaunch.yaml").write_text(
+            "description: json launch\nnodes:\n  - package: demo\n    executable: talker\n"
+        )
+        launches = run_cli(["launch", "list", "--json"], cwd=self.ws)
+        self.assertEqual(launches.returncode, 0, launches.stderr)
+        entries = json.loads(launches.stdout)
+        self.assertTrue(any(e["name"] == "jsonlaunch.yaml" and e["description"] == "json launch" for e in entries))
+
+    def test_doctor_graph_and_metrics_diagnostics(self):
+        service_id = 0x2222
+        service_schema = 0x3333
+        action_id = 0x6666
+        action_schema = 0x7777
+        chatter_id = fnv1a64("chatter") & 0xFFFFFFFF
+        packets = [
+            beacon_packet(931, 18611, 18612),
+            metadata_packet(
+                931,
+                "talker",
+                version=7,
+                topics=[("chatter", chatter_id, 1, 0x5555, True, False)],
+                services=[("add_two_ints", service_id, service_schema, "demo.AddTwoInts")],
+                activity=[(service_id, service_schema, 5, 1, 932, 100, 400)],
+                actions=[("fibonacci", action_id, action_schema, "demo.Fibonacci")],
+                action_activity=[(action_id, action_schema, 3, 7, 1, 932)],
+                action_goals=[(action_id, action_schema, 99, 932, 1, 250)],
+            ),
+            beacon_packet(932, 18613, 18614),
+            metadata_packet(
+                932,
+                "listener",
+                version=7,
+                topics=[("chatter", chatter_id, 1, 0x5555, False, True)],
+                services=[("add_two_ints", service_id, service_schema, "demo.AddTwoInts")],
+                clients=[("add_two_ints", service_id, service_schema, "demo.AddTwoInts")],
+                client_activity=[(service_id, service_schema, 4, 3, 1, 0, 0)],
+                actions=[("fibonacci", action_id, action_schema, "demo.Fibonacci")],
+                action_clients=[("fibonacci", action_id, action_schema, "demo.Fibonacci")],
+                action_client_activity=[(action_id, action_schema, 2, 2, 0, 0, 0, 120, 300)],
+            ),
+        ]
+        with FakeDiscovery(packets):
+            doc = run_cli(["doctor", "--json", "--timeout-ms", "300"], cwd=self.ws)
+            self.assertEqual(doc.returncode, 0, (doc.stdout, doc.stderr))
+            doc_json = json.loads(doc.stdout)
+            self.assertTrue(doc_json["ok"])
+            self.assertEqual(doc_json["errors"], 0)
+            self.assertEqual(doc_json["warnings"], 0)
+            self.assertEqual(doc_json["node_count"], 2)
+            statuses = {c["name"]: c["status"] for c in doc_json["checks"]}
+            self.assertEqual(statuses["lifecycle"], "ok")
+            self.assertEqual(statuses["schemas"], "ok")
+
+            human = run_cli(["doctor", "--timeout-ms", "300"], cwd=self.ws)
+            self.assertEqual(human.returncode, 0, human.stderr)
+            self.assertIn("2 active node(s)", human.stdout)
+            self.assertIn("doctor:", human.stdout)
+
+            graph = run_cli(["graph", "--json", "--timeout-ms", "300"], cwd=self.ws)
+            self.assertEqual(graph.returncode, 0, graph.stderr)
+            gjson = json.loads(graph.stdout)
+            self.assertEqual(len(gjson["nodes"]), 2)
+            kinds = {(e["kind"], e["name"], e["from"], e["to"]) for e in gjson["edges"]}
+            self.assertIn(("topic", "chatter", 931, 932), kinds)
+            self.assertIn(("service", "add_two_ints", 932, 931), kinds)
+            self.assertIn(("action", "fibonacci", 932, 931), kinds)
+            humans_graph = run_cli(["graph", "--timeout-ms", "300"], cwd=self.ws)
+            self.assertEqual(humans_graph.returncode, 0, humans_graph.stderr)
+            for needle in ("chatter", "add_two_ints", "fibonacci", "topic", "service", "action"):
+                self.assertIn(needle, humans_graph.stdout)
+
+            metrics = run_cli(["metrics", "--json", "--timeout-ms", "300"], cwd=self.ws)
+            self.assertEqual(metrics.returncode, 0, metrics.stderr)
+            mjson = json.loads(metrics.stdout)
+            self.assertEqual(mjson["node_count"], 2)
+            self.assertEqual(mjson["lifecycle"]["ready"], 2)
+            self.assertEqual(mjson["services"]["servers"], 2)
+            self.assertEqual(mjson["services"]["clients"], 1)
+            self.assertEqual(mjson["services"]["calls"], 5)
+            self.assertEqual(mjson["services"]["retries"], 1)
+            self.assertEqual(mjson["services"]["attempts"], 4)
+            self.assertEqual(mjson["actions"]["servers"], 2)
+            self.assertEqual(mjson["actions"]["clients"], 1)
+            self.assertEqual(mjson["actions"]["goals"], 3)
+            self.assertEqual(mjson["actions"]["feedbacks"], 7)
+            self.assertEqual(mjson["actions"]["active_goals"], 1)
+            self.assertEqual(mjson["actions"]["attempts"], 2)
+            hmetrics = run_cli(["metrics", "--timeout-ms", "300"], cwd=self.ws)
+            self.assertEqual(hmetrics.returncode, 0, hmetrics.stderr)
+            self.assertIn("calls=5", hmetrics.stdout)
+            self.assertIn("goals=3", hmetrics.stdout)
+
+        # Degraded lifecycle, duplicate names and a schema conflict are reported.
+        bad_packets = [
+            beacon_packet(941, 18621, 18622),
+            metadata_packet(
+                941,
+                "dup",
+                version=7,
+                topics=[("chatter", chatter_id, 1, 0x5555, True, False)],
+                lifecycle=3,
+            ),
+            beacon_packet(942, 18623, 18624),
+            metadata_packet(
+                942,
+                "dup",
+                version=7,
+                topics=[("chatter", chatter_id, 1, 0x9999, True, False)],
+            ),
+        ]
+        with FakeDiscovery(bad_packets):
+            bad = run_cli(["doctor", "--json", "--timeout-ms", "300"], cwd=self.ws)
+            self.assertEqual(bad.returncode, 1, (bad.stdout, bad.stderr))
+            bad_json = json.loads(bad.stdout)
+            self.assertFalse(bad_json["ok"])
+            self.assertGreaterEqual(bad_json["errors"], 1)
+            self.assertGreaterEqual(bad_json["warnings"], 2)
+            by_name = {c["name"]: c for c in bad_json["checks"]}
+            self.assertEqual(by_name["schemas"]["status"], "error")
+            self.assertIn("schema conflict", by_name["schemas"]["message"])
+            self.assertEqual(by_name["lifecycle"]["status"], "warn")
+            self.assertEqual(by_name["names"]["status"], "warn")
+
     def test_launch_completion_candidates(self):
         app = self.ws / "demo"
         (app / "launch").mkdir()

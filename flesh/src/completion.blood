@@ -657,6 +657,9 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         add_candidate(mut candidates, "service")
         add_candidate(mut candidates, "action")
         add_candidate(mut candidates, "workspace")
+        add_candidate(mut candidates, "doctor")
+        add_candidate(mut candidates, "graph")
+        add_candidate(mut candidates, "metrics")
         add_candidate(mut candidates, "version")
         add_candidate(mut candidates, "help")
         add_candidate(mut candidates, "--help")
@@ -675,6 +678,9 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         add_candidate(mut candidates, "service")
         add_candidate(mut candidates, "action")
         add_candidate(mut candidates, "workspace")
+        add_candidate(mut candidates, "doctor")
+        add_candidate(mut candidates, "graph")
+        add_candidate(mut candidates, "metrics")
         add_candidate(mut candidates, "version")
     } else if words[0] == "message" {
         if words.len() == 1u64 {
@@ -716,7 +722,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             let sub = words[1]
             if sub == "list" {
                 if std.text.starts_with(prefix, "-") {
-                    add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
+                    add_flags(mut candidates, ["--timeout-ms".clone(), "--json".clone(), "--help".clone()])
                 } else if count_positionals(words, 2u64) == 0u64 {
                     add_directory_candidates(prefix, mut candidates)
                 }
@@ -781,7 +787,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                             "--count".clone(), "--timeout-ms".clone(), "--help".clone(),
                         ])
                     } else {
-                        add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
+                        add_flags(mut candidates, ["--timeout-ms".clone(), "--json".clone(), "--help".clone()])
                     }
                 } else if count_positionals(words, 2u64) == 0u64 {
                     add_active_topic_candidates(mut candidates)
@@ -800,11 +806,11 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             let sub = words[1]
             if sub == "list" {
                 if std.text.starts_with(prefix, "-") {
-                    add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
+                    add_flags(mut candidates, ["--timeout-ms".clone(), "--json".clone(), "--help".clone()])
                 }
             } else if sub == "info" {
                 if std.text.starts_with(prefix, "-") {
-                    add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
+                    add_flags(mut candidates, ["--timeout-ms".clone(), "--json".clone(), "--help".clone()])
                 } else if count_positionals(words, 2u64) == 0u64 {
                     add_active_node_candidates(mut candidates)
                 }
@@ -854,7 +860,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             let pos = count_positionals(words, 2u64)
             if std.text.starts_with(prefix, "-") {
                 if pos == 0u64 {
-                    add_flags(mut candidates, ["--help".clone()])
+                    add_flags(mut candidates, ["--json".clone(), "--help".clone()])
                 }
             } else if pos == 0u64 {
                 add_launch_package_candidates(launch_search_roots(), mut candidates)
@@ -893,8 +899,10 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                         add_flags(mut candidates, [
                             "--count".clone(), "--timeout-ms".clone(), "--help".clone(),
                         ])
-                    } else {
+                    } else if sub == "set" {
                         add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
+                    } else {
+                        add_flags(mut candidates, ["--timeout-ms".clone(), "--json".clone(), "--help".clone()])
                     }
                 } else {
                     let pos = count_positionals(words, 2u64)
@@ -927,11 +935,11 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             let sub = words[1]
             if sub == "list" {
                 if std.text.starts_with(prefix, "-") {
-                    add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
+                    add_flags(mut candidates, ["--timeout-ms".clone(), "--json".clone(), "--help".clone()])
                 }
             } else if sub == "type" || sub == "info" {
                 if std.text.starts_with(prefix, "-") {
-                    add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
+                    add_flags(mut candidates, ["--timeout-ms".clone(), "--json".clone(), "--help".clone()])
                 } else if count_positionals(words, 2u64) == 0u64 {
                     add_active_service_candidates(mut candidates)
                 }
@@ -994,11 +1002,11 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             let sub = words[1]
             if sub == "list" {
                 if std.text.starts_with(prefix, "-") {
-                    add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
+                    add_flags(mut candidates, ["--timeout-ms".clone(), "--json".clone(), "--help".clone()])
                 }
             } else if sub == "info" {
                 if std.text.starts_with(prefix, "-") {
-                    add_flags(mut candidates, ["--timeout-ms".clone(), "--help".clone()])
+                    add_flags(mut candidates, ["--timeout-ms".clone(), "--json".clone(), "--help".clone()])
                 } else if count_positionals(words, 2u64) == 0u64 {
                     add_active_action_candidates(mut candidates)
                 }
@@ -1061,6 +1069,10 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             } else {
                 add_flags(mut candidates, ["--help".clone()])
             }
+        }
+    } else if words[0] == "doctor" || words[0] == "graph" || words[0] == "metrics" {
+        if std.text.starts_with(prefix, "-") {
+            add_flags(mut candidates, ["--timeout-ms".clone(), "--json".clone(), "--help".clone()])
         }
     } else if words[0] == "workspace" {
         if words.len() == 1u64 {

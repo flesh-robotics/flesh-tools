@@ -1,0 +1,88 @@
+/// Minimal JSON string/number helpers for `--json` inspection output.
+namespace flesh
+
+priv fn json_hex_nibble(n: u8) -> str {
+    match n {
+        0u8 => "0".clone(),
+        1u8 => "1".clone(),
+        2u8 => "2".clone(),
+        3u8 => "3".clone(),
+        4u8 => "4".clone(),
+        5u8 => "5".clone(),
+        6u8 => "6".clone(),
+        7u8 => "7".clone(),
+        8u8 => "8".clone(),
+        9u8 => "9".clone(),
+        10u8 => "a".clone(),
+        11u8 => "b".clone(),
+        12u8 => "c".clone(),
+        13u8 => "d".clone(),
+        14u8 => "e".clone(),
+        _ => "f".clone(),
+    }
+}
+
+/// Encode a Blood string as a quoted JSON string with escapes.
+pub fn json_str(s: str) -> str {
+    let out = Vec.new<u8>()
+    out.push_byte(34u8)
+    let raw = std.bytes.of_str(s)
+    let data = raw.view_of()
+    let i: u64 = 0u64
+    while i < data.len() {
+        let b = data[i]
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b == 8u8 {
+            out.push_byte(92u8)
+            out.push_byte(98u8)
+        } else if b == 12u8 {
+            out.push_byte(92u8)
+            out.push_byte(102u8)
+        } else if b < 32u8 {
+            let hi = b / 16u8
+            let lo = b % 16u8
+            let esc = "\\u00${json_hex_nibble(hi)}${json_hex_nibble(lo)}"
+            let eb = std.bytes.of_str(esc)
+            out.push_bytes(eb.view_of())
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte(34u8)
+    try {
+        std.bytes.to_str(out.view_of())?
+    } catch {
+        _ => "\"\"".clone(),
+    }
+}
+
+pub fn json_bool(v: bool) -> str {
+    if v {
+        "true".clone()
+    } else {
+        "false".clone()
+    }
+}
+
+pub fn json_hex64(v: u64) -> str {
+    "\"0x${std.text.fmt_hex_u64(v, 16u64)}\""
+}
+
+pub fn json_hex32(v: u32) -> str {
+    "\"0x${std.text.fmt_hex_u64(v.to_u64(), 8u64)}\""
+}
