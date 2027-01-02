@@ -98,7 +98,7 @@ underlay packages are not built as outputs. This lets dependent workspaces
 such as `flesh-examples` drop the `vendor/flesh` submodule:
 
 ```sh
-flesh workspace add /path/to/flesh
+flesh workspace add /path/to/flesh-core
 flesh build
 ```
 
@@ -110,12 +110,14 @@ python3 -m unittest discover -s tests -v
 
 Set `FLESH_BIN` to test a specific binary, or put `flesh` on `PATH`.
 
-The core middleware lives in `flesh-robotics/flesh`; examples live in
-`flesh-robotics/flesh-examples`.
+The core middleware lives in `flesh-robotics/flesh-core`; examples live in
+`flesh-robotics/flesh-examples`. The ecosystem meta-repository
+`flesh-robotics/flesh` lists all repositories in `flesh.repos` and builds them
+together with `build_all.sh`.
 
 ## Documentation
 
 - Full CLI reference: `docs/CLI_REFERENCE.md`
-- Core architecture: `flesh-robotics/flesh/docs/ARCHITECTURE.md`
-- Core user guide: `flesh-robotics/flesh/docs/USER_GUIDE.md`
+- Core architecture: `flesh-robotics/flesh-core/docs/ARCHITECTURE.md`
+- Core user guide: `flesh-robotics/flesh-core/docs/USER_GUIDE.md`
 
