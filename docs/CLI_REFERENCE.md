@@ -219,7 +219,7 @@ flesh param dump <node-name|id> [--timeout-ms N]
 flesh service list [--timeout-ms N]
 flesh service type <service> [--timeout-ms N]
 flesh service info <service> [--timeout-ms N]
-flesh service call <service> <Package.Service> <json> [--timeout-ms N]
+flesh service call <service> <Package.Service> <json> [--timeout-ms N] [--peer HOST:PORT]
 ```
 
 All four read live discovery metadata v7 (default timeout 1300 ms), while
@@ -253,14 +253,17 @@ to 1 MiB.
   with 100 ms retries and verifies the response. It prints one `field: value`
   line per response field and nothing for an empty response. Missing local
   definition, invalid JSON, no server, schema mismatch, timeout, send failure
-  or malformed response exit 1; usage errors exit 2.
+  or malformed response exit 1; usage errors exit 2. `--peer HOST:PORT`
+  bypasses discovery and sends directly to that control endpoint (useful with
+  `FLESH_DISCOVERY_PORT=0` static-peer deployments). Fragmented responses are
+  ACKed so the server stops retrying.
 
 ## Action commands
 
 ```sh
 flesh action list [--timeout-ms N]
 flesh action info <action> [--timeout-ms N]
-flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N]
+flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N] [--peer HOST:PORT]
 flesh action cancel <action> <goal-id> [--timeout-ms N]
 ```
 
@@ -286,9 +289,10 @@ flesh action cancel <action> <goal-id> [--timeout-ms N]
   1 MiB), prints each received feedback as `feedback:` plus `field: value`
   lines, and finishes with `status: <Succeeded|Canceled|Aborted|Rejected>`
   and result fields. `--cancel-after-ms N` sends a cancel frame N ms after
-  goal start while continuing to wait for the final result. Missing
-  definitions/JSON/server, schema mismatch, malformed frames or timeout exit
-  1; usage errors exit 2.
+  goal start while continuing to wait for the final result. `--peer HOST:PORT`
+  bypasses discovery and sends the goal directly to that control endpoint;
+  fragmented feedback/results are ACKed. Missing definitions/JSON/server,
+  schema mismatch, malformed frames or timeout exit 1; usage errors exit 2.
 - `cancel` locates the active goal id in live metadata and sends admin-cancel
   frames to its server; unknown active goals exit 1.
 

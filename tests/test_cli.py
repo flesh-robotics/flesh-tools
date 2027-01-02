@@ -669,6 +669,7 @@ class FakeServiceResponder:
         self.robot_id = robot_id
         self.handler = handler
         self.calls = []
+        self.acks = []
         self.stop = threading.Event()
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
         self.sock.bind(("0.0.0.0", 0))
@@ -714,6 +715,9 @@ class FakeServiceResponder:
                 continue
             sender, topic_id, schema_id, seq, payload = parsed
             if not payload:
+                continue
+            if payload[0] == 0x7E:
+                self.acks.append(payload)
                 continue
             if payload[0] == 0x7F:
                 if len(payload) < 17:
@@ -3274,6 +3278,47 @@ class CliTests(unittest.TestCase):
         self.assertEqual(no_server.returncode, 1)
         self.assertIn("no server", no_server.stderr.lower())
 
+    def test_service_call_peer_skips_discovery(self):
+        services = self.ws / "demo" / "services"
+        services.mkdir(parents=True)
+        (services / "AddTwoInts.srv").write_text("int64 a\nint64 b\n---\nint64 sum\n")
+        schema_id = fnv1a64("demo.AddTwoInts{request:a:i64;b:i64;response:sum:i64;}")
+
+        def add_handler(req: bytes):
+            a, pos = read_varint(req, 0)
+            b, pos = read_varint(req, pos)
+            return push_varint(zigzag_encode(zigzag_decode(a) + zigzag_decode(b)))
+
+        with FakeServiceResponder(611, add_handler) as responder:
+            ok = run_cli(
+                [
+                    "service",
+                    "call",
+                    "add_two_ints",
+                    "demo.AddTwoInts",
+                    '{"a": 4, "b": 5}',
+                    "--peer",
+                    f"127.0.0.1:{responder.port}",
+                    "--timeout-ms",
+                    "1000",
+                ],
+                cwd=self.ws,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(ok.stdout.strip(), "sum: 9")
+            self.assertEqual(responder.calls[0][1], schema_id)
+
+        bad_peer = run_cli(
+            ["service", "call", "add_two_ints", "demo.AddTwoInts", "{}", "--peer", "nope"],
+            cwd=self.ws,
+        )
+        self.assertEqual(bad_peer.returncode, 2)
+        missing_peer = run_cli(
+            ["service", "call", "add_two_ints", "demo.AddTwoInts", "{}", "--peer"],
+            cwd=self.ws,
+        )
+        self.assertEqual(missing_peer.returncode, 2)
+
     def test_service_call_handles_strings_and_empty_responses(self):
         runtime = self.ws / "runtime"
         runtime.mkdir()
@@ -3383,6 +3428,14 @@ class CliTests(unittest.TestCase):
         self.assertIn("x" * 1000, out.stdout)
         self.assertEqual(len(responder.calls), 1)
         self.assertGreater(len(responder.calls[0][3]), 70000)
+        deadline = time.monotonic() + 1.0
+        while not responder.acks and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(responder.acks, "CLI did not ACK fragmented response")
+        ack_payload = responder.acks[0]
+        self.assertEqual(ack_payload[0], 0x7E)
+        self.assertEqual(struct.unpack_from("<Q", ack_payload, 1)[0], responder.calls[0][2])
+        self.assertEqual(struct.unpack_from("<Q", ack_payload, 9)[0], schema)
 
     def test_action_call_fragments_goal_feedback_and_result(self):
         act_dir = self.ws / "demo" / "actions"
@@ -3400,7 +3453,7 @@ class CliTests(unittest.TestCase):
         port = sock.getsockname()[1]
         sock.settimeout(0.05)
         stop = threading.Event()
-        seen = {"goal": None, "feedback": False, "result": False}
+        seen = {"goal": None, "feedback": False, "result": False, "acks": []}
 
         def encode_str(text):
             raw = text.encode("utf-8")
@@ -3424,6 +3477,9 @@ class CliTests(unittest.TestCase):
                     continue
                 sender, topic_id, schema_id, seq, payload = parsed
                 if not payload:
+                    continue
+                if payload[0] == 0x7E:
+                    seen["acks"].append(payload)
                     continue
                 if payload[0] == 0x7F:
                     msg_id, offset, total = struct.unpack_from("<QII", payload, 1)
@@ -3497,9 +3553,95 @@ class CliTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(seen["goal"], big)
         self.assertTrue(seen["feedback"] and seen["result"])
+        self.assertGreaterEqual(len(seen["acks"]), 2)
         self.assertIn("status: Succeeded", out.stdout)
         self.assertIn("feedback:", out.stdout)
         self.assertIn("z" * 1000, out.stdout)
+
+    def test_action_call_peer_skips_discovery(self):
+        act_dir = self.ws / "demo" / "actions"
+        act_dir.mkdir(parents=True)
+        (act_dir / "Count.action").write_text("int64 count\n---\nint64 value\n---\nint64 progress\n")
+        action_id = fnv1a64("count") & 0xFFFFFFFF
+        action_schema = fnv1a64(
+            "demo.Count{goal:count:i64;result:value:i64;feedback:progress:i64;}"
+        )
+        feedback_schema = fnv1a64("demo.CountFeedback{progress:i64;}")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        sock.bind(("0.0.0.0", 0))
+        port = sock.getsockname()[1]
+        sock.settimeout(0.05)
+        stop = threading.Event()
+        seen = {"goal": None}
+
+        def run_server():
+            while not stop.is_set():
+                try:
+                    data, addr = sock.recvfrom(65535)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                parsed = decode_service_frame_packet(data)
+                if parsed is None:
+                    continue
+                sender, topic_id, schema_id, seq, payload = parsed
+                if not payload or payload[0] != 1:
+                    continue
+                goal_value, _ = read_varint(payload, 1)
+                seen["goal"] = zigzag_decode(goal_value)
+                sock.sendto(
+                    service_frame_packet(
+                        9420,
+                        topic_id,
+                        feedback_schema,
+                        seq,
+                        b"\x03" + push_varint(zigzag_encode(1)),
+                    ),
+                    addr,
+                )
+                sock.sendto(
+                    service_frame_packet(
+                        9420,
+                        topic_id,
+                        action_schema,
+                        seq,
+                        b"\x04\x01" + push_varint(zigzag_encode(7)),
+                    ),
+                    addr,
+                )
+
+        thread = threading.Thread(target=run_server, daemon=True)
+        thread.start()
+        try:
+            out = run_cli(
+                [
+                    "action",
+                    "call",
+                    "count",
+                    "demo.Count",
+                    '{"count": 7}',
+                    "--peer",
+                    f"127.0.0.1:{port}",
+                    "--timeout-ms",
+                    "1500",
+                ],
+                cwd=self.ws,
+            )
+        finally:
+            stop.set()
+            sock.close()
+            thread.join(timeout=2)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(seen["goal"], 7)
+        self.assertIn("status: Succeeded", out.stdout)
+        self.assertIn("value: 7", out.stdout)
+        self.assertIn("progress: 1", out.stdout)
+        bad = run_cli(
+            ["action", "call", "count", "demo.Count", "{}", "--peer", "nope"],
+            cwd=self.ws,
+        )
+        self.assertEqual(bad.returncode, 2)
 
     def test_param_set_calls_node_parameter_service(self):
         runtime = self.ws / "runtime"

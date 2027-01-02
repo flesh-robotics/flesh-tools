@@ -628,7 +628,7 @@ pub fn cmd_action_call(argv: Vec<str>) -> u8 needs {
     std.os.Libc,
 } {
     if action_has_help(argv) {
-        eprint("usage: flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N] [--help]\n")
+        eprint("usage: flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N] [--peer HOST:PORT] [--help]\n")
         return 0u8
     }
     let action_name = ""
@@ -637,6 +637,9 @@ pub fn cmd_action_call(argv: Vec<str>) -> u8 needs {
     let positionals: u64 = 0u64
     let timeout_ms: u64 = 3000u64
     let cancel_after_ms: u64 = 0u64
+    let peer_host = ""
+    let peer_port: u16 = 0u16
+    let have_peer = false
     let i: u64 = 0u64
     while i < argv.len() {
         let a = argv[i]
@@ -654,6 +657,23 @@ pub fn cmd_action_call(argv: Vec<str>) -> u8 needs {
                 },
             }
             if a == "--timeout-ms" { timeout_ms = parsed } else { cancel_after_ms = parsed }
+            i += 2u64
+        } else if a == "--peer" {
+            if i + 1u64 >= argv.len() {
+                eprint("${red("error:")} --peer requires HOST:PORT\n")
+                return 2u8
+            }
+            match parse_control_peer(argv[i + 1u64]) {
+                .Some(ep) => {
+                    peer_host = ep.0
+                    peer_port = ep.1
+                    have_peer = true
+                },
+                .None => {
+                    eprint("${red("error:")} bad peer '${argv[i + 1u64]}' (use HOST:PORT)\n")
+                    return 2u8
+                },
+            }
             i += 2u64
         } else if std.text.starts_with(a, "-") {
             eprint("${red("error:")} unknown option '${a}'\n")
@@ -707,9 +727,17 @@ pub fn cmd_action_call(argv: Vec<str>) -> u8 needs {
     }
     let start = std.perf.now_ns()
     let deadline = std.u64.saturating_add(start, std.u64.saturating_mul(timeout_ms, 1_000_000u64))
-    let endpoint = match find_action_endpoint(action_name.clone(), spec.schema_id, deadline) {
-        .Some(ep) => ep,
-        .None => return 1u8,
+    let endpoint = if have_peer {
+        ActionEndpoint {
+            robot_id: 0u64,
+            host: peer_host.clone(),
+            control_port: peer_port,
+        }
+    } else {
+        match find_action_endpoint(action_name.clone(), spec.schema_id, deadline) {
+            .Some(ep) => ep,
+            .None => return 1u8,
+        }
     }
     let send_start = std.perf.now_ns()
     let dest = try {
@@ -814,7 +842,7 @@ pub fn cmd_action_call(argv: Vec<str>) -> u8 needs {
                     let data = buf.view_of()[0u64..info.len]
                     match decode_service_wire(data) {
                         .Some(rh) => {
-                            if rh.sender_id == endpoint.robot_id
+                            if (endpoint.robot_id == 0u64 || rh.sender_id == endpoint.robot_id)
                                 && rh.topic_id == action_id
                                 && rh.seq == request_id
                                 && info.addr == dest
@@ -823,7 +851,20 @@ pub fn cmd_action_call(argv: Vec<str>) -> u8 needs {
                                 let payload = data[52u64..]
                                 let complete = service_fragment_feed(mut fragments, rh, payload)
                                 match complete {
-                                    .Some(body) => {
+                                    .Some(done) => {
+                                        if done.fragmented {
+                                            send_fragment_ack(
+                                                sock,
+                                                dest,
+                                                requester_id,
+                                                action_id,
+                                                spec.schema_id,
+                                                request_id,
+                                                rh.schema_id,
+                                                done.message_id,
+                                            )
+                                        }
+                                        let body = done.body
                                         if body.len() >= 1u64 && body[0] == 3u8
                                             && rh.schema_id == spec.feedback_schema_id
                                         {

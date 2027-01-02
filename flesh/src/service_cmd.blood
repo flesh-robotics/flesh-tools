@@ -6,8 +6,35 @@ priv const SERVICE_MAX_PAYLOAD: u64 = 60_000u64;
 priv const SERVICE_RETRY_NS: u64 = 100_000_000u64;
 priv const SERVICE_MESSAGE_LIMIT: u64 = 1_048_576u64;
 priv const SERVICE_FRAGMENT_TAG: u8 = 0x7Fu8;
+priv const SERVICE_FRAGMENT_ACK_TAG: u8 = 0x7Eu8;
 priv const SERVICE_FRAGMENT_HEADER: u64 = 17u64;
 priv const SERVICE_FRAGMENT_CHUNK: u64 = SERVICE_MAX_PAYLOAD - SERVICE_FRAGMENT_HEADER;
+
+pub fn parse_control_peer(spec: str) -> Option<(str, u16)> {
+    let trimmed = std.text.trim(spec)
+    let idx = try {
+        std.text.rfind(trimmed, ":")?
+    } catch {
+        _ => return .None,
+    }
+    if idx == 0u64 || idx + 1u64 >= std.text.len(trimmed) {
+        return .None
+    }
+    let host0 = std.text.trim(trimmed[0u64..idx])
+    if std.text.len(host0) == 0u64 {
+        return .None
+    }
+    let host = if host0 == "localhost" { "127.0.0.1".clone() } else { host0.clone() }
+    let port_u = try {
+        std.num.parse_u64(std.text.trim(trimmed[idx + 1u64..]))?
+    } catch {
+        _ => return .None,
+    }
+    if port_u == 0u64 || port_u > 65535u64 {
+        return .None
+    }
+    .Some((host, port_u.to_u16()))
+}
 
 priv struct ServiceServerView {
     robot_id: u64,
@@ -684,6 +711,12 @@ priv struct CliFragmentAssembly {
     received: u64,
 }
 
+priv struct CliFragmentComplete {
+    message_id: u64,
+    fragmented: bool,
+    body: Vec<u8>,
+}
+
 priv struct CliFragmentAssembler {
     entries: Vec<CliFragmentAssembly>,
 }
@@ -723,7 +756,7 @@ priv fn cli_fragment_push(
     offset: u64,
     total_len: u64,
     chunk: [u8],
-) -> Option<Vec<u8>> {
+) -> Option<CliFragmentComplete> {
     if total_len == 0u64 || total_len > SERVICE_MESSAGE_LIMIT || offset >= total_len {
         return .None
     }
@@ -789,8 +822,12 @@ priv fn cli_fragment_push(
         }
         match done {
             .Some(part) => {
-                let CliFragmentAssembly { data, .. } = move part
-                return .Some(data)
+                let CliFragmentAssembly { data, message_id, .. } = move part
+                return .Some(CliFragmentComplete {
+                    message_id,
+                    fragmented: true,
+                    body: data,
+                })
             },
             .None => return .None,
         }
@@ -851,9 +888,13 @@ priv fn service_fragment_feed(
     mut asm: CliFragmentAssembler,
     h: ServiceWireHeader,
     body: [u8],
-) -> Option<Vec<u8>> {
+) -> Option<CliFragmentComplete> {
     if body.len() >= 1u64 && body[0] != SERVICE_FRAGMENT_TAG {
-        return .Some(body.to_vec())
+        return .Some(CliFragmentComplete {
+            message_id: 0u64,
+            fragmented: false,
+            body: body.to_vec(),
+        })
     }
     if body.len() < SERVICE_FRAGMENT_HEADER {
         return .None
@@ -872,6 +913,36 @@ priv fn service_fragment_feed(
         total_len,
         body[SERVICE_FRAGMENT_HEADER..],
     )
+}
+
+priv fn send_fragment_ack(
+    fd: std.os.Fd,
+    dest: std.sys.SocketAddr,
+    sender_id: u64,
+    topic_id: u32,
+    header_schema_id: u64,
+    seq: u64,
+    acked_schema_id: u64,
+    message_id: u64,
+) needs { std.sys.Net, std.sys.Clock } {
+    let body = Vec.with_capacity_u8(17u64)
+    body.push_byte(SERVICE_FRAGMENT_ACK_TAG)
+    body.push_u64_le(message_id)
+    body.push_u64_le(acked_schema_id)
+    let frame = encode_service_wire(
+        sender_id,
+        topic_id,
+        header_schema_id,
+        seq,
+        std.time.wall_ns().to_u64(),
+        body.view_of(),
+    )
+    let _ = try {
+        let _ = std.sys.Net.send_to(fd, dest, frame.view_of())?
+        true
+    } catch {
+        _ => false
+    }
 }
 
 priv fn find_server_for_service(
@@ -1213,7 +1284,7 @@ pub fn call_service_at(
                         let bytes = data[0u64..info.len]
                         match decode_service_wire(bytes) {
                             .Some(h) => {
-                                if h.sender_id == robot_id
+                                if (robot_id == 0u64 || h.sender_id == robot_id)
                                     && h.topic_id == topic_id
                                     && h.schema_id == schema_id
                                     && h.seq == request_id
@@ -1221,9 +1292,21 @@ pub fn call_service_at(
                                     let raw_body = bytes[SERVICE_HEADER_BYTES..info.len]
                                     let complete = service_fragment_feed(mut fragments, h, raw_body)
                                     match complete {
-                                        .Some(body) => {
-                                            if body.len() >= 1u64 && body[0] == 2u8 {
-                                                reply = .Some(body[1u64..].to_vec())
+                                        .Some(done) => {
+                                            if done.fragmented {
+                                                send_fragment_ack(
+                                                    ctl_fd,
+                                                    dest,
+                                                    my_id,
+                                                    topic_id,
+                                                    schema_id,
+                                                    request_id,
+                                                    schema_id,
+                                                    done.message_id,
+                                                )
+                                            }
+                                            if done.body.len() >= 1u64 && done.body[0] == 2u8 {
+                                                reply = .Some(done.body[1u64..].to_vec())
                                                 draining = false
                                             }
                                         },
@@ -1267,11 +1350,14 @@ pub fn cmd_service_call(argv: Vec<str>) -> u8 needs {
     std.os.Libc,
 } {
     if service_has_help(argv) {
-        eprint("usage: flesh service call <service> <Package.Service> <json> [--timeout-ms N] [--help]\n")
+        eprint("usage: flesh service call <service> <Package.Service> <json> [--timeout-ms N] [--peer HOST:PORT] [--help]\n")
         return 0u8
     }
     let positionals = Vec.new<str>()
     let timeout_ms: u64 = 1300u64
+    let peer_host = ""
+    let peer_port: u16 = 0u16
+    let have_peer = false
     let i: u64 = 0u64
     while i < argv.len() {
         let a = argv[i]
@@ -1295,6 +1381,23 @@ pub fn cmd_service_call(argv: Vec<str>) -> u8 needs {
                     return 2u8
                 },
             }
+        } else if a == "--peer" {
+            if i + 1u64 >= argv.len() {
+                eprint("${red("error:")} --peer requires HOST:PORT\n")
+                return 2u8
+            }
+            match parse_control_peer(argv[i + 1u64]) {
+                .Some(ep) => {
+                    peer_host = ep.0
+                    peer_port = ep.1
+                    have_peer = true
+                },
+                .None => {
+                    eprint("${red("error:")} bad peer '${argv[i + 1u64]}' (use HOST:PORT)\n")
+                    return 2u8
+                },
+            }
+            i += 2u64
         } else if std.text.starts_with(a, "-") {
             eprint("${red("error:")} unknown option '${a}'\n")
             return 2u8
@@ -1304,7 +1407,7 @@ pub fn cmd_service_call(argv: Vec<str>) -> u8 needs {
         }
     }
     if positionals.len() != 3u64 {
-        eprint("${red("error:")} usage: flesh service call <service> <Package.Service> <json> [--timeout-ms N] [--help]\n")
+        eprint("${red("error:")} usage: flesh service call <service> <Package.Service> <json> [--timeout-ms N] [--peer HOST:PORT] [--help]\n")
         return 2u8
     }
     let service_name = positionals[0]
@@ -1340,9 +1443,24 @@ pub fn cmd_service_call(argv: Vec<str>) -> u8 needs {
         eprint("${red("error:")} service request exceeds ${SERVICE_MESSAGE_LIMIT} bytes\n")
         return 1u8
     }
-    let response = match call_service_wire(service_name, svc.schema_id, packed, deadline) {
-        .Some(v) => v,
-        .None => return 1u8,
+    let response = if have_peer {
+        match call_service_at(
+            topic_id_of_name(service_name),
+            svc.schema_id,
+            0u64,
+            peer_host.clone(),
+            peer_port,
+            packed,
+            deadline,
+        ) {
+            .Some(v) => v,
+            .None => return 1u8,
+        }
+    } else {
+        match call_service_wire(service_name, svc.schema_id, packed, deadline) {
+            .Some(v) => v,
+            .None => return 1u8,
+        }
     }
     let text = match decode_service_fields(svc.response_fields, response.view_of(), svc.package, messages) {
         .Some(t) => t,
