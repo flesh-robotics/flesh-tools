@@ -5066,6 +5066,54 @@ class CliTests(unittest.TestCase):
         self.assertIn("demo", list_out)
         self.assertIn("other", list_out)
 
+    def test_build_generates_qualified_message_types(self):
+        demo = self.ws / "demo"
+        (demo / "messages" / "Inner.msg").write_text("u64 x\n")
+        (demo / "messages" / "Qualified.msg").write_text(
+            "std_msgs.Header header\n"
+            "std_msgs/Header header_slash\n"
+            "std_msgs.Header[] headers\n"
+            "geometry_msgs.Pose[] poses\n"
+            "Inner inner\n"
+        )
+        bin_dir, log = install_fake_blood(self.ws)
+        out = run_cli(
+            ["build"],
+            cwd=self.ws,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        generated = (demo / "build" / "generated" / "qualified.blood").read_text()
+        self.assertIn("pub header: std_msgs.Header,", generated)
+        self.assertIn("pub header_slash: std_msgs.Header,", generated)
+        self.assertIn("pub headers: Vec<std_msgs.Header>,", generated)
+        self.assertIn("pub poses: Vec<geometry_msgs.Pose>,", generated)
+        self.assertIn("pub inner: Inner,", generated)
+        canonical = (
+            "demo.Qualified{header:std_msgs.Header;header_slash:std_msgs.Header;"
+            "headers:Vec<std_msgs.Header>;poses:Vec<geometry_msgs.Pose>;inner:Inner;}"
+        )
+        schema = f"0x{fnv1a64(canonical):016x}"
+        self.assertIn(f"{schema}u64", generated)
+        listed = run_cli(["message", "list", str(self.ws)])
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn(schema, listed.stdout)
+
+        (demo / "messages" / "Bad.msg").write_text("std_msgs..Header bad\n")
+        bad = run_cli(
+            ["build"],
+            cwd=self.ws,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("unknown field type", bad.stderr.lower())
+
     def test_build_generates_service_types(self):
         demo = self.ws / "demo"
         services = demo / "services"

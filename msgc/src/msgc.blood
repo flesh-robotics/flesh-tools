@@ -144,6 +144,47 @@ priv fn clean_line(line: str) -> str {
     s
 }
 
+priv fn qualified_type(t: str) -> Option<str> {
+    if std.text.len(t) == 0u64 {
+        return .None
+    }
+    if std.text.contains(t, "/") {
+        let parts = std.text.split(t, "/")
+        if parts.len() != 2u64 {
+            return .None
+        }
+        let pkg = std.text.trim(parts[0])
+        let typ = std.text.trim(parts[1])
+        if std.text.len(pkg) == 0u64 || !is_ident(typ) {
+            return .None
+        }
+        let segs = std.text.split(pkg, ".")
+        let i: u64 = 0u64
+        while i < segs.len() {
+            if !is_ident(segs[i]) {
+                return .None
+            }
+            i += 1u64
+        }
+        return .Some("${pkg}.${typ}")
+    }
+    if std.text.contains(t, ".") {
+        let segs = std.text.split(t, ".")
+        if segs.len() < 2u64 {
+            return .None
+        }
+        let i: u64 = 0u64
+        while i < segs.len() {
+            if !is_ident(segs[i]) {
+                return .None
+            }
+            i += 1u64
+        }
+        return .Some(t.clone())
+    }
+    .None
+}
+
 priv fn map_type(tok: str) -> TypeMap {
     let t = std.text.trim(tok)
     if std.text.starts_with(t, "[") && std.text.ends_with(t, "]") {
@@ -186,6 +227,10 @@ priv fn map_type(tok: str) -> TypeMap {
     if t == "int64" { return .Ok { ty: "i64" } }
     if t == "float32" { return .Ok { ty: "f32" } }
     if t == "float64" { return .Ok { ty: "f64" } }
+    match qualified_type(t) {
+        .Some(normalized) => return .Ok { ty: normalized },
+        .None => {},
+    }
     if is_ident(t) {
         return .Ok { ty: t }
     }
