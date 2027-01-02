@@ -4379,6 +4379,89 @@ class CliTests(unittest.TestCase):
                 proc.kill()
                 proc.wait()
 
+    def test_qualified_message_service_json_and_completion(self):
+        runtime = self.ws / "runtime"
+        runtime.mkdir()
+        for pkg in ("std_msgs", "geometry_msgs"):
+            (self.ws / pkg / "messages").mkdir(parents=True)
+            (self.ws / pkg / "package.blood").write_text(
+                f'Package {{\n    name: "{pkg}"\n    src: "."\n}}\n'
+            )
+        (self.ws / "std_msgs" / "messages" / "Header.msg").write_text(
+            "u64 stamp_ns\nstring frame_id\n"
+        )
+        (self.ws / "geometry_msgs" / "messages" / "Vector3.msg").write_text(
+            "f64 x\nf64 y\nf64 z\n"
+        )
+        demo = self.ws / "demo"
+        (demo / "messages" / "Imu.msg").write_text(
+            "std_msgs.Header header\ngeometry_msgs.Vector3 acceleration\n"
+        )
+        services = demo / "services"
+        services.mkdir()
+        (services / "ReadImu.srv").write_text(
+            "std_msgs.Header header\ngeometry_msgs.Vector3 acceleration\n"
+            "---\nstd_msgs.Header copy\n"
+        )
+        service_schema = fnv1a64(
+            "demo.ReadImu{request:header:std_msgs.Header;"
+            "acceleration:geometry_msgs.Vector3;"
+            "response:copy:std_msgs.Header;}"
+        )
+
+        def handler(req: bytes):
+            stamp, pos = read_varint(req, 0)
+            frame_len, pos = read_varint(req, pos)
+            frame = req[pos : pos + frame_len]
+            self.assertEqual((stamp, frame), (7, b"camera"))
+            return push_varint(42) + push_varint(3) + b"imu"
+
+        service_id = fnv1a64("read_imu") & 0xFFFFFFFF
+        with FakeServiceResponder(611, handler) as responder:
+            packets = [
+                beacon_packet(611, responder.port, 18120),
+                metadata_packet(
+                    611,
+                    "imu_server",
+                    version=3,
+                    services=[("read_imu", service_id, service_schema, "demo.ReadImu")],
+                ),
+            ]
+            with FakeDiscovery(packets):
+                out = run_cli(
+                    [
+                        "service", "call", "read_imu", "demo.ReadImu",
+                        '{"header": {"stamp_ns": 7, "frame_id": "camera"}, '
+                        '"acceleration": {"x": 1.0, "y": 2.0, "z": 3.0}}',
+                        "--timeout-ms", "1000",
+                    ],
+                    cwd=self.ws,
+                    env={"XDG_RUNTIME_DIR": str(runtime)},
+                )
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn(
+                    'copy: { stamp_ns: 42, frame_id: "imu" }', out.stdout
+                )
+                self.assertGreaterEqual(len(responder.calls), 1)
+
+        env = {"XDG_RUNTIME_DIR": str(runtime)}
+        tmpl = run_cli(
+            ["__complete", "topic", "pub", "chatter", "demo.Imu", ""],
+            cwd=self.ws, env=env,
+        )
+        self.assertEqual(tmpl.returncode, 0, tmpl.stderr)
+        self.assertIn(
+            '{"header": {"stamp_ns": 0, "frame_id": ""}, '
+            '"acceleration": {"x": 0, "y": 0, "z": 0}}',
+            tmpl.stdout,
+        )
+        nested = run_cli(
+            ["__complete", "topic", "pub", "chatter", "demo.Imu", '{"header": {"'],
+            cwd=self.ws, env=env,
+        )
+        self.assertEqual(nested.returncode, 0, nested.stderr)
+        self.assertEqual(nested.stdout.splitlines(), ["stamp_ns", "frame_id"])
+
     def test_json_completion_for_topic_messages_and_service_requests(self):
         demo = self.ws / "demo"
         talker_src = demo / "src" / "talker.blood"
@@ -6048,6 +6131,44 @@ class CliTests(unittest.TestCase):
         self.assertEqual(
             calls[0]["markers"].get("core/marker.txt"), "TARGET"
         )
+
+    def test_underlay_cross_package_message_generation_staging_only(self):
+        self.runtime = self.ws / "runtime"
+        target = self.ws / "target"
+        target.mkdir()
+        (target / "workspace.blood").write_text('Workspace { members: ["app"] }\n')
+        app = make_package(target, "app", deps=["std_msgs"])
+        (app / "messages").mkdir()
+        (app / "messages" / "Imu.msg").write_text("std_msgs.Header header\n")
+        under = self.ws / "under"
+        under.mkdir()
+        (under / "workspace.blood").write_text('Workspace { members: ["std_msgs"] }\n')
+        msgs = make_package(under, "std_msgs")
+        (msgs / "messages").mkdir()
+        (msgs / "messages" / "Header.msg").write_text("u64 stamp_ns\nstring frame_id\n")
+        bin_dir, log = install_fake_blood(self.ws)
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} build
+        """
+        out = self.run_shell(
+            script, cwd=target,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        generated = (app / "build" / "generated" / "imu.blood").read_text()
+        self.assertIn("pub header: std_msgs.Header,", generated)
+        calls = read_blood_log(log)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("build/generated/imu.blood", calls[0]["files"])
+        self.assertIn("_underlay/0/std_msgs/build/generated/header.blood", calls[0]["tree"])
+        self.assertFalse((msgs / "build").exists())
 
     def test_underlay_messages_generated_in_staging_only(self):
         self.runtime = self.ws / "runtime"

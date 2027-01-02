@@ -377,6 +377,14 @@ priv fn find_message_by_full(messages: Vec<MessageInfo>, full: str) -> Option<u6
     .None
 }
 
+priv fn resolve_message_full(ns: str, ty: str) -> str {
+    if std.text.contains(ty, ".") {
+        ty.clone()
+    } else {
+        "${ns}.${ty}"
+    }
+}
+
 priv fn encode_value_into(
     ty: str,
     cur: std.json.Cursor,
@@ -488,7 +496,7 @@ priv fn encode_value_into(
         out.push_bytes(tmp.view_of())
         return true
     }
-    let idx = match find_message_by_full(messages, "${ns}.${ty}") {
+    let idx = match find_message_by_full(messages, resolve_message_full(ns, ty)) {
         .Some(i) => i,
         .None => return false,
     }
@@ -645,7 +653,7 @@ priv fn decode_value(
             },
         }
     }
-    let idx = match find_message_by_full(messages, "${ns}.${ty}") {
+    let idx = match find_message_by_full(messages, resolve_message_full(ns, ty)) {
         .Some(i) => i,
         .None => return .None,
     }
