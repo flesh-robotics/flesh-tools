@@ -5114,6 +5114,27 @@ class CliTests(unittest.TestCase):
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("unknown field type", bad.stderr.lower())
 
+    def test_build_generates_empty_message(self):
+        demo = self.ws / "demo"
+        (demo / "messages" / "Empty.msg").write_text("# an empty message\n")
+        (demo / "messages" / "Blank.msg").write_text("")
+        bin_dir, log = install_fake_blood(self.ws)
+        out = run_cli(
+            ["build"],
+            cwd=self.ws,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        generated = demo / "build" / "generated"
+        for name, msg in (("empty", "Empty"), ("blank", "Blank")):
+            code = (generated / f"{name}.blood").read_text()
+            self.assertIn(f"pub struct {msg} {{", code)
+            self.assertIn(f"impl flesh.Message for {msg}", code)
+            self.assertIn(f"0x{fnv1a64(f'demo.{msg}{{}}'):016x}u64", code)
+
     def test_build_generates_service_types(self):
         demo = self.ws / "demo"
         services = demo / "services"

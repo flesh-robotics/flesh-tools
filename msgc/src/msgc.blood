@@ -337,10 +337,6 @@ priv fn parse_message(path: str, name: str, source: str) -> Option<Message> need
         }
         i += 1u64
     }
-    if fields.len() == 0u64 {
-        eprint("${path}: message has no fields\n")
-        return .None
-    }
     .Some(Message { name: name.clone(), fields })
 }
 
