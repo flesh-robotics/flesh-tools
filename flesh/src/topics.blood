@@ -654,15 +654,20 @@ pub fn known_node_package(nodes: Vec<KnownNode>, id: u64) -> str {
 
 pub fn cmd_topic(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Process } {
     if argv.len() == 0u64 {
-        eprint("usage: flesh topic list [DIR]\n")
-        eprint("       flesh topic pub <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT] [--discovery-ms N]\n")
-        eprint("       flesh topic echo <topic> [--once|--count N] [--timeout-ms N]\n")
-        eprint("       flesh topic hz <topic> [--count N] [--timeout-ms N]\n")
+        eprint("usage: flesh topic list [DIR] [--timeout-ms N] [--help]\n")
+        eprint("       flesh topic info <topic> [--timeout-ms N] [--help]\n")
+        eprint("       flesh topic pub <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT] [--discovery-ms N] [--quiet] [--help]\n")
+        eprint("       flesh topic echo <topic> [--count N] [--timeout-ms N] [--help]\n")
+        eprint("       flesh topic hz <topic> [--count N] [--timeout-ms N] [--help]\n")
         return 2u8
     }
     let sub = argv[0]
     if sub == "-h" || sub == "--help" || sub == "help" {
-        eprint("usage: flesh topic list|pub|echo|hz ...\n")
+        eprint("usage: flesh topic list [DIR] [--timeout-ms N] [--help]\n")
+        eprint("       flesh topic info <topic> [--timeout-ms N] [--help]\n")
+        eprint("       flesh topic pub <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT] [--discovery-ms N] [--quiet] [--help]\n")
+        eprint("       flesh topic echo <topic> [--count N] [--timeout-ms N] [--help]\n")
+        eprint("       flesh topic hz <topic> [--count N] [--timeout-ms N] [--help]\n")
         return 0u8
     }
     let rest = Vec.new<str>()

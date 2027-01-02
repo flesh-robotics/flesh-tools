@@ -35,9 +35,9 @@ priv struct ActionEndpoint {
 }
 
 priv fn action_usage() needs { std.sys.Stdio } {
-    eprint("usage: flesh action list [--timeout-ms N]\n")
-    eprint("       flesh action info <action> [--timeout-ms N]\n")
-    eprint("       flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N]\n")
+    eprint("usage: flesh action list [--timeout-ms N] [--help]\n")
+    eprint("       flesh action info <action> [--timeout-ms N] [--help]\n")
+    eprint("       flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N] [--help]\n")
 }
 
 priv fn action_has_help(argv: Vec<str>) -> bool {
@@ -227,7 +227,7 @@ pub fn cmd_action_list(argv: Vec<str>) -> u8 needs {
     std.os.Libc,
 } {
     if action_has_help(argv) {
-        eprint("usage: flesh action list [--timeout-ms N]\n")
+        eprint("usage: flesh action list [--timeout-ms N] [--help]\n")
         return 0u8
     }
     let timeout_ms: u64 = 1300u64
@@ -317,7 +317,7 @@ pub fn cmd_action_info(argv: Vec<str>) -> u8 needs {
     std.os.Libc,
 } {
     if action_has_help(argv) {
-        eprint("usage: flesh action info <action> [--timeout-ms N]\n")
+        eprint("usage: flesh action info <action> [--timeout-ms N] [--help]\n")
         return 0u8
     }
     let target = ""
@@ -541,7 +541,7 @@ pub fn cmd_action_call(argv: Vec<str>) -> u8 needs {
     std.os.Libc,
 } {
     if action_has_help(argv) {
-        eprint("usage: flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N]\n")
+        eprint("usage: flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N] [--help]\n")
         return 0u8
     }
     let action_name = ""

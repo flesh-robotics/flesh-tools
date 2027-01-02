@@ -723,9 +723,9 @@ priv fn cmd_topic_pub(argv: Vec<str>) -> u8 needs {
     while i < argv.len() {
         let a = argv[i]
         if a == "-h" || a == "--help" {
-            eprint("usage: flesh topic pub <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT] [--discovery-ms N] [--quiet]\n")
+            eprint("usage: flesh topic pub <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT] [--discovery-ms N] [--quiet] [--help]\n")
             eprint("  publishes continuously at --rate until interrupted unless --count N is given\n")
-            eprint("  --quiet/-q suppresses per-publish trace lines\n")
+            eprint("  -q, --quiet suppresses per-publish trace lines; -h, --help shows this help\n")
             return 0u8
         } else if a == "-q" || a == "--quiet" {
             quiet = true
@@ -956,11 +956,8 @@ priv fn cmd_topic_echo(argv: Vec<str>) -> u8 needs {
     while i < argv.len() {
         let a = argv[i]
         if a == "-h" || a == "--help" {
-            eprint("usage: flesh topic echo <topic> [--once] [--count N] [--timeout-ms N]\n")
+            eprint("usage: flesh topic echo <topic> [--count N] [--timeout-ms N] [--help]\n")
             return 0u8
-        } else if a == "--once" {
-            count = 1u64
-            i += 1u64
         } else if a == "--count" || a == "--timeout-ms" {
             if i + 1u64 >= argv.len() {
                 eprint("flesh: ${a} requires a value\n")
@@ -988,7 +985,7 @@ priv fn cmd_topic_echo(argv: Vec<str>) -> u8 needs {
         }
     }
     if std.text.len(topic) == 0u64 {
-        eprint("usage: flesh topic echo <topic> [--once] [--count N] [--timeout-ms N]\n")
+        eprint("usage: flesh topic echo <topic> [--count N] [--timeout-ms N] [--help]\n")
         return 2u8
     }
     let roots = workspace_roots(find_workspace_root())
@@ -1128,7 +1125,7 @@ priv fn cmd_topic_hz(argv: Vec<str>) -> u8 needs {
     while i < argv.len() {
         let a = argv[i]
         if a == "-h" || a == "--help" {
-            eprint("usage: flesh topic hz <topic> [--count N] [--timeout-ms N]\n")
+            eprint("usage: flesh topic hz <topic> [--count N] [--timeout-ms N] [--help]\n")
             return 0u8
         } else if a == "--count" || a == "--timeout-ms" {
             if i + 1u64 >= argv.len() {
@@ -1157,7 +1154,7 @@ priv fn cmd_topic_hz(argv: Vec<str>) -> u8 needs {
         }
     }
     if std.text.len(topic) == 0u64 {
-        eprint("usage: flesh topic hz <topic> [--count N] [--timeout-ms N]\n")
+        eprint("usage: flesh topic hz <topic> [--count N] [--timeout-ms N] [--help]\n")
         return 2u8
     }
     let roots = workspace_roots(find_workspace_root())

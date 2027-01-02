@@ -921,17 +921,18 @@ priv fn check_or_test(
 priv fn usage() needs { std.sys.Stdio } {
     eprint("${bold(cyan("flesh"))} ${dim("- Flesh workspace CLI")}\n")
     eprint("\n${bold("Build")}\n")
-    eprint("  ${cyan("flesh build")} [DIR] [blood build flags...]\n")
-    eprint("  ${cyan("flesh check")} [DIR] [blood check flags...]\n")
-    eprint("  ${cyan("flesh test")}  [DIR] [blood test flags...]\n")
-    eprint("  ${cyan("flesh run")}   [blood run flags...] <package> <node> [-- args...]\n")
-    eprint("  ${cyan("flesh launch list")} [package]   list YAML launch files\n")
-    eprint("  ${cyan("flesh launch")} [build flags...] <package> <launch> [--arg name=value ...]\n")
+    eprint("  ${cyan("flesh build")} [DIR] [--dev|--release] [--symbols] [--offline] [--target TRIPLE] [--help]\n")
+    eprint("  ${cyan("flesh check")} [DIR] [--offline] [--help]\n")
+    eprint("  ${cyan("flesh test")}  [DIR] [--dev|--release] [--list|--failed|--last] [--offline] [--help]\n")
+    eprint("  ${cyan("flesh run")}   [--dev|--release] [--symbols] [--offline] [--target TRIPLE] [--param name=value]... <package> <node> [-- args...] [--help]\n")
+    eprint("  ${cyan("flesh launch list")} [package] [--help]\n")
+    eprint("  ${cyan("flesh launch")} [--dev|--release] [--symbols] [--offline] [--target TRIPLE] <package> <launch> [--arg name=value]... [--help]\n")
     eprint("\n${bold("Workspace")}\n")
     eprint("  ${cyan("flesh workspace add")} <DIR>     load a workspace for this terminal\n")
     eprint("  ${cyan("flesh workspace list")}          list this terminal's workspaces\n")
     eprint("  ${cyan("flesh workspace remove")} <DIR>  unload one workspace\n")
     eprint("  ${cyan("flesh workspace clear")}        unload all workspaces\n")
+    eprint("  ${cyan("flesh workspace --help")}\n")
     eprint("\n${bold("Inspect")}\n")
     eprint("  ${cyan("flesh list")}  [DIR]              Flesh packages under DIR\n")
     eprint("  ${cyan("flesh message list")} [DIR]        Messages in packages\n")
@@ -940,8 +941,8 @@ priv fn usage() needs { std.sys.Stdio } {
     eprint("  ${cyan("flesh node info")} <name|id> [--timeout-ms N]\n")
     eprint("  ${cyan("flesh topic list")} [DIR] [--timeout-ms N]  active topics only\n")
     eprint("  ${cyan("flesh topic info")} <topic> [--timeout-ms N]\n")
-    eprint("  ${cyan("flesh topic pub")} <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT] [--quiet]\n")
-    eprint("  ${cyan("flesh topic echo")} <topic> [--once|--count N] [--timeout-ms N]\n")
+    eprint("  ${cyan("flesh topic pub")} <topic> <Message> <json> [--rate HZ] [--count N] [--lane critical|best-effort] [--peer HOST:PORT] [--discovery-ms N] [--quiet]\n")
+    eprint("  ${cyan("flesh topic echo")} <topic> [--count N] [--timeout-ms N]\n")
     eprint("  ${cyan("flesh topic hz")} <topic> [--count N] [--timeout-ms N]\n")
     eprint("  ${cyan("flesh param get")} <node-name|id> <param-name> [--timeout-ms N]\n")
     eprint("  ${cyan("flesh param watch")} <node-name|id> <param-name> [--count N] [--timeout-ms N]\n")
@@ -956,9 +957,9 @@ priv fn usage() needs { std.sys.Stdio } {
     eprint("  ${cyan("flesh action info")} <action> [--timeout-ms N]\n")
     eprint("  ${cyan("flesh action call")} <action> <Package.Action> <goal-json> [--timeout-ms N] [--cancel-after-ms N]\n")
     eprint("\n${bold("Other")}\n")
-    eprint("  ${cyan("flesh --version")}\n")
-    eprint("  ${cyan("flesh help")}\n")
-    eprint("\n${dim("DIR defaults to `.`; packages are found recursively via package.blood.")}\n")
+    eprint("  ${cyan("flesh version")} / ${cyan("--version")} / ${cyan("-V")}\n")
+    eprint("  ${cyan("flesh help")} / ${cyan("--help")} / ${cyan("-h")}\n")
+    eprint("\n${dim("All commands and subcommands accept -h / --help. DIR defaults to `.`; packages are found recursively via package.blood.")}\n")
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Threads, std.sys.Signals, std.os.Libc } {
@@ -1030,7 +1031,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     }
     if command == "run" {
         if argv.len() < 2u64 {
-            eprint("${red("error:")} usage: flesh run [blood run flags...] <package> <node> [-- args...]\n")
+            eprint("${red("error:")} usage: flesh run [--dev|--release] [--symbols] [--offline] [--target TRIPLE] [--param name=value]... <package> <node> [-- args...] [--help]\n")
             return 2u8
         }
         let blood_opts = Vec.new<str>()
@@ -1072,10 +1073,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                     ri += 1u64
                 }
             } else if a == "-h" || a == "--help" {
-                eprint("usage: flesh run [blood run flags...] [--param name=value...] <package> <node> [-- args...]\n")
+                eprint("usage: flesh run [--dev|--release] [--symbols] [--offline] [--target TRIPLE] [--param name=value]... <package> <node> [-- args...] [--help]\n")
                 eprint("  e.g. flesh run talker_listener listener\n")
-                eprint("       flesh run talker_listener talker --count 5\n")
                 eprint("       flesh run --param rate_hz=20 talker_listener talker\n")
+                eprint("       flesh run fibonacci_action client --param n=10\n")
                 return 0u8
             } else if a == "--param" {
                 if ri + 1u64 >= argv.len() {
@@ -1125,7 +1126,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             }
         }
         if std.text.len(legacy_entry) == 0u64 && (std.text.len(pkg_arg) == 0u64 || std.text.len(node_arg) == 0u64) {
-            eprint("${red("error:")} usage: flesh run [blood run flags...] [--param name=value...] <package> <node> [-- args...]\n")
+            eprint("${red("error:")} usage: flesh run [--dev|--release] [--symbols] [--offline] [--target TRIPLE] [--param name=value]... <package> <node> [-- args...] [--help]\n")
             return 2u8
         }
         let run_env: Option<Vec<str>> = if param_overrides.len() == 0u64 {

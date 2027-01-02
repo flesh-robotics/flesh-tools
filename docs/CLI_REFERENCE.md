@@ -55,7 +55,6 @@ flesh list  [DIR]
   `FLESH_PARAMS`; without `--param`, inherited `FLESH_PARAMS` is passed through
   unchanged. Invalid JSON, non-object values, or `null` fail before starting
   the entry.
-- The legacy `flesh run <entry-symbol>` form is also accepted.
 - `list` prints discovered packages and their paths.
 
 Common build flags are forwarded to Blood, including `--dev`, `--release`,
@@ -260,7 +259,7 @@ flesh action call <action> <Package.Action> <goal-json> [--timeout-ms N] [--canc
 flesh topic pub <topic> <Message> <json> [--rate HZ] [--count N]
                  [--lane critical|best-effort] [--peer HOST:PORT]...
                  [--discovery-ms N] [--quiet]
-flesh topic echo <topic> [--once | --count N] [--timeout-ms N]
+flesh topic echo <topic> [--count N] [--timeout-ms N]
 flesh topic hz <topic> [--count N] [--timeout-ms N]
 ```
 
@@ -274,7 +273,8 @@ flesh topic hz <topic> [--count N] [--timeout-ms N]
   `advertise`/`subscribe` calls (or `critical`). Peers come from `--peer`,
   `FLESH_PEERS`, or discovery.
 - `echo` listens for matching topic frames, decodes known message schemas, and
-  prints fields (or raw hex for unknown schemas).
+  prints fields (or raw hex for unknown schemas). `--count 1` reads a single
+  message (the former `--once` spelling was removed).
 - `hz` prints average receive rate for a topic.
 - These tools use the control plane; bulk tensor topics are not published or
   decoded by `topic pub/echo/hz`. `topic echo`/`hz` detect statically declared
@@ -287,8 +287,12 @@ flesh topic hz <topic> [--count N] [--timeout-ms N]
 ```sh
 flesh completion <bash|zsh|fish>
 flesh version / --version / -V
-flesh help
+flesh help / --help / -h
 ```
+
+Every command and subcommand accepts `-h` / `--help` and prints its available
+options. The top-level `flesh help` output lists the primary `--` options for
+each command. `completion` remains hidden from help and normal completion.
 
 `completion` is intentionally hidden from help and normal tab completion. The
 generated scripts call the hidden `__complete` command, which returns:

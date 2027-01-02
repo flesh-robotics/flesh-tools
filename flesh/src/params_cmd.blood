@@ -5,11 +5,11 @@ priv const PARAM_SERVICE_TYPE_NAME: str = "flesh.SetParameter";
 priv const PARAM_SERVICE_SCHEMA_CANONICAL: str = "flesh.SetParameter{request:name:str;value:str;response:ok:bool;value:str;error:str;}";
 
 priv fn param_usage() needs { std.sys.Stdio } {
-    eprint("usage: flesh param get <node-name|id> <param-name> [--timeout-ms N]\n")
-    eprint("       flesh param set <node-name|id> <param-name> <value> [--timeout-ms N]\n")
-    eprint("       flesh param watch <node-name|id> <param-name> [--count N] [--timeout-ms N]\n")
-    eprint("       flesh param list <node-name|id> [--timeout-ms N]\n")
-    eprint("       flesh param dump <node-name|id> [--timeout-ms N]\n")
+    eprint("usage: flesh param get <node-name|id> <param-name> [--timeout-ms N] [--help]\n")
+    eprint("       flesh param set <node-name|id> <param-name> <value> [--timeout-ms N] [--help]\n")
+    eprint("       flesh param watch <node-name|id> <param-name> [--count N] [--timeout-ms N] [--help]\n")
+    eprint("       flesh param list <node-name|id> [--timeout-ms N] [--help]\n")
+    eprint("       flesh param dump <node-name|id> [--timeout-ms N] [--help]\n")
 }
 
 priv fn strip_leading_slash(s: str) -> str {

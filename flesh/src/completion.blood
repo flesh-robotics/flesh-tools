@@ -632,6 +632,8 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         add_candidate(mut candidates, "workspace")
         add_candidate(mut candidates, "version")
         add_candidate(mut candidates, "help")
+        add_candidate(mut candidates, "--help")
+        add_candidate(mut candidates, "--version")
     } else if words[0] == "help" {
         add_candidate(mut candidates, "build")
         add_candidate(mut candidates, "check")
@@ -741,7 +743,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                 if std.text.starts_with(prefix, "-") {
                     if sub == "echo" {
                         add_flags(mut candidates, [
-                            "--once".clone(), "--count".clone(), "--timeout-ms".clone(), "--help".clone(),
+                            "--count".clone(), "--timeout-ms".clone(), "--help".clone(),
                         ])
                     } else if sub == "hz" {
                         add_flags(mut candidates, [
@@ -1026,8 +1028,8 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
     } else if words[0] == "build" {
         if std.text.starts_with(prefix, "-") {
             add_flags(mut candidates, [
-                "--dev".clone(), "--release".clone(), "--opt".clone(), "--lto".clone(),
-                "--pgo".clone(), "--target".clone(), "--symbols".clone(), "--help".clone(),
+                "--dev".clone(), "--release".clone(), "--target".clone(),
+                "--symbols".clone(), "--help".clone(),
             ])
         } else if count_positionals(words, 1u64) == 0u64 {
             add_directory_candidates(prefix, mut candidates)

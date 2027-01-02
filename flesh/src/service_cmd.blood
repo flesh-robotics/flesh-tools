@@ -47,10 +47,10 @@ priv struct ServiceWireHeader {
 }
 
 priv fn service_usage() needs { std.sys.Stdio } {
-    eprint("usage: flesh service list [--timeout-ms N]\n")
-    eprint("       flesh service type <service> [--timeout-ms N]\n")
-    eprint("       flesh service info <service> [--timeout-ms N]\n")
-    eprint("       flesh service call <service> <Package.Service> <json> [--timeout-ms N]\n")
+    eprint("usage: flesh service list [--timeout-ms N] [--help]\n")
+    eprint("       flesh service type <service> [--timeout-ms N] [--help]\n")
+    eprint("       flesh service info <service> [--timeout-ms N] [--help]\n")
+    eprint("       flesh service call <service> <Package.Service> <json> [--timeout-ms N] [--help]\n")
 }
 
 priv fn service_has_help(argv: Vec<str>) -> bool {
@@ -268,7 +268,7 @@ pub fn cmd_service_list(argv: Vec<str>) -> u8 needs {
     std.os.Libc,
 } {
     if service_has_help(argv) {
-        eprint("usage: flesh service list [--timeout-ms N]\n")
+        eprint("usage: flesh service list [--timeout-ms N] [--help]\n")
         return 0u8
     }
     let timeout_ms: u64 = 1300u64
@@ -409,7 +409,7 @@ pub fn cmd_service_type(argv: Vec<str>) -> u8 needs {
     std.os.Libc,
 } {
     if service_has_help(argv) {
-        eprint("usage: flesh service type <service> [--timeout-ms N]\n")
+        eprint("usage: flesh service type <service> [--timeout-ms N] [--help]\n")
         return 0u8
     }
     let parsed = match parse_service_target(argv, "service type") {
@@ -474,7 +474,7 @@ pub fn cmd_service_info(argv: Vec<str>) -> u8 needs {
     std.os.Libc,
 } {
     if service_has_help(argv) {
-        eprint("usage: flesh service info <service> [--timeout-ms N]\n")
+        eprint("usage: flesh service info <service> [--timeout-ms N] [--help]\n")
         return 0u8
     }
     let parsed = match parse_service_target(argv, "service info") {
@@ -1042,7 +1042,7 @@ pub fn cmd_service_call(argv: Vec<str>) -> u8 needs {
     std.os.Libc,
 } {
     if service_has_help(argv) {
-        eprint("usage: flesh service call <service> <Package.Service> <json> [--timeout-ms N]\n")
+        eprint("usage: flesh service call <service> <Package.Service> <json> [--timeout-ms N] [--help]\n")
         return 0u8
     }
     let positionals = Vec.new<str>()
@@ -1079,7 +1079,7 @@ pub fn cmd_service_call(argv: Vec<str>) -> u8 needs {
         }
     }
     if positionals.len() != 3u64 {
-        eprint("${red("error:")} usage: flesh service call <service> <Package.Service> <json> [--timeout-ms N]\n")
+        eprint("${red("error:")} usage: flesh service call <service> <Package.Service> <json> [--timeout-ms N] [--help]\n")
         return 2u8
     }
     let service_name = positionals[0]

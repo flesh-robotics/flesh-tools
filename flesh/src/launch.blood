@@ -980,8 +980,8 @@ priv fn load_launch_spec(
 }
 
 priv fn launch_usage() needs { std.sys.Stdio } {
-    eprint("usage: flesh launch list [package]\n")
-    eprint("       flesh launch [blood build flags...] <package> <launch> [--arg name=value ...]\n")
+    eprint("usage: flesh launch list [package] [--help]\n")
+    eprint("       flesh launch [--dev|--release] [--symbols] [--offline] [--target TRIPLE] <package> <launch> [--arg name=value]... [--help]\n")
 }
 
 priv fn launch_search_roots() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
@@ -1101,11 +1101,11 @@ priv fn cmd_launch_list(argv: Vec<str>) -> u8 needs {
     std.os.Libc,
 } {
     if argv.len() > 0u64 && (argv[0] == "-h" || argv[0] == "--help" || argv[0] == "help") {
-        eprint("usage: flesh launch list [package]\n")
+        eprint("usage: flesh launch list [package] [--help]\n")
         return 0u8
     }
     if argv.len() > 1u64 {
-        eprint("${red("error:")} usage: flesh launch list [package]\n")
+        eprint("${red("error:")} usage: flesh launch list [package] [--help]\n")
         return 2u8
     }
     let wanted = if argv.len() == 1u64 {

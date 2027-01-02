@@ -836,6 +836,53 @@ class CliTests(unittest.TestCase):
         self.assertIn("flesh run", out.stderr)
         self.assertNotIn("completion", out.stderr)
 
+    def test_help_lists_long_options_for_commands(self):
+        top = run_cli(["--help"])
+        self.assertEqual(top.returncode, 0, top.stderr)
+        for opt in (
+            "--help",
+            "--version",
+            "--param",
+            "--arg",
+            "--timeout-ms",
+            "--count",
+            "--rate",
+            "--lane",
+            "--peer",
+            "--quiet",
+            "--offline",
+            "--target",
+            "--cancel-after-ms",
+        ):
+            self.assertIn(opt, top.stderr, opt)
+        self.assertNotIn("--once", top.stderr)
+        self.assertNotIn("__complete", top.stderr)
+
+        checks = [
+            (["run", "--help"], ["--param", "--dev", "--target", "--help"]),
+            (["launch", "--help"], ["--arg", "--target", "--help"]),
+            (["topic", "--help"], ["info", "--quiet", "--help", "--timeout-ms"]),
+            (["topic", "echo", "--help"], ["--count", "--timeout-ms", "--help"]),
+            (["node", "--help"], ["--timeout-ms", "--help"]),
+            (["param", "--help"], ["--count", "--timeout-ms", "--help"]),
+            (["service", "--help"], ["--timeout-ms", "--help"]),
+            (["action", "--help"], ["--cancel-after-ms", "--help"]),
+            (["workspace", "--help"], ["--help"]),
+            (["workspace", "add", "--help"], ["--help"]),
+            (["message", "list", "--help"], ["--help"]),
+            (["message", "show", "--help"], ["--help"]),
+            (["topic", "list", "--help"], ["--help"]),
+        ]
+        for args, expected in checks:
+            out = run_cli(args)
+            self.assertEqual(out.returncode, 0, (args, out.stderr))
+            for opt in expected:
+                self.assertIn(opt, out.stderr, (args, opt))
+
+        removed = run_cli(["topic", "echo", "chatter", "--once"])
+        self.assertEqual(removed.returncode, 2)
+        self.assertIn("unknown option", removed.stderr)
+
     def test_completion_scripts(self):
         expected = {
             "bash": "_flesh_complete",

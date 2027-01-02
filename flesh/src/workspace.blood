@@ -341,7 +341,7 @@ pub fn resolve_workspace_root(input: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 priv fn workspace_usage() needs { std.sys.Stdio } {
-    eprint("usage: flesh workspace <add|list|remove|clear> ...\n")
+    eprint("usage: flesh workspace <add|list|remove|clear> ... [--help]\n")
     eprint("  add <DIR>       load a workspace for this terminal\n")
     eprint("  list            list this terminal's active workspaces\n")
     eprint("  remove <DIR>    unload one workspace for this terminal\n")
@@ -361,7 +361,12 @@ pub fn cmd_workspace(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.
     let rest = Vec.new<str>()
     let i: u64 = 1u64
     while i < argv.len() {
-        rest.push(argv[i].clone())
+        let a = argv[i]
+        if a == "-h" || a == "--help" {
+            workspace_usage()
+            return 0u8
+        }
+        rest.push(a.clone())
         i += 1u64
     }
     if sub == "add" {

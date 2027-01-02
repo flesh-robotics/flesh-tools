@@ -101,7 +101,7 @@ pub fn collect_messages_roots(roots: Vec<str>) -> Option<Vec<MessageInfo>> needs
 
 pub fn cmd_list(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if argv.len() > 0u64 && (argv[0] == "-h" || argv[0] == "--help" || argv[0] == "help") {
-        eprint("usage: flesh list [DIR]\n")
+        eprint("usage: flesh list [DIR] [--help]\n")
         return 0u8
     }
     if argv.len() > 1u64 {
@@ -143,21 +143,29 @@ pub fn cmd_list(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
 
 pub fn cmd_message(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if argv.len() == 0u64 {
-        eprint("usage: flesh message list [DIR]\n")
-        eprint("       flesh message show <Message> [DIR]\n")
+        eprint("usage: flesh message list [DIR] [--help]\n")
+        eprint("       flesh message show <Message> [DIR] [--help]\n")
         return 2u8
     }
     let sub = argv[0]
     if sub == "-h" || sub == "--help" || sub == "help" {
-        eprint("usage: flesh message list [DIR]\n")
-        eprint("       flesh message show <Message> [DIR]\n")
+        eprint("usage: flesh message list [DIR] [--help]\n")
+        eprint("       flesh message show <Message> [DIR] [--help]\n")
         eprint("  list  packages' .msg messages (package.Message  path  schema)\n")
         eprint("  show  print one message definition (Package.Message or Message)\n")
         return 0u8
     }
     if sub == "list" {
+        let h_i: u64 = 1u64
+        while h_i < argv.len() {
+            if argv[h_i] == "-h" || argv[h_i] == "--help" {
+                eprint("usage: flesh message list [DIR] [--help]\n")
+                return 0u8
+            }
+            h_i += 1u64
+        }
         if argv.len() > 2u64 {
-            eprint("flesh: usage: flesh message list [DIR]\n")
+            eprint("flesh: usage: flesh message list [DIR] [--help]\n")
             return 2u8
         }
         let messages = if argv.len() == 2u64 {
@@ -189,8 +197,16 @@ pub fn cmd_message(argv: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
         return 0u8
     }
     if sub == "show" {
+        let h_i: u64 = 1u64
+        while h_i < argv.len() {
+            if argv[h_i] == "-h" || argv[h_i] == "--help" {
+                eprint("usage: flesh message show <Message> [DIR] [--help]\n")
+                return 0u8
+            }
+            h_i += 1u64
+        }
         if argv.len() < 2u64 || argv.len() > 3u64 {
-            eprint("flesh: usage: flesh message show <Message> [DIR]\n")
+            eprint("flesh: usage: flesh message show <Message> [DIR] [--help]\n")
             return 2u8
         }
         let wanted = argv[1]

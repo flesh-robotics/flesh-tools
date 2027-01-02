@@ -1579,9 +1579,13 @@ pub fn cmd_topic_list_active(argv: Vec<str>) -> u8 needs {
     std.sys.Process,
     std.os.Libc,
 } {
-    if argv.len() > 0u64 && (argv[0] == "-h" || argv[0] == "--help") {
-        eprint("usage: flesh topic list [DIR] [--timeout-ms N]\n")
-        return 0u8
+    let h_i: u64 = 0u64
+    while h_i < argv.len() {
+        if argv[h_i] == "-h" || argv[h_i] == "--help" {
+            eprint("usage: flesh topic list [DIR] [--timeout-ms N] [--help]\n")
+            return 0u8
+        }
+        h_i += 1u64
     }
     let parsed = match parse_timeout_args(argv, true) {
         .Some(p) => p,
@@ -1722,7 +1726,7 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
     while i < argv.len() {
         let a = argv[i]
         if a == "-h" || a == "--help" {
-            eprint("usage: flesh topic info <topic> [--timeout-ms N]\n")
+            eprint("usage: flesh topic info <topic> [--timeout-ms N] [--help]\n")
             return 0u8
         } else if a == "--timeout-ms" {
             if i + 1u64 >= argv.len() {
@@ -1750,7 +1754,7 @@ pub fn cmd_topic_info(argv: Vec<str>) -> u8 needs {
         }
     }
     if std.text.len(topic) == 0u64 {
-        eprint("usage: flesh topic info <topic> [--timeout-ms N]\n")
+        eprint("usage: flesh topic info <topic> [--timeout-ms N] [--help]\n")
         return 2u8
     }
     let roots = workspace_roots(find_workspace_root())
@@ -1921,13 +1925,13 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
     std.os.Libc,
 } {
     if argv.len() == 0u64 {
-        eprint("usage: flesh node list [--timeout-ms N]\n")
+        eprint("usage: flesh node list [--timeout-ms N] [--help]\n")
         eprint("       flesh node info <name|id> [--timeout-ms N]\n")
         return 2u8
     }
     let sub = argv[0]
     if sub == "-h" || sub == "--help" || sub == "help" {
-        eprint("usage: flesh node list [--timeout-ms N]\n")
+        eprint("usage: flesh node list [--timeout-ms N] [--help]\n")
         eprint("       flesh node info <name|id> [--timeout-ms N]\n")
         return 0u8
     }
@@ -1954,7 +1958,7 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
                 }
                 i2 += 2u64
             } else if a == "-h" || a == "--help" {
-                eprint("usage: flesh node list [--timeout-ms N]\n")
+                eprint("usage: flesh node list [--timeout-ms N] [--help]\n")
                 return 0u8
             } else {
                 eprint("${red("error:")} unknown option '${a}'\n")
@@ -2012,7 +2016,7 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
                 }
                 i2 += 2u64
             } else if a == "-h" || a == "--help" {
-                eprint("usage: flesh node info <name|id> [--timeout-ms N]\n")
+                eprint("usage: flesh node info <name|id> [--timeout-ms N] [--help]\n")
                 return 0u8
             } else if std.text.starts_with(a, "-") {
                 eprint("${red("error:")} unknown option '${a}'\n")
@@ -2026,7 +2030,7 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
             }
         }
         if std.text.len(target) == 0u64 {
-            eprint("usage: flesh node info <name|id> [--timeout-ms N]\n")
+            eprint("usage: flesh node info <name|id> [--timeout-ms N] [--help]\n")
             return 2u8
         }
         let roots = workspace_roots(find_workspace_root())
