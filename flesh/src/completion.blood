@@ -140,7 +140,7 @@ priv fn first_run_package(words: Vec<str>) -> str {
         let w = words[i]
         if w == "--" {
             return "".clone()
-        } else if w == "--target" {
+        } else if w == "--target" || w == "--param" {
             i += 2u64
         } else if std.text.starts_with(w, "-") {
             i += 1u64
@@ -513,6 +513,17 @@ priv fn count_positionals(words: Vec<str>, start: u64) -> u64 {
     count
 }
 
+priv fn has_double_dash(words: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < words.len() {
+        if words[i] == "--" {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn expand_tilde_path(path: str) -> str needs { std.sys.Env } {
     match std.sys.Env.var_non_empty("HOME") {
         .Some(home) => {
@@ -597,6 +608,22 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
         .Some(_) => true,
         .None => false,
     }
+    let seen_help = {
+        let scanning = true
+        let hi: u64 = 0u64
+        let found = false
+        while hi < words.len() && scanning {
+            if words[hi] == "-h" || words[hi] == "--help" {
+                found = true
+            }
+            hi += 1u64
+        }
+        found
+    }
+    if seen_help || has_double_dash(words) {
+        emit_candidates(candidates, prefix)
+        return 0u8
+    }
     let expects_flag_value = if words.len() >= 1u64 {
         let last_word = words[words.len() - 1u64]
         last_word == "--lane" || last_word == "--rate" || last_word == "--count"
@@ -654,6 +681,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             add_candidate(mut candidates, "list")
             add_candidate(mut candidates, "show")
             add_candidate(mut candidates, "help")
+            add_candidate(mut candidates, "--help")
         } else if words[1] == "show" && words.len() == 2u64 {
             if std.text.starts_with(prefix, "-") {
                 add_flags(mut candidates, ["--help".clone()])
@@ -683,6 +711,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             add_candidate(mut candidates, "hz")
             add_candidate(mut candidates, "info")
             add_candidate(mut candidates, "help")
+            add_candidate(mut candidates, "--help")
         } else {
             let sub = words[1]
             if sub == "list" {
@@ -764,6 +793,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             add_candidate(mut candidates, "list")
             add_candidate(mut candidates, "info")
             add_candidate(mut candidates, "help")
+            add_candidate(mut candidates, "--help")
         } else {
             let sub = words[1]
             if sub == "list" {
@@ -781,11 +811,20 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             }
         }
     } else if words[0] == "run" {
-        if std.text.starts_with(prefix, "-") {
-            add_flags(mut candidates, [
-                "--dev".clone(), "--release".clone(), "--symbols".clone(), "--target".clone(),
-                "--offline".clone(), "--param".clone(), "--help".clone(),
-            ])
+        let after_sep = has_double_dash(words)
+        if after_sep {
+            // Arguments after `--` belong to the child program.
+        } else if std.text.starts_with(prefix, "-") {
+            let pos = count_positionals(words, 1u64)
+            if pos >= 2u64 {
+                // After <package> <node>, only --param is still a flesh run flag.
+                add_flags(mut candidates, ["--param".clone()])
+            } else {
+                add_flags(mut candidates, [
+                    "--dev".clone(), "--release".clone(), "--symbols".clone(), "--target".clone(),
+                    "--offline".clone(), "--param".clone(), "--help".clone(),
+                ])
+            }
         } else {
             let roots = workspace_roots(find_workspace_root())
             let pos = count_positionals(words, 1u64)
@@ -810,9 +849,12 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                 add_launch_package_candidates(launch_search_roots(), mut candidates)
             }
         } else if words[1] == "list" {
+            let pos = count_positionals(words, 2u64)
             if std.text.starts_with(prefix, "-") {
-                add_flags(mut candidates, ["--help".clone()])
-            } else if count_positionals(words, 2u64) == 0u64 {
+                if pos == 0u64 {
+                    add_flags(mut candidates, ["--help".clone()])
+                }
+            } else if pos == 0u64 {
                 add_launch_package_candidates(launch_search_roots(), mut candidates)
             }
         } else if std.text.starts_with(prefix, "-") {
@@ -840,6 +882,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             add_candidate(mut candidates, "list")
             add_candidate(mut candidates, "dump")
             add_candidate(mut candidates, "help")
+            add_candidate(mut candidates, "--help")
         } else {
             let sub = words[1]
             if sub == "get" || sub == "set" || sub == "watch" || sub == "list" || sub == "dump" {
@@ -877,6 +920,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             add_candidate(mut candidates, "info")
             add_candidate(mut candidates, "call")
             add_candidate(mut candidates, "help")
+            add_candidate(mut candidates, "--help")
         } else {
             let sub = words[1]
             if sub == "list" {
@@ -942,6 +986,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             add_candidate(mut candidates, "info")
             add_candidate(mut candidates, "call")
             add_candidate(mut candidates, "help")
+            add_candidate(mut candidates, "--help")
         } else {
             let sub = words[1]
             if sub == "list" {
@@ -1012,6 +1057,7 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
             add_candidate(mut candidates, "remove")
             add_candidate(mut candidates, "clear")
             add_candidate(mut candidates, "help")
+            add_candidate(mut candidates, "--help")
         } else if std.text.starts_with(prefix, "-") {
             add_flags(mut candidates, ["--help".clone()])
         } else if words[1] == "add" && count_positionals(words, 2u64) == 0u64 {
@@ -1031,13 +1077,13 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                 "--dev".clone(), "--release".clone(), "--target".clone(),
                 "--symbols".clone(), "--help".clone(),
             ])
-        } else if count_positionals(words, 1u64) == 0u64 {
+        } else if words.len() == 1u64 {
             add_directory_candidates(prefix, mut candidates)
         }
     } else if words[0] == "check" {
         if std.text.starts_with(prefix, "-") {
             add_flags(mut candidates, ["--offline".clone(), "--help".clone()])
-        } else if count_positionals(words, 1u64) == 0u64 {
+        } else if words.len() == 1u64 {
             add_directory_candidates(prefix, mut candidates)
         }
     } else if words[0] == "test" {
@@ -1046,13 +1092,15 @@ pub fn cmd_complete(argv: Vec<str>) -> u8 needs {
                 "--dev".clone(), "--release".clone(), "--list".clone(), "--failed".clone(),
                 "--last".clone(), "--offline".clone(), "--help".clone(),
             ])
-        } else if count_positionals(words, 1u64) == 0u64 {
+        } else if words.len() == 1u64 {
             add_directory_candidates(prefix, mut candidates)
         }
     } else if words[0] == "list" {
         if std.text.starts_with(prefix, "-") {
-            add_flags(mut candidates, ["--help".clone()])
-        } else if count_positionals(words, 1u64) == 0u64 {
+            if words.len() == 1u64 {
+                add_flags(mut candidates, ["--help".clone()])
+            }
+        } else if words.len() == 1u64 {
             add_directory_candidates(prefix, mut candidates)
         }
     }

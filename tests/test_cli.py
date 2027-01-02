@@ -1383,6 +1383,48 @@ class CliTests(unittest.TestCase):
         self.assertIn(str(self.ws.resolve()), out.stdout)
         self.assertIn("demo", out.stdout.splitlines())
 
+    def test_completion_respects_option_placement(self):
+        def complete(args, cwd=None):
+            out = run_cli(["__complete", *args], cwd=cwd or self.ws)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return out.stdout.splitlines()
+
+        before = complete(["run", "--"])
+        for opt in ("--dev", "--release", "--symbols", "--target", "--offline", "--param", "--help"):
+            self.assertIn(opt, before)
+        after_pkg = complete(["run", "demo", "--"])
+        self.assertIn("--dev", after_pkg)
+        self.assertIn("--param", after_pkg)
+        self.assertIn("--help", after_pkg)
+        after_node = complete(["run", "demo", "talker", "--"])
+        self.assertEqual(after_node, ["--param"])
+        after_separator = complete(["run", "demo", "talker", "--", "--"])
+        self.assertEqual(after_separator, [])
+        after_separator_value = complete(["run", "demo", "talker", "--", "--lane", ""])
+        self.assertEqual(after_separator_value, [])
+        after_help = complete(["topic", "--help", ""])
+        self.assertEqual(after_help, [])
+
+        # --param values do not shift package/node completion.
+        pkg = complete(["run", "--param", "n=10", ""])
+        self.assertIn("demo", pkg)
+        node = complete(["run", "--param", "n=10", "demo", ""])
+        self.assertIn("talker", node)
+
+        # launch list accepts --help only before its optional package.
+        self.assertEqual(complete(["launch", "list", "demo", "--"]), [])
+        self.assertIn("--help", complete(["launch", "list", "--"]))
+
+        # build/check/test DIR is only positional when it is the first arg.
+        self.assertEqual(complete(["build", "--dev", ""]), [])
+        self.assertIn("--release", complete(["build", "demo", "--"]))
+        self.assertEqual(complete(["list", "demo", "--"]), [])
+        self.assertIn("--help", complete(["list", "--"]))
+
+        # Subcommand-level --help completion.
+        for cmd in ("message", "topic", "node", "param", "service", "action", "workspace"):
+            self.assertIn("--help", complete([cmd, "--"]), cmd)
+
     def test_directory_completion_candidates(self):
         root = Path(tempfile.mkdtemp(prefix="flesh-dirs-"))
         self.addCleanup(shutil.rmtree, root, True)

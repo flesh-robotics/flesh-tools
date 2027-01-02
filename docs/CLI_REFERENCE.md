@@ -46,9 +46,12 @@ flesh list  [DIR]
 - `run` resolves `<package> <node>` from active workspaces (or the current
   workspace when none are loaded), runs run-flag parsing, stages underlays when
   needed, and launches the entry with the remaining arguments.
-- `run --param name=value` is repeatable and recognized before or after the
-  package/node (before an explicit `--` separator). Arguments after `--` are
-  passed literally to the program, including literal `--param` tokens. Values
+- Build flags (`--dev`, `--release`, `--symbols`, `--offline`, `--target`)
+  must appear before the node. `--param name=value` is repeatable and
+  recognized before or after the package/node (before an explicit `--`
+  separator); after the node, `--param` is the only `flesh run` flag accepted,
+  and arguments after `--` are passed literally to the program, including
+  literal `--param` tokens. Values
   split at the first `=` and are parsed as JSON booleans, numbers, or quoted
   strings when valid, otherwise as raw strings; `null` is rejected and
   repeated names use the last value. Overrides merge per key over inherited
@@ -295,7 +298,11 @@ options. The top-level `flesh help` output lists the primary `--` options for
 each command. `completion` remains hidden from help and normal completion.
 
 `completion` is intentionally hidden from help and normal tab completion. The
-generated scripts call the hidden `__complete` command, which returns:
+generated scripts call the hidden `__complete` command, which is
+position-aware: options are only offered where the corresponding command
+parser accepts them (for example, `flesh run` offers build flags before the
+node and only `--param` after it), and nothing is offered after `--` or an
+already-typed `--help`. It returns:
 
 - commands/subcommands and flags, including `launch` (`--arg`, build flags),
   `param` (`--count`, `--timeout-ms`, `get`/`set`/`watch`/`list`/`dump`),
