@@ -119,6 +119,14 @@ flesh launch [blood build flags...] <package> <launch> [--arg name=value ...]
 - Launch sets `FLESH_NAMESPACE` and `FLESH_REMAPPINGS` for namespaced or
   remapped nodes (after node `env`, overriding those keys); core `Node.open`
   applies them to node identity, topics and services.
+- Dependencies and lifecycle state: `depends_on` (scalar or sequence)
+  accepts namespace-qualified labels or unique short node names. Unknown,
+  ambiguous, self and cyclic dependencies fail validation before building or
+  spawning. Dependent nodes remain pending until every dependency becomes
+  ready (readiness match when configured, otherwise process start); a
+  dependency exiting before ready stops the launch. Lifecycle transitions are
+  printed as `[label] lifecycle: pending|starting|ready|restarting|stopping|
+  exited|failed`.
 - Lifecycle/readiness hooks: node `hooks` maps `on_start`, `on_ready` and
   `on_exit` to a shell command string (`sh -c`) or an argv sequence; hooks
   inherit the child environment plus `FLESH_EVENT`, `FLESH_NODE` and
@@ -132,7 +140,10 @@ flesh launch [blood build flags...] <package> <launch> [--arg name=value ...]
   `error:`/`fatal:`/`[error]` markers (unmarked lines are info). `log_file`
   appends filtered lines with the `[label] ` prefix to a file relative to the
   launch-owner package root; `log_console: false` suppresses console output
-  for those filtered lines while still writing the file.
+  for those filtered lines while still writing the file. `log_rotate_bytes`
+  (0 = unlimited) rotates before a line would exceed the byte limit into
+  `log_file.1`, `.2`, ... and `log_rotate_keep` (default 1; 0 discards old
+  content) caps retained old files; it requires `log_file`.
 - Child stdout and stderr are merged and every line is prefixed with
   `[<label>] ` (namespace path plus node name when namespaced). A non-respawn
   child exit nonzero sends SIGTERM (then SIGKILL after the shutdown window)
@@ -178,10 +189,12 @@ flesh param list <node-name|id> [--timeout-ms N]
 flesh param dump <node-name|id> [--timeout-ms N]
 ```
 
-- `node list` and `node info` report the node name, robot id, host, UDP
-  control/TCP bulk ports, freshness, published/subscribed topics, service
-  servers/clients, and action servers/clients from the node's live discovery
-  metadata. IDs may be decimal or `0x` hex.
+- `node list` and `node info` report the node name, robot id, lifecycle state
+  (`starting`, `ready`, `degraded`, `stopping` from metadata byte 5; legacy
+  zero means `ready`), host, UDP control/TCP bulk ports, freshness,
+  published/subscribed topics, service servers/clients, and action
+  servers/clients from the node's live discovery metadata. IDs may be decimal
+  or `0x` hex.
 - `param get` prints only the canonical parameter value; missing nodes or
   parameters exit 1. `param list` prints declared names and types, and `param
   dump` prints names, types and values in declaration order. If several active

@@ -99,6 +99,7 @@ pub struct MetaActionClientActivity {
 pub struct NodeMetaInfo {
     pub robot_id: u64,
     pub name: str,
+    pub lifecycle: u8,
     pub topics: Vec<MetaTopic>,
     pub params: Vec<MetaParam>,
     pub services: Vec<MetaService>,
@@ -115,6 +116,7 @@ pub struct NodeMetaInfo {
 pub struct NodeInfo {
     pub robot_id: u64,
     pub name: str,
+    pub lifecycle: u8,
     pub host: str,
     pub control_port: u16,
     pub bulk_port: u16,
@@ -501,6 +503,19 @@ priv fn meta_str(data: [u8], pos: u64, len: u64) -> Option<str> {
     }
 }
 
+pub fn node_lifecycle_name(tag: u8) -> str {
+    if tag == 1u8 {
+        return "starting".clone()
+    }
+    if tag == 3u8 {
+        return "degraded".clone()
+    }
+    if tag == 4u8 {
+        return "stopping".clone()
+    }
+    "ready".clone()
+}
+
 priv fn parse_metadata(data: [u8], n: u64) -> Option<NodeMetaInfo> {
     if n > 8192u64 || n < 16u64 || data[0] != 0x46u8 || data[1] != 0x4Cu8 || data[2] != 0x4Du8
         || data[3] != 0x44u8
@@ -513,6 +528,11 @@ priv fn parse_metadata(data: [u8], n: u64) -> Option<NodeMetaInfo> {
     {
         return .None
     }
+    let lifecycle_tag = data[5]
+    if lifecycle_tag > 4u8 {
+        return .None
+    }
+    let lifecycle: u8 = if lifecycle_tag == 0u8 { 2u8 } else { lifecycle_tag }
     let rid = std.bytes.load_u64_le(data, 6u64)
     let name_len = std.bytes.load_u16_le(data, 14u64).to_u64()
     let mut_pos: u64 = 16u64
@@ -996,6 +1016,7 @@ priv fn parse_metadata(data: [u8], n: u64) -> Option<NodeMetaInfo> {
     .Some(NodeMetaInfo {
         robot_id: rid,
         name,
+        lifecycle,
         topics,
         params,
         services,
@@ -1036,6 +1057,7 @@ priv fn update_nodes(
                 out.push(NodeInfo {
                     robot_id: id,
                     name: n.name.clone(),
+                    lifecycle: n.lifecycle,
                     host: host.clone(),
                     control_port,
                     bulk_port,
@@ -1058,6 +1080,7 @@ priv fn update_nodes(
             out.push(NodeInfo {
                 robot_id: n.robot_id,
                 name: n.name.clone(),
+                lifecycle: n.lifecycle,
                 host: n.host.clone(),
                 control_port: n.control_port,
                 bulk_port: n.bulk_port,
@@ -1081,6 +1104,7 @@ priv fn update_nodes(
         out.push(NodeInfo {
             robot_id: id,
             name: "".clone(),
+            lifecycle: 2u8,
             host: host.clone(),
             control_port,
             bulk_port,
@@ -1115,6 +1139,7 @@ priv fn update_node_meta(
             out.push(NodeInfo {
                 robot_id: n.robot_id,
                 name: meta.name.clone(),
+                lifecycle: meta.lifecycle,
                 host: host.clone(),
                 control_port: n.control_port,
                 bulk_port: n.bulk_port,
@@ -1135,6 +1160,7 @@ priv fn update_node_meta(
             out.push(NodeInfo {
                 robot_id: n.robot_id,
                 name: n.name.clone(),
+                lifecycle: n.lifecycle,
                 host: n.host.clone(),
                 control_port: n.control_port,
                 bulk_port: n.bulk_port,
@@ -2093,6 +2119,7 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
                 row.push("-".clone())
             }
             row.push("${n.robot_id}")
+            row.push(node_lifecycle_name(n.lifecycle))
             row.push(n.host.clone())
             row.push("${n.control_port}")
             row.push("${n.bulk_port}")
@@ -2102,6 +2129,7 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
         let headers: Vec<str> = [
             "NAME".clone(),
             "ID".clone(),
+            "STATE".clone(),
             "HOST".clone(),
             "CONTROL".clone(),
             "BULK".clone(),
@@ -2204,6 +2232,7 @@ pub fn cmd_node(argv: Vec<str>) -> u8 needs {
                     say(kv("Name", n.name))
                 }
                 say(kv("ID", "${n.robot_id} ${dim("(0x${std.text.fmt_hex_u64(n.robot_id, 16u64)})")}"))
+                say(kv("State", node_lifecycle_name(n.lifecycle)))
                 say(kv("Host", n.host))
                 say(kv("Control", "${n.control_port}/udp"))
                 say(kv("Bulk", "${n.bulk_port}/tcp"))

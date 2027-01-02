@@ -441,6 +441,46 @@ priv fn launch_append_log(path: str, text: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn launch_file_len(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(path)?.len
+    } catch {
+        _ => 0u64,
+    }
+}
+
+priv fn launch_rotate_log(path: str, keep: u64) needs { std.sys.Fs } {
+    if keep == 0u64 {
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+        return
+    }
+    let _ = try { std.sys.Fs.remove("${path}.${keep}")?; true } catch { _ => false }
+    let idx = keep
+    while idx > 1u64 {
+        let from = "${path}.${idx - 1u64}"
+        let to = "${path}.${idx}"
+        let _ = try { std.sys.Fs.rename(from, to)?; true } catch { _ => false }
+        idx -= 1u64
+    }
+    let _ = try { std.sys.Fs.rename(path, "${path}.1")?; true } catch { _ => false }
+}
+
+priv fn launch_append_log_rotating(
+    path: str,
+    text: str,
+    max_bytes: u64,
+    keep: u64,
+) -> bool needs { std.sys.Fs } {
+    if max_bytes > 0u64 {
+        let cur = launch_file_len(path)
+        let add = std.bytes.of_str(text).view_of().len()
+        if cur > 0u64 && std.u64.saturating_add(cur, add) > max_bytes {
+            launch_rotate_log(path, keep)
+        }
+    }
+    launch_append_log(path, text)
+}
+
 priv fn launch_code_in_list(codes: Vec<u64>, code: u8) -> bool {
     let c = code.to_u64()
     let i: u64 = 0u64

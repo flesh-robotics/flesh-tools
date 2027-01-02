@@ -204,6 +204,7 @@ def log_event(event, **extra):
     rec = {
         "event": event,
         "entry": ENTRY,
+        "time": time.time(),
         "pid": os.getpid(),
         "cwd": os.getcwd(),
         "argv": sys.argv[1:],
@@ -245,6 +246,7 @@ for line in spec.get("emit", []):
 ready_line = spec.get("ready_line")
 if ready_line:
     time.sleep(float(spec.get("ready_delay", 0.05)))
+    log_event("ready", text=ready_line)
     sys.stdout.write(ready_line + "\n")
     sys.stdout.flush()
 delay = float(spec.get("delay", 0.0))
@@ -291,8 +293,9 @@ def metadata_packet(
     action_clients=(),
     action_goals=(),
     action_client_activity=(),
+    lifecycle: int = 0,
 ) -> bytes:
-    out = b"FLMD" + bytes([version, 0]) + struct.pack("<Q", robot_id)
+    out = b"FLMD" + bytes([version, lifecycle]) + struct.pack("<Q", robot_id)
     out += _discovery_str(name)
     out += struct.pack("<H", len(topics))
     for topic_name, topic_id, lane_tag, schema_id, published, subscribed in topics:
@@ -2880,6 +2883,228 @@ class CliTests(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+
+    def test_launch_depends_on_gates_startup_on_readiness(self):
+        target, app, under, blood_log, env = self._launch_fixture()
+        (app / "launch" / "deps.yaml").write_text(
+            """nodes:
+  - name: listener
+    package: app
+    executable: listener
+    depends_on: talker
+  - name: talker
+    package: app
+    executable: talker
+    readiness:
+      log: READY-MARK
+      timeout_ms: 2000
+"""
+        )
+        cfg = self.ws / "launch-deps.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "app.talker.main": {
+                        "delay": 0.4,
+                        "lines": False,
+                        "ready_line": "READY-MARK",
+                        "ready_delay": 0.15,
+                    },
+                    "app.listener.main": {"delay": 0.05, "lines": False},
+                }
+            )
+        )
+        env_deps = dict(env)
+        env_deps["FAKE_LAUNCH_CONFIG"] = str(cfg)
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} launch app deps
+        """
+        out = self.run_shell(script, cwd=target, env=env_deps)
+        self.assertEqual(out.returncode, 0, (out.stdout, out.stderr))
+        events = read_blood_log(self.ws / "launch-events.log")
+        starts = [e for e in events if e["event"] == "start"]
+        self.assertEqual([e["entry"] for e in starts], ["app.talker.main", "app.listener.main"])
+        ready_events = [e for e in events if e["event"] == "ready"]
+        self.assertEqual([e["entry"] for e in ready_events], ["app.talker.main"])
+        self.assertLessEqual(starts[0]["time"], ready_events[0]["time"])
+        self.assertLessEqual(ready_events[0]["time"], starts[1]["time"])
+        self.assertIn("[listener] lifecycle: pending", out.stdout)
+        self.assertIn("[talker] lifecycle: ready", out.stdout)
+        self.assertIn("[listener] lifecycle: ready", out.stdout)
+        self.assertIn("[talker] lifecycle: exited (code 0)", out.stdout)
+
+    def test_launch_depends_on_validation_and_unready_dependency(self):
+        target, app, under, blood_log, env = self._launch_fixture()
+        launch_path = app / "launch" / "bad.yaml"
+        cases = [
+            (
+                "nodes:\n"
+                "  - name: a\n    package: app\n    executable: talker\n"
+                "    depends_on: missing\n",
+                "unknown node",
+            ),
+            (
+                "nodes:\n"
+                "  - name: a\n    package: app\n    executable: talker\n"
+                "    depends_on: b\n"
+                "  - name: b\n    package: app\n    executable: listener\n"
+                "    depends_on: a\n",
+                "cycle",
+            ),
+            (
+                "nodes:\n"
+                "  - name: a\n    package: app\n    executable: talker\n"
+                "    depends_on: a\n",
+                "cycle",
+            ),
+            (
+                "nodes:\n"
+                "  - name: worker\n    namespace: left\n    package: app\n"
+                "    executable: talker\n"
+                "  - name: worker\n    namespace: right\n    package: app\n"
+                "    executable: listener\n"
+                "  - name: consumer\n    package: app\n    executable: listener\n"
+                "    depends_on: worker\n",
+                "ambiguous",
+            ),
+            (
+                "nodes:\n"
+                "  - name: a\n    package: app\n    executable: talker\n"
+                "    enabled: false\n"
+                "  - name: b\n    package: app\n    executable: listener\n"
+                "    depends_on: a\n",
+                "unknown node",
+            ),
+            (
+                "nodes:\n"
+                "  - name: a\n    package: app\n    executable: talker\n"
+                "    log_rotate_bytes: 100\n",
+                "requires 'log_file'",
+            ),
+        ]
+        for text, needle in cases:
+            launch_path.write_text(text)
+            for log_path in (blood_log, self.ws / "launch-events.log"):
+                if log_path.exists():
+                    log_path.unlink()
+            out = run_cli(["launch", "app", "bad"], cwd=target, env=env)
+            self.assertNotEqual(out.returncode, 0, (text, out.stdout, out.stderr))
+            self.assertIn(needle.lower(), out.stderr.lower(), (text, out.stderr))
+            self.assertFalse(blood_log.exists(), text)
+            self.assertFalse((self.ws / "launch-events.log").exists(), text)
+
+        # A dependency that exits without becoming ready stops the launch and
+        # leaves dependents pending/unstarted.
+        (app / "launch" / "unready.yaml").write_text(
+            """nodes:
+  - name: talker
+    package: app
+    executable: talker
+    readiness:
+      log: NEVER-READY
+  - name: listener
+    package: app
+    executable: listener
+    depends_on: talker
+"""
+        )
+        cfg = self.ws / "launch-unready.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "app.talker.main": {"delay": 0.02, "lines": False},
+                    "app.listener.main": {"delay": 0.02, "lines": False},
+                }
+            )
+        )
+        env_unready = dict(env)
+        env_unready["FAKE_LAUNCH_CONFIG"] = str(cfg)
+        out = run_cli(["launch", "app", "unready"], cwd=target, env=env_unready)
+        self.assertEqual(out.returncode, 1, (out.stdout, out.stderr))
+        self.assertIn("failed before becoming ready", out.stdout)
+        self.assertIn("[listener] lifecycle: pending", out.stdout)
+        starts = [
+            e["entry"]
+            for e in read_blood_log(self.ws / "launch-events.log")
+            if e["event"] == "start"
+        ]
+        self.assertEqual(starts, ["app.talker.main"])
+
+    def test_launch_log_rotation_bounds_files(self):
+        target, app, under, blood_log, env = self._launch_fixture()
+        (app / "launch" / "rotate.yaml").write_text(
+            """nodes:
+  - name: talker
+    package: app
+    executable: talker
+    log_file: logs/rotate.log
+    log_rotate_bytes: 80
+    log_rotate_keep: 2
+    log_console: false
+"""
+        )
+        lines = [f"warn: rotate-{i:02d}" for i in range(12)]
+        cfg = self.ws / "launch-rotate.json"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "app.talker.main": {
+                        "delay": 0.0,
+                        "lines": False,
+                        "emit": lines,
+                    }
+                }
+            )
+        )
+        env_rot = dict(env)
+        env_rot["FAKE_LAUNCH_CONFIG"] = str(cfg)
+        out = run_cli(["launch", "app", "rotate"], cwd=target, env=env_rot)
+        self.assertEqual(out.returncode, 0, (out.stdout, out.stderr))
+        logs = app / "logs"
+        current = logs / "rotate.log"
+        first = logs / "rotate.log.1"
+        second = logs / "rotate.log.2"
+        third = logs / "rotate.log.3"
+        self.assertTrue(current.exists(), out.stderr)
+        self.assertTrue(first.exists(), out.stderr)
+        self.assertTrue(second.exists(), out.stderr)
+        self.assertFalse(third.exists())
+        current_lines = current.read_text().splitlines()
+        self.assertTrue(current_lines)
+        self.assertTrue(all(line.startswith("[talker] ") for line in current_lines))
+        self.assertIn("rotate-11", current_lines[-1])
+        self.assertNotIn("rotate-11", first.read_text())
+        for line in lines:
+            self.assertNotIn(f"[talker] {line}", out.stdout)
+
+    def test_node_lifecycle_state_is_shown_and_validated(self):
+        packets = [
+            beacon_packet(811, 18511, 18512),
+            metadata_packet(811, "degraded_node", version=7, lifecycle=3),
+            beacon_packet(812, 18513, 18514),
+            metadata_packet(812, "legacy_state_node", version=7, lifecycle=0),
+            beacon_packet(813, 18515, 18516),
+            metadata_packet(813, "invalid_state_node", version=7, lifecycle=9),
+        ]
+        with FakeDiscovery(packets):
+            listed = run_cli(["node", "list", "--timeout-ms", "400"], cwd=self.ws)
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+            self.assertIn("degraded_node", listed.stdout)
+            self.assertIn("degraded", listed.stdout)
+            self.assertIn("legacy_state_node", listed.stdout)
+            self.assertIn("ready", listed.stdout)
+            self.assertNotIn("invalid_state_node", listed.stdout)
+            info = run_cli(
+                ["node", "info", "degraded_node", "--timeout-ms", "400"],
+                cwd=self.ws,
+            )
+            self.assertEqual(info.returncode, 0, info.stderr)
+            self.assertIn("State", info.stdout)
+            self.assertIn("degraded", info.stdout)
 
     def test_launch_completion_candidates(self):
         app = self.ws / "demo"

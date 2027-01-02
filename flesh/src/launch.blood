@@ -45,6 +45,10 @@ priv struct LaunchNodeSpec {
     respawn_delay_ns: u64,
     respawn_max: u64,
     respawn_max_delay_ns: u64,
+    depends_on: Vec<str>,
+    dependencies: Vec<u64>,
+    log_rotate_bytes: u64,
+    log_rotate_keep: u64,
     enabled: bool,
     on_exit: u8,
     hooks: Vec<LaunchHook>,
@@ -389,9 +393,12 @@ priv fn parse_launch_node(
     let readiness_log = "".clone()
     let readiness_timeout_ns: u64 = 0u64
     let readiness_delay_ns: u64 = 0u64
+    let depends_on = Vec.new<str>()
     let log_level: u8 = 1u8
     let log_file = "".clone()
     let log_console = true
+    let log_rotate_bytes: u64 = 0u64
+    let log_rotate_keep: u64 = 1u64
     let respawn_mode: u8 = 0u8
     let respawn_codes = Vec.new<u64>()
     let shutdown_timeout_ns: u64 = 0u64
@@ -535,6 +542,56 @@ priv fn parse_launch_node(
                     }
                 },
                 _ => fail lerr("node field 'readiness' must be a mapping"),
+            }
+        } else if key == "depends_on" {
+            match ev[i].value {
+                .Seq { items } => {
+                    let iv = items.view_of()
+                    let di: u64 = 0u64
+                    while di < iv.len() {
+                        let raw = match scalar_text(iv[di]) {
+                            .Some(v) => v,
+                            .None => fail lerr("node field 'depends_on' entries must be scalars"),
+                        }
+                        let dep = substitute_launch_str(raw, args.clone())?
+                        if std.text.len(dep) == 0u64 {
+                            fail lerr("node field 'depends_on' entries must not be empty")
+                        }
+                        depends_on.push(dep)
+                        di += 1u64
+                    }
+                },
+                _ => {
+                    let raw = match scalar_text(ev[i].value) {
+                        .Some(v) => v,
+                        .None => fail lerr("node field 'depends_on' must be a scalar or sequence"),
+                    }
+                    let dep = substitute_launch_str(raw, args.clone())?
+                    if std.text.len(dep) == 0u64 {
+                        fail lerr("node field 'depends_on' must not be empty")
+                    }
+                    depends_on.push(dep)
+                },
+            }
+        } else if key == "log_rotate_bytes" {
+            let raw = match scalar_text(ev[i].value) {
+                .Some(v) => substitute_launch_str(v, args.clone())?,
+                .None => fail lerr("node field 'log_rotate_bytes' must be a number"),
+            }
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(raw)?) } catch { _ => .None }
+            match parsed {
+                .Some(v) => log_rotate_bytes = v,
+                .None => fail lerr("node field 'log_rotate_bytes' must be a non-negative integer"),
+            }
+        } else if key == "log_rotate_keep" {
+            let raw = match scalar_text(ev[i].value) {
+                .Some(v) => substitute_launch_str(v, args.clone())?,
+                .None => fail lerr("node field 'log_rotate_keep' must be a number"),
+            }
+            let parsed: Option<u64> = try { .Some(std.num.parse_u64(raw)?) } catch { _ => .None }
+            match parsed {
+                .Some(v) => log_rotate_keep = v,
+                .None => fail lerr("node field 'log_rotate_keep' must be a non-negative integer"),
             }
         } else if key == "log_level" {
             let raw = match scalar_text(ev[i].value) {
@@ -712,6 +769,9 @@ priv fn parse_launch_node(
     } else {
         executable.clone()
     }
+    if log_rotate_bytes > 0u64 && std.text.len(log_file) == 0u64 {
+        fail lerr("node field 'log_rotate_bytes' requires 'log_file'")
+    }
     let effective_ns = launch_compose_ns(scope_ns, node_namespace)
     let effective_remaps = merge_remaps(scope_remaps, node_remaps)
     LaunchNodeSpec {
@@ -727,6 +787,10 @@ priv fn parse_launch_node(
         respawn_delay_ns,
         respawn_max,
         respawn_max_delay_ns,
+        depends_on,
+        dependencies: Vec.new<u64>(),
+        log_rotate_bytes,
+        log_rotate_keep,
         enabled,
         on_exit,
         hooks,
@@ -1080,6 +1144,91 @@ priv fn parse_launch_spec(
         seen.push(label)
         di += 1u64
     }
+    // Resolve depends_on references (full label or unique short name).
+    let rdi: u64 = 0u64
+    while rdi < nodes.len() {
+        let dep_src = nodes[rdi].depends_on.clone()
+        let resolved = Vec.new<u64>()
+        let dep_i: u64 = 0u64
+        while dep_i < dep_src.len() {
+            let wanted = dep_src[dep_i]
+            let found_idx: Option<u64> = .None
+            let short_matches: u64 = 0u64
+            let short_idx: u64 = 0u64
+            let scan: u64 = 0u64
+            while scan < nodes.len() {
+                let label = launch_label(nodes[scan].node_namespace.clone(), nodes[scan].name.clone())
+                if label == wanted {
+                    found_idx = .Some(scan)
+                } else if nodes[scan].name == wanted {
+                    short_matches += 1u64
+                    short_idx = scan
+                }
+                scan += 1u64
+            }
+            let target = match found_idx {
+                .Some(v) => v,
+                .None => {
+                    if short_matches == 1u64 {
+                        short_idx
+                    } else if short_matches > 1u64 {
+                        fail lerr("node '${launch_label(nodes[rdi].node_namespace.clone(), nodes[rdi].name.clone())}' has ambiguous dependency '${wanted}' (use the namespace-qualified label)")
+                    } else {
+                        fail lerr("node '${launch_label(nodes[rdi].node_namespace.clone(), nodes[rdi].name.clone())}' depends on unknown node '${wanted}'")
+                    }
+                },
+            }
+            if target == rdi {
+                fail lerr("launch dependency cycle: node '${launch_label(nodes[rdi].node_namespace.clone(), nodes[rdi].name.clone())}' depends on itself")
+            }
+            let dup = false
+            let rk: u64 = 0u64
+            while rk < resolved.len() {
+                if resolved[rk] == target {
+                    dup = true
+                }
+                rk += 1u64
+            }
+            if dup {
+                fail lerr("node '${launch_label(nodes[rdi].node_namespace.clone(), nodes[rdi].name.clone())}' lists duplicate dependency '${wanted}'")
+            }
+            resolved.push(target)
+            dep_i += 1u64
+        }
+        nodes[rdi].dependencies = resolved
+        rdi += 1u64
+    }
+    // Kahn-style cycle check.
+    let done = Vec.filled<bool>(nodes.len(), false)
+    let progress = true
+    while progress {
+        progress = false
+        let ci2: u64 = 0u64
+        while ci2 < nodes.len() {
+            if !done[ci2] {
+                let all_done = true
+                let dk: u64 = 0u64
+                while dk < nodes[ci2].dependencies.len() {
+                    if !done[nodes[ci2].dependencies[dk]] {
+                        all_done = false
+                    }
+                    dk += 1u64
+                }
+                if all_done {
+                    done[ci2] = true
+                    progress = true
+                }
+            }
+            ci2 += 1u64
+        }
+    }
+    let cyc: u64 = 0u64
+    while cyc < nodes.len() {
+        if !done[cyc] {
+            fail lerr("launch dependency cycle involving node '${launch_label(nodes[cyc].node_namespace.clone(), nodes[cyc].name.clone())}'")
+        }
+        cyc += 1u64
+    }
     LaunchSpec { arguments: args, nodes }
 }
 
@@ -1351,6 +1500,9 @@ priv struct LaunchPreparedNode {
     respawn_delay_ns: u64,
     respawn_max: u64,
     respawn_max_delay_ns: u64,
+    dependencies: Vec<u64>,
+    log_rotate_bytes: u64,
+    log_rotate_keep: u64,
     on_exit: u8,
     hooks: Vec<LaunchHook>,
     readiness_log: str,
@@ -1366,6 +1518,8 @@ priv struct LaunchPreparedNode {
 
 priv enum LaunchEvent {
     Started { index: u64, pid: u64 },
+    Ready { index: u64 },
+    Restarting { index: u64, attempt: u64 },
     Line { index: u64, text: str },
     Failed { index: u64, text: str },
     Exited { index: u64, code: u8 },
@@ -1382,6 +1536,7 @@ priv struct LaunchWorker {
     respawn_delay_ns: u64,
     respawn_max: u64,
     respawn_max_delay_ns: u64,
+    gate: Shared<std.sync.Atomic<u32>>,
     stop: Shared<std.sync.Atomic<u32>>,
     sink: std.sync.Sink<LaunchEvent>,
     hooks: Vec<LaunchHook>,
@@ -1391,6 +1546,8 @@ priv struct LaunchWorker {
     log_level: u8,
     log_file: str,
     log_console: bool,
+    log_rotate_bytes: u64,
+    log_rotate_keep: u64,
     respawn_mode: u8,
     respawn_codes: Vec<u64>,
 }
@@ -1500,7 +1657,31 @@ priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process, std.sys.Clo
     }
     let readiness_configured = std.text.len(w.readiness_log) > 0u64
         || w.readiness_delay_ns > 0u64 || w.readiness_timeout_ns > 0u64 || has_on_ready
+    let initial_gate_checked = false
     while running {
+        if !initial_gate_checked {
+            let gate_cancelled = false
+            let gate_waiting = true
+            while gate_waiting {
+                let gv = w.gate.with(|a: std.sync.Atomic<u32>| -> u32 {
+                    a.load(std.sync.Ordering.Acquire)
+                })
+                if gv == 1u32 {
+                    gate_waiting = false
+                } else if gv == 2u32 || launch_stop_requested(w.stop) {
+                    gate_cancelled = true
+                    gate_waiting = false
+                } else {
+                    std.time.sleep(std.time.nanos(5_000_000u64))
+                }
+            }
+            if gate_cancelled {
+                let _ = std.sync.Sink.send(w.sink, LaunchEvent.Exited { index: w.index, code: 0u8 })
+                running = false
+                break
+            }
+            initial_gate_checked = true
+        }
         let cmd = std.sys.Command {
             program: w.program.clone(),
             args: w.args.clone(),
@@ -1548,6 +1729,7 @@ priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process, std.sys.Clo
         }
         let gen_started = std.perf.now_ns()
         let ready = false
+        let ready_event_sent = false
         let ready_failed = false
         let log_matched = std.text.len(w.readiness_log) == 0u64
         if w.readiness_delay_ns == 0u64 && log_matched {
@@ -1564,6 +1746,8 @@ priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process, std.sys.Clo
                     hk_ready_i += 1u64
                 }
             }
+            let _ = std.sync.Sink.send(w.sink, LaunchEvent.Ready { index: w.index })
+            ready_event_sent = true
         }
         let read_buf = std.bytes.Bytes.with_capacity(8192u64)
         let pending = ""
@@ -1610,7 +1794,7 @@ priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process, std.sys.Clo
                                     if lvl >= w.log_level {
                                         if std.text.len(w.log_file) > 0u64 {
                                             let file_line = "[${w.name}] ${line}\n"
-                                            let _ = launch_append_log(w.log_file.clone(), file_line)
+                                            let _ = launch_append_log_rotating(w.log_file.clone(), file_line, w.log_rotate_bytes, w.log_rotate_keep)
                                         }
                                         if w.log_console {
                                             let _ = std.sync.Sink.try_send(w.sink, LaunchEvent.Line { index: w.index, text: line })
@@ -1641,6 +1825,10 @@ priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process, std.sys.Clo
                             hk_ready_i2 += 1u64
                         }
                     }
+                    if !ready_event_sent {
+                        let _ = std.sync.Sink.send(w.sink, LaunchEvent.Ready { index: w.index })
+                        ready_event_sent = true
+                    }
                 } else if w.readiness_timeout_ns > 0u64 && elapsed >= w.readiness_timeout_ns {
                     ready_failed = true
                     let _ = std.sync.Sink.send(w.sink, LaunchEvent.Failed { index: w.index, text: "readiness timeout".clone() })
@@ -1656,7 +1844,7 @@ priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process, std.sys.Clo
             if lvl >= w.log_level {
                 if std.text.len(w.log_file) > 0u64 {
                     let file_line = "[${w.name}] ${line}\n"
-                    let _ = launch_append_log(w.log_file.clone(), file_line)
+                    let _ = launch_append_log_rotating(w.log_file.clone(), file_line, w.log_rotate_bytes, w.log_rotate_keep)
                 }
                 if w.log_console {
                     let _ = std.sync.Sink.try_send(w.sink, LaunchEvent.Line { index: w.index, text: line })
@@ -1687,6 +1875,7 @@ priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process, std.sys.Clo
         {
             respawns += 1u64
             let delay_ns = launch_respawn_delay_ns(w.respawn_delay_ns, respawns, w.respawn_max_delay_ns)
+            let _ = std.sync.Sink.send(w.sink, LaunchEvent.Restarting { index: w.index, attempt: respawns })
             let _ = std.sync.Sink.send(w.sink, LaunchEvent.Line {
                 index: w.index,
                 text: "exited (code ${code}); respawning (attempt ${respawns})",
@@ -1714,6 +1903,7 @@ priv fn launch_worker(move w: LaunchWorker) needs { std.sys.Process, std.sys.Clo
             running = false
         }
     }
+    Shared.release_atomic(move w.gate)
     Shared.release_atomic(move w.stop)
     std.sync.Sink.release(move w.sink)
 }
@@ -1748,9 +1938,14 @@ priv fn run_launch_processes(
     }
     let base_sink = std.sync.Channel.sink(events)
     let threads = Vec.new_linear<std.sys.Thread<()>>()
+    let gates = Vec.new<Shared<std.sync.Atomic<u32>>>()
     let spawned_ok = true
     let si: u64 = 0u64
     while si < count && spawned_ok {
+        let initial_gate: u32 = if nodes[si].dependencies.len() == 0u64 { 1u32 } else { 0u32 }
+        let gate_main = Shared.new_atomic<u32>(initial_gate)
+        let gate_worker = Shared.share(gate_main)
+        gates.push(gate_main)
         let worker = LaunchWorker {
             index: si,
             name: nodes[si].name.clone(),
@@ -1762,6 +1957,7 @@ priv fn run_launch_processes(
             respawn_delay_ns: nodes[si].respawn_delay_ns,
             respawn_max: nodes[si].respawn_max,
             respawn_max_delay_ns: nodes[si].respawn_max_delay_ns,
+            gate: gate_worker,
             stop: Shared.share(stop_flag),
             sink: std.sync.Sink.share(base_sink),
             hooks: nodes[si].hooks.clone(),
@@ -1771,6 +1967,8 @@ priv fn run_launch_processes(
             log_level: nodes[si].log_level,
             log_file: nodes[si].log_file.clone(),
             log_console: nodes[si].log_console,
+            log_rotate_bytes: nodes[si].log_rotate_bytes,
+            log_rotate_keep: nodes[si].log_rotate_keep,
             respawn_mode: nodes[si].respawn_mode,
             respawn_codes: nodes[si].respawn_codes.clone(),
         }
@@ -1779,8 +1977,9 @@ priv fn run_launch_processes(
             .Err(err) => {
                 let std.sys.Thread.SpawnError { arg, error } = move err
                 let _ = error
-                let LaunchWorker { sink, stop: worker_stop, .. } = move arg
+                let LaunchWorker { sink, stop: worker_stop, gate: worker_gate, .. } = move arg
                 std.sync.Sink.release(move sink)
+                Shared.release_atomic(move worker_gate)
                 Shared.release_atomic(move worker_stop)
                 spawned_ok = false
             },
@@ -1820,6 +2019,9 @@ priv fn run_launch_processes(
         Vec.drain_with<std.sys.Thread<()>>(move threads, |move t: std.sys.Thread<()>| {
             let _ = std.sys.Thread.join(move t)
         })
+        Vec.drain_with<Shared<std.sync.Atomic<u32>>>(move gates, |move g: Shared<std.sync.Atomic<u32>>| {
+            Shared.release_atomic(move g)
+        })
         let _ = try {
             std.sys.Signals.close(move watcher)?
             true
@@ -1833,12 +2035,25 @@ priv fn run_launch_processes(
     }
 
     let pids = Vec.filled<u64>(count, 0u64)
+    let started = Vec.filled<bool>(count, false)
+    let ready = Vec.filled<bool>(count, false)
+    let released = Vec.filled<bool>(count, false)
+    let lifecycle_state = Vec.filled<u8>(count, 0u8)
     let finished = Vec.filled<bool>(count, false)
     let force_killed = Vec.filled<bool>(count, false)
     let kill_deadlines = Vec.filled<u64>(count, 0u64)
     let finished_count: u64 = 0u64
     let stopping = false
     let stop_reason: u8 = 0u8
+    let li0: u64 = 0u64
+    while li0 < count {
+        if nodes[li0].dependencies.len() == 0u64 {
+            released[li0] = true
+        } else {
+            say("[${nodes[li0].name}] lifecycle: pending\n")
+        }
+        li0 += 1u64
+    }
     while finished_count < count {
         let draining = true
         while draining {
@@ -1848,6 +2063,9 @@ priv fn run_launch_processes(
                         .Started { index, pid } => {
                             if index < count {
                                 pids[index] = pid
+                                started[index] = true
+                                lifecycle_state[index] = 1u8
+                                say("[${nodes[index].name}] lifecycle: starting\n")
                                 if stopping {
                                     let sig: i32 = if force_killed[index] { 9i32 } else { 15i32 }
                                     let _ = try {
@@ -1859,6 +2077,46 @@ priv fn run_launch_processes(
                                 }
                             }
                         },
+                        .Ready { index } => {
+                            if index < count {
+                                if !ready[index] {
+                                    ready[index] = true
+                                }
+                                if lifecycle_state[index] != 2u8 {
+                                    lifecycle_state[index] = 2u8
+                                    say("[${nodes[index].name}] lifecycle: ready\n")
+                                }
+                                if !stopping {
+                                    let dj: u64 = 0u64
+                                    while dj < count {
+                                        if !released[dj] && !finished[dj] {
+                                            let all_ready = true
+                                            let depk: u64 = 0u64
+                                            while depk < nodes[dj].dependencies.len() {
+                                                if !ready[nodes[dj].dependencies[depk]] {
+                                                    all_ready = false
+                                                }
+                                                depk += 1u64
+                                            }
+                                            if all_ready {
+                                                let _ = gates[dj].with(|a: std.sync.Atomic<u32>| -> u32 {
+                                                    a.store(1u32, std.sync.Ordering.Release)
+                                                    0u32
+                                                })
+                                                released[dj] = true
+                                            }
+                                        }
+                                        dj += 1u64
+                                    }
+                                }
+                            }
+                        },
+                        .Restarting { index, .. } => {
+                            if index < count {
+                                lifecycle_state[index] = 3u8
+                                say("[${nodes[index].name}] lifecycle: restarting\n")
+                            }
+                        },
                         .Line { index, text } => {
                             if index < count {
                                 say("[${nodes[index].name}] ${text}\n")
@@ -1866,6 +2124,10 @@ priv fn run_launch_processes(
                         },
                         .Failed { index, text } => {
                             if index < count {
+                                if lifecycle_state[index] != 6u8 {
+                                    lifecycle_state[index] = 6u8
+                                    say("[${nodes[index].name}] lifecycle: failed\n")
+                                }
                                 say("[${nodes[index].name}] ${text}\n")
                             }
                             if !stopping {
@@ -1881,6 +2143,17 @@ priv fn run_launch_processes(
                                             nodes[ki].shutdown_timeout_ns,
                                         )
                                     }
+                                    if !started[ki] {
+                                        let _ = gates[ki].with(|a: std.sync.Atomic<u32>| -> u32 {
+                                            a.store(2u32, std.sync.Ordering.Release)
+                                            0u32
+                                        })
+                                    } else if !finished[ki] {
+                                        if lifecycle_state[ki] != 4u8 {
+                                            lifecycle_state[ki] = 4u8
+                                            say("[${nodes[ki].name}] lifecycle: stopping\n")
+                                        }
+                                    }
                                     ki += 1u64
                                 }
                                 signal_launch_pids(pids.clone(), finished.clone(), 15i32)
@@ -1890,11 +2163,31 @@ priv fn run_launch_processes(
                             if index < count && !finished[index] {
                                 finished[index] = true
                                 finished_count += 1u64
+                                if lifecycle_state[index] != 6u8 {
+                                    lifecycle_state[index] = 5u8
+                                    say("[${nodes[index].name}] lifecycle: exited (code ${code})\n")
+                                }
                                 if !stopping {
+                                    let has_dependents = false
+                                    let dep_scan: u64 = 0u64
+                                    while dep_scan < count {
+                                        let dpi: u64 = 0u64
+                                        while dpi < nodes[dep_scan].dependencies.len() {
+                                            if nodes[dep_scan].dependencies[dpi] == index {
+                                                has_dependents = true
+                                            }
+                                            dpi += 1u64
+                                        }
+                                        dep_scan += 1u64
+                                    }
+                                    let unready_dep_failure = has_dependents && !ready[index]
                                     let policy = nodes[index].on_exit
-                                    if policy == 2u8 || (policy == 0u8 && code != 0u8) {
+                                    if unready_dep_failure || policy == 2u8 || (policy == 0u8 && code != 0u8) {
                                         stopping = true
-                                        stop_reason = if code != 0u8 { 1u8 } else { 0u8 }
+                                        if unready_dep_failure {
+                                            say("[${nodes[index].name}] failed before becoming ready\n")
+                                        }
+                                        stop_reason = if code != 0u8 || unready_dep_failure { 1u8 } else { 0u8 }
                                         launch_request_stop(stop_flag)
                                         let st_now = std.perf.now_ns()
                                         let ki: u64 = 0u64
@@ -1904,6 +2197,17 @@ priv fn run_launch_processes(
                                                     st_now,
                                                     nodes[ki].shutdown_timeout_ns,
                                                 )
+                                            }
+                                            if !started[ki] {
+                                                let _ = gates[ki].with(|a: std.sync.Atomic<u32>| -> u32 {
+                                                    a.store(2u32, std.sync.Ordering.Release)
+                                                    0u32
+                                                })
+                                            } else if !finished[ki] {
+                                                if lifecycle_state[ki] != 4u8 {
+                                                    lifecycle_state[ki] = 4u8
+                                                    say("[${nodes[ki].name}] lifecycle: stopping\n")
+                                                }
                                             }
                                             ki += 1u64
                                         }
@@ -1937,6 +2241,17 @@ priv fn run_launch_processes(
                                 nodes[ki].shutdown_timeout_ns,
                             )
                         }
+                        if !started[ki] {
+                            let _ = gates[ki].with(|a: std.sync.Atomic<u32>| -> u32 {
+                                a.store(2u32, std.sync.Ordering.Release)
+                                0u32
+                            })
+                        } else if !finished[ki] {
+                            if lifecycle_state[ki] != 4u8 {
+                                lifecycle_state[ki] = 4u8
+                                say("[${nodes[ki].name}] lifecycle: stopping\n")
+                            }
+                        }
                         ki += 1u64
                     }
                     signal_launch_pids(pids.clone(), finished.clone(), 15i32)
@@ -1968,6 +2283,9 @@ priv fn run_launch_processes(
     }
     Vec.drain_with<std.sys.Thread<()>>(move threads, |move t: std.sys.Thread<()>| {
         let _ = std.sys.Thread.join(move t)
+    })
+    Vec.drain_with<Shared<std.sync.Atomic<u32>>>(move gates, |move g: Shared<std.sync.Atomic<u32>>| {
+        Shared.release_atomic(move g)
     })
     let _ = try {
         std.sys.Signals.close(move watcher)?
@@ -2269,6 +2587,9 @@ pub fn cmd_launch(argv: Vec<str>) -> u8 needs {
             respawn_delay_ns: node.respawn_delay_ns,
             respawn_max: node.respawn_max,
             respawn_max_delay_ns: node.respawn_max_delay_ns,
+            dependencies: node.dependencies.clone(),
+            log_rotate_bytes: node.log_rotate_bytes,
+            log_rotate_keep: node.log_rotate_keep,
             on_exit: node.on_exit,
             hooks: node.hooks.clone(),
             readiness_log: node.readiness_log.clone(),
