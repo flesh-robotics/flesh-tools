@@ -8,6 +8,7 @@ priv struct JsonField {
 
 priv struct JsonFrame {
     is_array: bool,
+    package: str,
     fields: Vec<JsonField>,
     used_keys: Vec<str>,
     elem_type: str,
@@ -45,22 +46,45 @@ priv fn json_find_message_index(messages: Vec<MessageInfo>, wanted: str) -> Opti
     }
 }
 
-priv fn json_message_fields_for_type(
+priv fn json_message_for_type(
     ty: str,
     package: str,
     messages: Vec<MessageInfo>,
-) -> Vec<JsonField> {
+) -> Option<(str, Vec<JsonField>)> {
     let i: u64 = 0u64
+    if std.text.contains(ty, ".") {
+        while i < messages.len() {
+            let p = messages[i]
+            if ty == "${p.package}.${p.name}" {
+                return .Some((p.package.clone(), json_convert_fields(p.fields)))
+            }
+            i += 1u64
+        }
+        return .None
+    }
+    let fallback: Option<u64> = .None
+    let count: u64 = 0u64
     while i < messages.len() {
         let p = messages[i]
-        if "${package}.${ty}" == "${p.package}.${p.name}" || ty == "${p.package}.${p.name}"
-            || ty == p.name
-        {
-            return json_convert_fields(p.fields)
+        if "${package}.${ty}" == "${p.package}.${p.name}" {
+            return .Some((p.package.clone(), json_convert_fields(p.fields)))
+        }
+        if ty == p.name {
+            fallback = .Some(i)
+            count += 1u64
         }
         i += 1u64
     }
-    Vec.new<JsonField>()
+    if count == 1u64 {
+        match fallback {
+            .Some(idx) => {
+                let p = messages[idx]
+                return .Some((p.package.clone(), json_convert_fields(p.fields)))
+            },
+            .None => {},
+        }
+    }
+    .None
 }
 
 priv fn json_lookup_field_type(fields: Vec<JsonField>, name: str) -> str {
@@ -220,11 +244,15 @@ priv fn json_template_for_type(
     if depth >= 6u64 {
         return "{}".clone()
     }
-    let fields = json_message_fields_for_type(ty, package, messages)
-    if fields.len() == 0u64 {
-        return "{}".clone()
+    match json_message_for_type(ty, package, messages) {
+        .Some((nested_package, fields)) => {
+            if fields.len() == 0u64 {
+                return "{}".clone()
+            }
+            json_template_object(fields, nested_package, messages, depth)
+        },
+        .None => "{}".clone(),
     }
-    json_template_object(fields, package, messages, depth)
 }
 
 priv fn json_back_has_unterminated_quote() -> bool {
@@ -303,6 +331,7 @@ pub fn json_complete(
     let frames = Vec.new<JsonFrame>()
     frames.push(JsonFrame {
         is_array: false,
+        package: package.clone(),
         fields: json_convert_fields(fields),
         used_keys: Vec.new<str>(),
         elem_type: "".clone(),
@@ -369,10 +398,20 @@ pub fn json_complete(
                 } else if expect == 2u8 {
                     let pending_ty = frames[top].pending_type.clone()
                     if b[i] == 123u8 {
-                        let nested = json_message_fields_for_type(pending_ty, package.clone(), messages)
+                        let owner_package = frames[top].package.clone()
+                        let nested_package = owner_package.clone()
+                        let nested = Vec.new<JsonField>()
+                        match json_message_for_type(pending_ty, owner_package.clone(), messages) {
+                            .Some((p, f)) => {
+                                nested_package = p
+                                nested = f
+                            },
+                            .None => {},
+                        }
                         frames[top].expect = 3u8
                         frames.push(JsonFrame {
                             is_array: false,
+                            package: nested_package,
                             fields: nested,
                             used_keys: Vec.new<str>(),
                             elem_type: "".clone(),
@@ -382,9 +421,11 @@ pub fn json_complete(
                         i += 1u64
                     } else if b[i] == 91u8 {
                         let inner_ty = json_vec_inner(pending_ty)
+                        let owner_package = frames[top].package.clone()
                         frames[top].expect = 3u8
                         frames.push(JsonFrame {
                             is_array: true,
+                            package: owner_package,
                             fields: Vec.new<JsonField>(),
                             used_keys: Vec.new<str>(),
                             elem_type: inner_ty,
@@ -445,10 +486,20 @@ pub fn json_complete(
                         }
                         i += 1u64
                     } else if b[i] == 123u8 {
-                        let nested = json_message_fields_for_type(elem_ty, package.clone(), messages)
+                        let owner_package = frames[top].package.clone()
+                        let nested_package = owner_package.clone()
+                        let nested = Vec.new<JsonField>()
+                        match json_message_for_type(elem_ty, owner_package.clone(), messages) {
+                            .Some((p, f)) => {
+                                nested_package = p
+                                nested = f
+                            },
+                            .None => {},
+                        }
                         frames[top].expect = 1u8
                         frames.push(JsonFrame {
                             is_array: false,
+                            package: nested_package,
                             fields: nested,
                             used_keys: Vec.new<str>(),
                             elem_type: "".clone(),
@@ -458,9 +509,11 @@ pub fn json_complete(
                         i += 1u64
                     } else if b[i] == 91u8 {
                         let inner_ty = json_vec_inner(elem_ty)
+                        let owner_package = frames[top].package.clone()
                         frames[top].expect = 1u8
                         frames.push(JsonFrame {
                             is_array: true,
+                            package: owner_package,
                             fields: Vec.new<JsonField>(),
                             used_keys: Vec.new<str>(),
                             elem_type: inner_ty,

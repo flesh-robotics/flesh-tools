@@ -4462,6 +4462,37 @@ class CliTests(unittest.TestCase):
         self.assertEqual(nested.returncode, 0, nested.stderr)
         self.assertEqual(nested.stdout.splitlines(), ["stamp_ns", "frame_id"])
 
+    def test_qualified_json_completion_uses_nested_package_for_bare_types(self):
+        runtime = self.ws / "runtime"
+        runtime.mkdir()
+        other = self.ws / "zz_other"
+        (other / "messages").mkdir(parents=True)
+        (other / "package.blood").write_text(
+            'Package {\n    name: "zz_other"\n    src: "."\n}\n'
+        )
+        (other / "messages" / "Foo.msg").write_text("u64 right\n")
+        (other / "messages" / "Mid.msg").write_text("Foo foo\n")
+        demo = self.ws / "demo"
+        (demo / "messages" / "Foo.msg").write_text("u64 wrong\n")
+        (demo / "messages" / "Wrapper.msg").write_text("zz_other.Mid mid\n")
+        env = {"XDG_RUNTIME_DIR": str(runtime)}
+        tmpl = run_cli(
+            ["__complete", "topic", "pub", "chatter", "demo.Wrapper", ""],
+            cwd=self.ws, env=env,
+        )
+        self.assertEqual(tmpl.returncode, 0, tmpl.stderr)
+        self.assertIn('{"mid": {"foo": {"right": 0}}}', tmpl.stdout)
+
+        nested = run_cli(
+            [
+                "__complete", "topic", "pub", "chatter", "demo.Wrapper",
+                '{"mid": {"foo": {"',
+            ],
+            cwd=self.ws, env=env,
+        )
+        self.assertEqual(nested.returncode, 0, nested.stderr)
+        self.assertEqual(nested.stdout.splitlines(), ["right"])
+
     def test_json_completion_for_topic_messages_and_service_requests(self):
         demo = self.ws / "demo"
         talker_src = demo / "src" / "talker.blood"
