@@ -6228,6 +6228,45 @@ class CliTests(unittest.TestCase):
         self.assertIn("_underlay/0/std_msgs/build/generated/header.blood", calls[0]["tree"])
         self.assertFalse((msgs / "build").exists())
 
+    def test_build_library_package_in_staged_workspace_scopes_check(self):
+        self.runtime = self.ws / "runtime"
+        target = self.ws / "target"
+        target.mkdir()
+        (target / "workspace.blood").write_text('Workspace { members: ["lib"] }\n')
+        lib = target / "lib"
+        (lib / "src").mkdir(parents=True)
+        (lib / "package.blood").write_text(
+            'Package {\n    name: "lib"\n    src: "."\n'
+            '    deps: [Dep { name: "core" }]\n}\n'
+        )
+        (lib / "src" / "lib.blood").write_text(
+            "namespace lib\n\npub fn value() -> u64 {\n    1u64\n}\n"
+        )
+        under = self.ws / "under"
+        under.mkdir()
+        (under / "workspace.blood").write_text('Workspace { members: ["core"] }\n')
+        make_package(under, "core")
+        bin_dir, log = install_fake_blood(self.ws)
+        q = shlex.quote
+        script = f"""
+            set -eu
+            {q(FLESH)} workspace add {q(str(under))} >/dev/null
+            cd {q(str(target))}
+            {q(FLESH)} build
+        """
+        out = self.run_shell(
+            script,
+            cwd=target,
+            env={
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "FAKE_BLOOD_LOG": str(log),
+            },
+        )
+        self.assertEqual(out.returncode, 0, out.stderr)
+        calls = read_blood_log(log)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["args"], ["check", "lib"])
+
     def test_underlay_messages_generated_in_staging_only(self):
         self.runtime = self.ws / "runtime"
         target = self.ws / "target"

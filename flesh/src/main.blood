@@ -729,7 +729,18 @@ priv fn build_packages(
         }
         if entries.len() == 0u64 {
             let args: Vec<str> = ["check".clone()]
-            if !run_blood(args, work) {
+            let checked = if ctx.staged {
+                match staged_package(ctx, pkg.name) {
+                    .Some(sp) => {
+                        args.push(sp.staged_rel.clone())
+                        run_blood(args, ctx.stage_root)
+                    },
+                    .None => run_blood(args, work),
+                }
+            } else {
+                run_blood(args, work)
+            }
+            if !checked {
                 return false
             }
             say("${green("OK")} checked ${bold(pkg.name)} ${dim("(no executable entries)")}\n")
